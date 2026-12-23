@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="BlushHub">
+  <rect width="512" height="512" fill="#B8265F"/>
+  <path d="M151 144V368" fill="none" stroke="#FFF1F6" stroke-width="64" stroke-linecap="round"/>
+  <circle cx="273" cy="280" r="88" fill="none" stroke="#FFF1F6" stroke-width="64"/>
+</svg>

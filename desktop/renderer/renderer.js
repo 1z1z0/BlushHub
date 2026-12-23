@@ -1,0 +1,830 @@
+/**
+ * renderer.js is BlushHub's sandboxed UI entry point.
+ *
+ * It coordinates window controls, dual-theme switching, BlushAPI PKCE login,
+ * real-time tool detection, one-click installation with streaming logs,
+ * protocol-aware group/model selection, atomic config import & backup restore,
+ * and the built-in balance recharge / redeem panel.
+ */
+import { bindSegmentedControl, createArmedButton, createToastController } from "./dialog-controls.js";
+import { byId, el, formatDateTime, formatRate, formatUsdBalance } from "./dom.js";
+import { createRechargePanel } from "./recharge-panel.js";
+
+const api = window.blushHub;
+
+const CLIENT_PROTOCOLS = {
+  codex: ["openai_responses", "openai_chat_completions"],
+  claude: ["anthropic_messages"],
+  antigravity: ["gemini_generate_content"],
+};
+
+const TOOL_SPECS = [
+  {
+    id: "codex",
+    title: "OpenAI Codex CLI",
+    packageHint: "@openai/codex",
+    description: "OpenAI 终端编码智能体，自动写入 ~/.codex/config.toml 与 auth.json，完整保留已有 MCP 服务与项目配置。",
+    configLabel: "~/.codex/config.toml",
+  },
+  {
+    id: "claude",
+    title: "Anthropic Claude Code",
+    packageHint: "@anthropic-ai/claude-code",
+    description: "Claude 官方命令行编程助手，非破坏性注入 ANTHROPIC_BASE_URL 与密钥，保留权限规则、Hooks 与插件。",
+    configLabel: "~/.claude/settings.json",
+  },
+  {
+    id: "antigravity",
+    title: "Google Antigravity（反重力）",
+    packageHint: "Desktop IDE + agy CLI",
+    description: "官方合规双通道接入：同步配置 agy CLI 自定义 Gemini 模型，并向桌面端 IDE 注入零依赖 BlushAPI 桥接插件。",
+    configLabel: "~/.gemini/config/plugins/blushapi",
+  },
+];
+
+function modelMatchesClient(model, clientId) {
+  const required = CLIENT_PROTOCOLS[clientId];
+  if (!required || !model?.id) return false;
+  if (Array.isArray(model.protocols) && model.protocols.length > 0) {
+    return required.some((proto) => model.protocols.includes(proto));
+  }
+  const lower = model.id.toLowerCase();
+  if (clientId === "claude") {
+    return lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku");
+  }
+  if (clientId === "antigravity") return lower.includes("gemini");
+  return !lower.startsWith("gpt-image") && !lower.startsWith("nano-banana") && !lower.startsWith("sora") && !lower.startsWith("veo");
+}
+
+// Application state
+const state = {
+  activeView: "tools",
+  auth: { state: "checking", origin: "https://blushapi.com", user: null },
+  settings: null,
+  settingsMeta: null,
+  catalog: null,
+  catalogError: "",
+  inspection: null,
+  installingTarget: null,
+  installLines: [],
+  draftSelections: {
+    codex: { groupId: null, modelId: "" },
+    claude: { groupId: null, modelId: "", opusModelId: "", haikuModelId: "", useAntigravityRoute: false },
+    antigravity: { groupId: null, modelId: "" },
+  },
+};
+
+const showToast = createToastController(byId("toastRegion"));
+
+const rechargePanel = createRechargePanel({
+  root: byId("viewRecharge"),
+  api,
+  showToast,
+  getAuthUser: () => state.auth?.user ?? null,
+});
+
+// Theme Management
+const systemDarkQuery = window.matchMedia("(prefers-color-scheme: dark)");
+
+function applyTheme(themePref = state.settings?.theme ?? "dark") {
+  const isDark = themePref === "dark" || (themePref === "system" && systemDarkQuery.matches);
+  document.documentElement.classList.toggle("dark", isDark);
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+}
+
+systemDarkQuery.addEventListener("change", () => {
+  if (state.settings?.theme === "system") applyTheme("system");
+});
+
+// Window Controls
+byId("winMinBtn")?.addEventListener("click", () => void api.windowMinimize());
+byId("winMaxBtn")?.addEventListener("click", () => void api.windowToggleMaximize());
+byId("winCloseBtn")?.addEventListener("click", () => void api.windowClose());
+
+byId("themeQuickToggle")?.addEventListener("click", async () => {
+  const currentlyDark = document.documentElement.classList.contains("dark");
+  const nextTheme = currentlyDark ? "light" : "dark";
+  applyTheme(nextTheme);
+  await api.updateSettings({ theme: nextTheme });
+});
+
+// Sidebar View Navigation
+const navButtons = [...document.querySelectorAll("[data-nav-view]")];
+
+function navigateTo(viewName, { rechargeTab = "online" } = {}) {
+  state.activeView = ["tools", "recharge", "settings"].includes(viewName) ? viewName : "tools";
+  for (const btn of navButtons) {
+    btn.classList.toggle("is-active", btn.dataset.navView === state.activeView);
+  }
+  const signedIn = state.auth.state === "signed-in";
+  byId("authStage").hidden = signedIn;
+  byId("appSidebar").hidden = !signedIn;
+  byId("viewTools").hidden = !signedIn || state.activeView !== "tools";
+  byId("viewRecharge").hidden = !signedIn || state.activeView !== "recharge";
+  byId("viewSettings").hidden = !signedIn || state.activeView !== "settings";
+
+  if (signedIn && state.activeView === "recharge") {
+    rechargePanel.activate(rechargeTab);
+  }
+}
+
+for (const btn of navButtons) {
+  btn.addEventListener("click", () => navigateTo(btn.dataset.navView));
+}
+
+byId("sidebarQuickRechargeBtn")?.addEventListener("click", () => navigateTo("recharge", { rechargeTab: "online" }));
+byId("gotoRechargeBtn")?.addEventListener("click", () => navigateTo("recharge", { rechargeTab: "online" }));
+byId("gotoRedeemBtn")?.addEventListener("click", () => navigateTo("recharge", { rechargeTab: "redeem" }));
+
+// Auth Controls
+byId("signInBtn")?.addEventListener("click", () => void api.signIn());
+byId("reopenAuthBtn")?.addEventListener("click", async () => {
+  const res = await api.reopenAuthorizePage();
+  if (!res?.ok) showToast({ message: res?.error || "无法重新打开浏览器。", tone: "error" });
+});
+byId("retrySessionBtn")?.addEventListener("click", () => void api.retrySession());
+byId("cancelSignInBtn")?.addEventListener("click", () => void api.cancelSignIn());
+
+byId("preLoginOriginSaveBtn")?.addEventListener("click", async () => {
+  const raw = byId("preLoginOriginInput").value.trim();
+  const res = await api.updateSettings({ authBaseUrlOverride: raw });
+  if (!res?.ok) {
+    showToast({ heading: "站点地址无效", message: res?.error || "请输入合法的 HTTPS 地址。", tone: "error" });
+    return;
+  }
+  showToast({ message: raw ? `已切换至 ${res.meta?.effectiveAuthOrigin}` : "已恢复默认站点 https://blushapi.com", tone: "success" });
+});
+
+function renderAuthStage() {
+  const st = state.auth;
+  const originHost = (() => {
+    try {
+      return new URL(st.origin || state.settingsMeta?.effectiveAuthOrigin || "https://blushapi.com").host;
+    } catch {
+      return "blushapi.com";
+    }
+  })();
+  byId("titlebarOriginLabel").textContent = originHost;
+
+  const banner = byId("authMessageBanner");
+  const bannerText = byId("authMessageText");
+  if (st.message) {
+    banner.hidden = false;
+    banner.className = st.notice ? "banner" : "banner banner-danger";
+    bannerText.textContent = st.message;
+  } else {
+    banner.hidden = true;
+  }
+
+  const titleNode = byId("authStateTitle");
+  const descNode = byId("authStateDesc");
+  const signInBtn = byId("signInBtn");
+  const reopenBtn = byId("reopenAuthBtn");
+  const retryBtn = byId("retrySessionBtn");
+  const cancelBtn = byId("cancelSignInBtn");
+
+  if (st.state === "checking") {
+    titleNode.textContent = "正在验证本机安全会话…";
+    descNode.textContent = "正在与 BlushAPI 核对登录状态与账户额度。";
+    signInBtn.disabled = true;
+    reopenBtn.hidden = true;
+    retryBtn.hidden = true;
+    cancelBtn.hidden = true;
+  } else if (st.state === "waiting-browser") {
+    titleNode.textContent = "等待浏览器完成授权…";
+    descNode.textContent = "已在系统默认浏览器打开 BlushAPI 授权页面，确认授权后将自动返回客户端。";
+    signInBtn.disabled = true;
+    reopenBtn.hidden = !st.canReopenBrowser;
+    retryBtn.hidden = true;
+    cancelBtn.hidden = false;
+  } else if (st.state === "exchanging") {
+    titleNode.textContent = "正在签发桌面安全凭证…";
+    descNode.textContent = "已收到授权回调，正在建立加密会话。";
+    signInBtn.disabled = true;
+    reopenBtn.hidden = true;
+    retryBtn.hidden = true;
+    cancelBtn.hidden = true;
+  } else {
+    titleNode.textContent = "使用 BlushAPI 账号登录";
+    descNode.textContent = "支持一键拉取所有已授权模型分组、自动配置本地编程工具并同步账户余额。";
+    signInBtn.disabled = false;
+    reopenBtn.hidden = true;
+    retryBtn.hidden = !st.canRetrySaved;
+    cancelBtn.hidden = true;
+  }
+}
+
+function renderAccountSummary() {
+  const user = state.auth?.user;
+  const displayName = user?.username || user?.email || (state.auth?.accountId ? `用户 #${state.auth.accountId}` : "已登录账号");
+  const balanceText = formatUsdBalance(user?.balance ?? 0);
+
+  byId("sidebarUserName").textContent = displayName;
+  byId("sidebarUserBalance").textContent = balanceText;
+  byId("topBalanceText").textContent = balanceText;
+
+  const subs = Array.isArray(user?.activeSubscriptions) ? user.activeSubscriptions : [];
+  byId("topSubSummaryText").textContent = subs.length > 0 ? `· 生效订阅 ${subs.length} 项` : "";
+  rechargePanel.updateUser(user);
+}
+
+// Install Progress Streaming Log
+byId("hideInstallLogBtn")?.addEventListener("click", () => {
+  if (!state.installingTarget) byId("installLogBox").hidden = true;
+});
+
+byId("cancelInstallBtn")?.addEventListener("click", async () => {
+  await api.cancelInstall();
+  showToast({ message: "已发送终止安装指令。" });
+});
+
+api.onInstallProgress((progress) => {
+  if (!progress) return;
+  const logBox = byId("installLogBox");
+  const logTitle = byId("installLogTitle");
+  const logPre = byId("installLogPre");
+  logBox.hidden = false;
+  logTitle.textContent = `安装日志 · ${progress.target}`;
+  if (progress.line) {
+    state.installLines.push(progress.line);
+    if (state.installLines.length > 160) state.installLines.shift();
+    logPre.textContent = state.installLines.join("\n");
+    logPre.scrollTop = logPre.scrollHeight;
+  }
+});
+
+async function triggerInstall(target, title) {
+  if (state.installingTarget) {
+    showToast({ message: "当前已有安装任务正在运行，请稍候。", tone: "error" });
+    return;
+  }
+  state.installingTarget = target;
+  state.installLines = [`开始安装 / 更新 ${title}…`];
+  byId("installLogBox").hidden = false;
+  byId("installLogTitle").textContent = `正在安装 · ${title}`;
+  byId("installLogPre").textContent = state.installLines.join("\n");
+  byId("cancelInstallBtn").hidden = false;
+  renderToolsView();
+
+  try {
+    const res = await api.installTool(target);
+    if (res?.inspection?.ok) state.inspection = res.inspection;
+    if (res?.ok) {
+      showToast({
+        heading: res.openedBrowser ? "已打开官方下载页" : `${title} 已就绪`,
+        message: res.openedBrowser
+          ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
+          : "本机环境检测状态已自动刷新。",
+        tone: "success",
+      });
+    } else {
+      showToast({ heading: `${title} 安装未完成`, message: res?.error || "请查看安装日志重试。", tone: "error" });
+    }
+  } finally {
+    state.installingTarget = null;
+    byId("cancelInstallBtn").hidden = true;
+    renderToolsView();
+  }
+}
+
+byId("installNodeBtn")?.addEventListener("click", () => void triggerInstall("nodejs", "Node.js LTS"));
+
+// Catalog & Tool Selection Helpers
+function syncDraftSelectionsFromSettingsAndCatalog() {
+  const saved = state.settings?.toolSelections ?? {};
+  state.draftSelections.claude.useAntigravityRoute = Boolean(state.settings?.claudeUseAntigravityRoute);
+
+  for (const spec of TOOL_SPECS) {
+    const clientId = spec.id;
+    const savedTool = saved[clientId] ?? {};
+    const draft = state.draftSelections[clientId];
+    const inspectedModel = state.inspection?.tools?.[clientId]?.config?.activeModel || "";
+
+    const compatibleGroups = (state.catalog?.groups ?? []).filter((g) =>
+      g.models.some((m) => modelMatchesClient(m, clientId)),
+    );
+
+    if (!compatibleGroups.length) continue;
+
+    // Pick group: current draft -> saved setting -> activeGroupId -> first compatible
+    const preferredGroupIds = [draft.groupId, savedTool.groupId, state.catalog?.activeGroupId].filter(Boolean);
+    const chosenGroup =
+      preferredGroupIds.map((gid) => compatibleGroups.find((g) => g.id === gid)).find(Boolean) ?? compatibleGroups[0];
+
+    draft.groupId = chosenGroup.id;
+
+    const compatibleModels = chosenGroup.models.filter((m) => modelMatchesClient(m, clientId));
+    const preferredModels = [draft.modelId, savedTool.modelId, inspectedModel].filter(Boolean);
+    const chosenModel =
+      preferredModels.map((mid) => compatibleModels.find((m) => m.id === mid)).find(Boolean) ?? compatibleModels[0];
+
+    draft.modelId = chosenModel?.id ?? "";
+
+    if (clientId === "claude") {
+      draft.opusModelId = compatibleModels.some((m) => m.id === (draft.opusModelId || savedTool.opusModelId))
+        ? (draft.opusModelId || savedTool.opusModelId)
+        : "";
+      draft.haikuModelId = compatibleModels.some((m) => m.id === (draft.haikuModelId || savedTool.haikuModelId))
+        ? (draft.haikuModelId || savedTool.haikuModelId)
+        : "";
+    }
+  }
+}
+
+function formatInstallStatus(toolId, toolData) {
+  if (!toolData) return { dot: "", label: "正在检测…" };
+  if (toolId === "antigravity") {
+    if (toolData.ideInstalled && toolData.cliInstalled) {
+      return {
+        dot: "is-ok",
+        label: `桌面端与 agy CLI 均已安装${toolData.version ? ` (v${toolData.version})` : ""}`,
+      };
+    }
+    if (toolData.ideInstalled) return { dot: "is-ok", label: "桌面端已安装（可直接注入插件与配置）" };
+    if (toolData.cliInstalled) return { dot: "is-ok", label: `agy CLI 已安装${toolData.version ? ` (v${toolData.version})` : ""}` };
+    return { dot: "is-warn", label: "本机未检测到 Antigravity（仍可预写入配置与插件）" };
+  }
+  if (toolData.installed) {
+    return { dot: "is-ok", label: `已安装${toolData.version ? ` v${toolData.version}` : ""}` };
+  }
+  return { dot: "is-warn", label: "未安装" };
+}
+
+function renderToolsView() {
+  const runtime = state.inspection?.runtime;
+  byId("nodeMissingBanner").hidden = !runtime || (runtime.nodeInstalled && runtime.npmInstalled);
+
+  const catalogTextNode = byId("topCatalogSummaryText");
+  if (state.catalog?.groups?.length) {
+    const totalModels = new Set(state.catalog.groups.flatMap((g) => g.models.map((m) => m.id))).size;
+    catalogTextNode.textContent = `已同步 ${state.catalog.groups.length} 个可用模型分组 · 共 ${totalModels} 款模型可供一键导入`;
+  } else if (state.catalogError) {
+    catalogTextNode.textContent = state.catalogError;
+  } else {
+    catalogTextNode.textContent = "正在同步可用模型分组…";
+  }
+
+  const container = byId("toolsListContainer");
+  container.replaceChildren();
+
+  for (const spec of TOOL_SPECS) {
+    const clientId = spec.id;
+    const toolData = state.inspection?.tools?.[clientId];
+    const cfg = toolData?.config;
+    const draft = state.draftSelections[clientId];
+    const installSt = formatInstallStatus(clientId, toolData);
+
+    const compatibleGroups = (state.catalog?.groups ?? []).filter((g) =>
+      g.models.some((m) => modelMatchesClient(m, clientId)),
+    );
+    const activeGroup = compatibleGroups.find((g) => g.id === draft.groupId) ?? compatibleGroups[0] ?? null;
+    const compatibleModels = activeGroup ? activeGroup.models.filter((m) => modelMatchesClient(m, clientId)) : [];
+
+    if (activeGroup && draft.groupId !== activeGroup.id) draft.groupId = activeGroup.id;
+    if (compatibleModels.length && !compatibleModels.some((m) => m.id === draft.modelId)) {
+      draft.modelId = compatibleModels[0].id;
+    }
+
+    // Header Row: Tool name, install status, config badge, and binary actions
+    const configSummary = cfg?.configured
+      ? `已接入 BlushAPI${cfg.activeModel ? ` · ${cfg.activeModel}` : ""}`
+      : "尚未导入配置";
+
+    const isInstallingThis = state.installingTarget === clientId;
+    const installBtn = el("button", {
+      className: "btn-secondary btn-sm",
+      type: "button",
+      disabled: Boolean(state.installingTarget),
+      text: isInstallingThis ? "安装中…" : toolData?.installed ? "更新工具" : "一键安装",
+      onClick: () => void triggerInstall(clientId, spec.title),
+    });
+
+    const launchBtn = el("button", {
+      className: "btn-secondary btn-sm",
+      type: "button",
+      disabled: !toolData?.installed,
+      text: "启动",
+      onClick: async () => {
+        const res = await api.launchTool(clientId);
+        if (!res?.ok) showToast({ message: res?.error || "启动失败。", tone: "error" });
+      },
+    });
+
+    const docsBtn = el("button", {
+      className: "btn-ghost btn-sm",
+      type: "button",
+      text: "官方页面",
+      onClick: () => void api.openOfficialDocs(clientId),
+    });
+
+    const headerRow = el(
+      "div",
+      "group-row",
+      el(
+        "div",
+        "row-copy",
+        el(
+          "div",
+          "row-title-line",
+          el("span", { className: "row-title", text: spec.title }),
+          el("span", "status-indicator", el("span", `status-dot ${installSt.dot}`), el("span", { text: installSt.label })),
+          el("span", "status-indicator", el("span", `status-dot ${cfg?.configured ? "is-ok" : ""}`), el("span", { text: configSummary })),
+        ),
+        el("span", { className: "row-desc", text: spec.description }),
+      ),
+      el("div", "row-controls", installBtn, launchBtn, docsBtn),
+    );
+
+    // Row 2: Group & Model Selectors
+    let selectionRow;
+    if (!compatibleGroups.length) {
+      selectionRow = el(
+        "div",
+        "group-row",
+        el("span", {
+          className: "row-desc",
+          text: state.catalog
+            ? "当前账号下暂无支持该客户端协议的模型分组，请前往控制台检查分组权限或点击右上角刷新。"
+            : "正在加载兼容分组与模型列表…",
+        }),
+      );
+    } else {
+      const groupSelect = el(
+        "select",
+        {
+          className: "select-input",
+          "aria-label": `${spec.title} 模型分组`,
+          onChange: (e) => {
+            draft.groupId = Number(e.target.value);
+            const nextGrp = compatibleGroups.find((g) => g.id === draft.groupId);
+            const nextModels = nextGrp ? nextGrp.models.filter((m) => modelMatchesClient(m, clientId)) : [];
+            draft.modelId = nextModels[0]?.id ?? "";
+            renderToolsView();
+          },
+        },
+        ...compatibleGroups.map((grp) => {
+          const rateText = formatRate(grp.rate);
+          const opt = el("option", {
+            value: String(grp.id),
+            text: `${grp.name}${rateText ? ` (${rateText})` : ""}`,
+          });
+          if (grp.id === draft.groupId) opt.selected = true;
+          return opt;
+        }),
+      );
+
+      const modelSelect = el(
+        "select",
+        {
+          className: "select-input",
+          "aria-label": `${spec.title} 默认模型`,
+          onChange: (e) => {
+            draft.modelId = e.target.value;
+          },
+        },
+        ...compatibleModels.map((mdl) => {
+          const opt = el("option", {
+            value: mdl.id,
+            text: mdl.displayName !== mdl.id ? `${mdl.displayName} (${mdl.id})` : mdl.id,
+          });
+          if (mdl.id === draft.modelId) opt.selected = true;
+          return opt;
+        }),
+      );
+
+      selectionRow = el(
+        "div",
+        "group-row group-row-stack",
+        el(
+          "div",
+          "select-grid",
+          el("label", "field-col", el("span", { className: "field-label", text: "选择中转站分组" }), groupSelect),
+          el("label", "field-col", el("span", { className: "field-label", text: "选择默认主模型" }), modelSelect),
+        ),
+      );
+    }
+
+    // Optional Claude Advanced Tier & Route Details
+    let claudeDetails = null;
+    if (clientId === "claude" && compatibleModels.length > 0) {
+      const makeOptionalModelSelect = (currentValue, labelText, onChange) =>
+        el(
+          "label",
+          "field-col",
+          el("span", { className: "field-label", text: labelText }),
+          el(
+            "select",
+            {
+              className: "select-input",
+              onChange: (e) => onChange(e.target.value),
+            },
+            el("option", { value: "", text: "跟随默认主模型" }),
+            ...compatibleModels.map((m) => {
+              const opt = el("option", { value: m.id, text: m.id });
+              if (m.id === currentValue) opt.selected = true;
+              return opt;
+            }),
+          ),
+        );
+
+      const routeCheckbox = el("input", {
+        className: "switch-input",
+        type: "checkbox",
+        checked: Boolean(draft.useAntigravityRoute),
+        onChange: (e) => {
+          draft.useAntigravityRoute = e.target.checked;
+        },
+      });
+
+      claudeDetails = el(
+        "details",
+        "tool-details",
+        el("summary", { text: "高级选项：Opus / Haiku 分层模型与 /antigravity 专属路由" }),
+        el(
+          "div",
+          "tool-details-body",
+          el(
+            "div",
+            "select-grid",
+            makeOptionalModelSelect(draft.opusModelId, "Opus 档位模型 (ANTHROPIC_DEFAULT_OPUS_MODEL)", (v) => {
+              draft.opusModelId = v;
+            }),
+            makeOptionalModelSelect(draft.haikuModelId, "Haiku 档位模型 (ANTHROPIC_DEFAULT_HAIKU_MODEL)", (v) => {
+              draft.haikuModelId = v;
+            }),
+          ),
+          el(
+            "label",
+            "switch-wrap",
+            routeCheckbox,
+            el("span", { text: "使用 /antigravity 路由前缀（仅在选择反重力 Claude 专属渠道时开启）" }),
+          ),
+        ),
+      );
+    }
+
+    // Row 3: Config Path, Backup Restore, and Single Primary CTA (`一键导入配置`)
+    const restoreBtn = el("button", {
+      className: "btn-secondary",
+      type: "button",
+      hidden: !cfg?.hasBackup,
+      text: "还原备份",
+      onClick: async () => {
+        restoreBtn.disabled = true;
+        try {
+          const res = await api.restoreToolConfig(clientId);
+          if (!res?.ok) {
+            showToast({ heading: "还原失败", message: res?.error || "无法恢复备份文件。", tone: "error" });
+            return;
+          }
+          await refreshToolsOnly();
+          showToast({
+            heading: `已还原 ${spec.title} 配置`,
+            message: `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`,
+            tone: "success",
+          });
+        } finally {
+          restoreBtn.disabled = false;
+        }
+      },
+    });
+
+    const importBtn = el("button", {
+      className: "btn-primary",
+      type: "button",
+      disabled: !activeGroup || !draft.modelId,
+      text: cfg?.configured ? "更新导入配置" : "一键导入配置",
+      onClick: async () => {
+        importBtn.disabled = true;
+        importBtn.textContent = "正在写入配置…";
+        try {
+          const res = await api.importToolConfig({
+            clientId,
+            groupId: draft.groupId,
+            modelId: draft.modelId,
+            ...(clientId === "claude"
+              ? {
+                  opusModelId: draft.opusModelId,
+                  haikuModelId: draft.haikuModelId,
+                  useAntigravityRoute: draft.useAntigravityRoute,
+                }
+              : {}),
+          });
+          if (!res?.ok) {
+            showToast({ heading: "配置导入未完成", message: res?.error || "请检查网络或分组权限。", tone: "error" });
+            return;
+          }
+          await refreshToolsOnly();
+          const keyHint =
+            res.keyMode === "dedicated_key"
+              ? `已签发/复用专属持久密钥（${res.keyName}）`
+              : res.keyMode === "custom_key"
+                ? "已使用自定义持久 API Key"
+                : "已自动适配桌面复合密钥与分组头路由";
+          showToast({
+            heading: `${spec.title} 配置导入成功`,
+            message: `${keyHint}，重启或新建终端即可直接使用 ${draft.modelId}。`,
+            tone: "success",
+          });
+        } finally {
+          importBtn.disabled = false;
+          importBtn.textContent = cfg?.configured ? "更新导入配置" : "一键导入配置";
+        }
+      },
+    });
+
+    const backupNote = cfg?.backupAt ? ` · 最近备份 ${formatDateTime(cfg.backupAt)}` : "";
+
+    const footerRow = el(
+      "div",
+      "group-row",
+      el(
+        "div",
+        "row-copy",
+        el(
+          "div",
+          "row-title-line",
+          el("code", { text: spec.configLabel }),
+          backupNote && el("span", { className: "section-meta tabular-nums", text: backupNote }),
+        ),
+      ),
+      el("div", "row-controls", restoreBtn, importBtn),
+    );
+
+    const groupBox = el("div", "group-box", headerRow, selectionRow, claudeDetails, footerRow);
+    container.append(groupBox);
+  }
+}
+
+async function refreshToolsOnly() {
+  const res = await api.inspectTools();
+  if (res?.ok) {
+    state.inspection = res;
+    renderToolsView();
+  }
+}
+
+async function refreshCatalogAndTools({ showFeedback = false } = {}) {
+  const refreshBtn = byId("refreshAllBtn");
+  if (refreshBtn) refreshBtn.disabled = true;
+  try {
+    const [inspected, catalogRes] = await Promise.all([api.inspectTools(), api.getCatalog()]);
+    if (inspected?.ok) state.inspection = inspected;
+    if (catalogRes?.ok && catalogRes.catalog) {
+      state.catalog = catalogRes.catalog;
+      state.catalogError = "";
+    } else {
+      state.catalogError = catalogRes?.error || "无法加载模型目录。";
+    }
+    syncDraftSelectionsFromSettingsAndCatalog();
+    renderToolsView();
+    if (showFeedback) {
+      showToast({ message: "本机工具状态与模型目录已刷新。", duration: 2400 });
+    }
+  } finally {
+    if (refreshBtn) refreshBtn.disabled = false;
+  }
+}
+
+byId("refreshAllBtn")?.addEventListener("click", () => void refreshCatalogAndTools({ showFeedback: true }));
+
+// Settings View Controls
+const setThemeSeg = bindSegmentedControl(byId("themeSegmented"), async (nextTheme) => {
+  applyTheme(nextTheme);
+  await api.updateSettings({ theme: nextTheme });
+});
+
+const setRegistrySeg = bindSegmentedControl(byId("registrySegmented"), async (nextRegistry) => {
+  const res = await api.updateSettings({ npmRegistry: nextRegistry });
+  if (res?.ok) showToast({ message: "NPM 下载源已更新。", duration: 2200 });
+});
+
+byId("saveCustomKeyBtn")?.addEventListener("click", async () => {
+  const input = byId("customApiKeyInput");
+  const raw = input.value.trim();
+  if (!raw) {
+    showToast({ message: "请输入要保存的 sk-... 密钥，或点击「清除」恢复自动签发。", tone: "error" });
+    return;
+  }
+  const res = await api.updateSettings({ customApiKey: raw });
+  if (!res?.ok) {
+    showToast({ heading: "保存失败", message: res?.error || "密钥格式无效。", tone: "error" });
+    return;
+  }
+  input.value = "";
+  showToast({ heading: "自定义密钥已保存", message: "后续一键导入将优先写入该持久密钥。", tone: "success" });
+});
+
+byId("clearCustomKeyBtn")?.addEventListener("click", async () => {
+  const res = await api.updateSettings({ customApiKey: "" });
+  if (res?.ok) {
+    byId("customApiKeyInput").value = "";
+    showToast({ message: "已清除自定义密钥，恢复自动签发模式。" });
+  }
+});
+
+byId("saveOriginBtn")?.addEventListener("click", async () => {
+  const raw = byId("settingsOriginInput").value.trim();
+  const res = await api.updateSettings({ authBaseUrlOverride: raw });
+  if (!res?.ok) {
+    showToast({ heading: "站点地址无效", message: res?.error || "请输入合法的 HTTPS 站点。", tone: "error" });
+    return;
+  }
+  showToast({
+    message: state.auth.state === "signed-in"
+      ? "新站点地址已保存，退出当前账号重新登录后生效。"
+      : "站点地址已更新。",
+    tone: "success",
+  });
+});
+
+byId("openKeysWebBtn")?.addEventListener("click", () => void api.openWebConsole("/keys"));
+byId("openUsageWebBtn")?.addEventListener("click", () => void api.openWebConsole("/usage"));
+
+createArmedButton(byId("signOutBtn"), {
+  idleLabel: "退出登录",
+  armedLabel: "再次点击确认退出",
+  idleClass: "btn-secondary",
+  armedClass: "btn-danger",
+  onConfirm: async () => {
+    await api.signOut();
+  },
+});
+
+function renderSettingsState() {
+  const s = state.settings;
+  const meta = state.settingsMeta;
+  if (!s) return;
+
+  applyTheme(s.theme);
+  setThemeSeg(s.theme);
+  setRegistrySeg(s.npmRegistry);
+
+  const customKeyStatus = byId("customKeyStatusText");
+  const clearKeyBtn = byId("clearCustomKeyBtn");
+  if (s.hasCustomApiKey) {
+    customKeyStatus.textContent = `当前已配置自定义持久密钥：${s.customApiKeyMasked}（一键导入时将优先使用该密钥）。`;
+    clearKeyBtn.hidden = false;
+  } else {
+    customKeyStatus.textContent = "默认留空即可：导入时会自动签发或复用该分组专属的永久密钥（未升级后端时自动回退至桌面复合密钥）。";
+    clearKeyBtn.hidden = true;
+  }
+
+  const effectiveOrigin = meta?.effectiveAuthOrigin || "https://blushapi.com";
+  byId("originStatusText").textContent = `当前生效地址：${effectiveOrigin}${meta?.authOriginSource === "env" ? "（由环境变量锁定）" : ""}`;
+  if (document.activeElement !== byId("settingsOriginInput")) {
+    byId("settingsOriginInput").value = s.authBaseUrlOverride || "";
+  }
+  if (document.activeElement !== byId("preLoginOriginInput")) {
+    byId("preLoginOriginInput").value = s.authBaseUrlOverride || "";
+  }
+}
+
+// IPC Event Subscriptions & Initial Bootstrap
+api.onSettingsChange(({ settings, meta }) => {
+  state.settings = settings;
+  state.settingsMeta = meta;
+  renderSettingsState();
+});
+
+api.onAuthStatus((nextStatus) => {
+  const wasSignedIn = state.auth.state === "signed-in";
+  state.auth = nextStatus;
+  renderAuthStage();
+
+  if (nextStatus.state === "signed-in") {
+    renderAccountSummary();
+    navigateTo(state.activeView);
+    if (!wasSignedIn) {
+      void refreshCatalogAndTools();
+    }
+  } else {
+    state.catalog = null;
+    state.catalogError = "";
+    rechargePanel.teardown();
+    navigateTo("tools");
+  }
+});
+
+async function bootstrap() {
+  const [{ settings, meta }, authStatus] = await Promise.all([
+    api.getSettings(),
+    api.getAuthStatus(),
+  ]);
+  state.settings = settings;
+  state.settingsMeta = meta;
+  state.auth = authStatus;
+
+  renderSettingsState();
+  renderAuthStage();
+
+  if (authStatus.state === "signed-in") {
+    renderAccountSummary();
+    navigateTo("tools");
+    await refreshCatalogAndTools();
+  } else {
+    navigateTo("tools");
+  }
+}
+
+void bootstrap();

@@ -1,0 +1,480 @@
+/**
+ * main.mjs is BlushHub's Electron main-process entry point.
+ *
+ * It serves the sandboxed renderer over the privileged `blushhub://app`
+ * custom protocol, validates IPC sender identity on every channel, coordinates
+ * BlushAPI PKCE authentication, loads model catalogs, runs allowlisted tool
+ * installations, writes & restores CLI/IDE configs, and manages built-in
+ * balance recharge and redeem-code flows.
+ */
+import { app, BrowserWindow, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
+import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
+import { createClientConfigManager } from "./client-configs.mjs";
+import { createPaymentWindowController } from "./payment-window.mjs";
+import { createRechargeClient } from "./recharge.mjs";
+import { createSettingsStore, resolveEffectiveAuthOrigin } from "./settings.mjs";
+import {
+  createToolInstaller,
+  detectRuntimeAndTools,
+  getUserEnvVar,
+  OFFICIAL_DOWNLOAD_URLS,
+  setUserEnvVar,
+} from "./tool-installer.mjs";
+
+const APP_PAGE = "blushhub://app/index.html";
+const ALLOWED_CONSOLE_PATHS = new Set(["/", "/keys", "/usage", "/redeem", "/purchase", "/models"]);
+
+const STATIC_ASSETS = new Map([
+  ["/index.html", new URL("./renderer/index.html", import.meta.url)],
+  ["/styles.css", new URL("./renderer/styles.css", import.meta.url)],
+  ["/logo.svg", new URL("./renderer/logo.svg", import.meta.url)],
+  ["/dom.js", new URL("./renderer/dom.js", import.meta.url)],
+  ["/dialog-controls.js", new URL("./renderer/dialog-controls.js", import.meta.url)],
+  ["/qr-svg.js", new URL("./renderer/qr-svg.js", import.meta.url)],
+  ["/recharge-panel.js", new URL("./renderer/recharge-panel.js", import.meta.url)],
+  ["/renderer.js", new URL("./renderer/renderer.js", import.meta.url)],
+]);
+
+protocol.registerSchemesAsPrivileged([
+  { scheme: "blushhub", privileges: { standard: true, secure: true, supportFetchAPI: true } },
+]);
+
+app.setName("BlushHub");
+
+function openMainWindow() {
+  Menu.setApplicationMenu(null);
+  const isSmokeTest = process.env.BLUSHHUB_SMOKE_TEST === "1";
+  const win = new BrowserWindow({
+    title: "BlushHub",
+    width: 1080,
+    height: 740,
+    minWidth: 780,
+    minHeight: 560,
+    show: !isSmokeTest,
+    frame: false,
+    resizable: true,
+    backgroundColor: "#070708",
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
+      nodeIntegration: false,
+      contextIsolation: true,
+      sandbox: true,
+    },
+  });
+  win.setMenuBarVisibility(false);
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (event) => event.preventDefault());
+  win.webContents.on("will-attach-webview", (event) => event.preventDefault());
+  win.webContents.session.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  win.webContents.session.setPermissionCheckHandler(() => false);
+  if (isSmokeTest) {
+    const smokeErrors = [];
+    win.webContents.on("console-message", (_event, level, message) => {
+      if (level >= 3) smokeErrors.push(message);
+    });
+    win.webContents.on("did-finish-load", async () => {
+      try {
+        await new Promise((r) => setTimeout(r, 350));
+        const hasSignIn = await win.webContents.executeJavaScript(
+          'Boolean(document.getElementById("signInBtn") && typeof window.blushHub?.getSettings === "function")',
+        );
+        if (!hasSignIn || smokeErrors.length > 0) {
+          process.stderr.write(`SMOKE_FAILED: hasSignIn=${hasSignIn} errors=${smokeErrors.join(" | ")}\n`);
+          app.exit(1);
+          return;
+        }
+        process.stdout.write("SMOKE_OK\n");
+        app.exit(0);
+      } catch (err) {
+        process.stderr.write(`SMOKE_EXCEPTION: ${err}\n`);
+        app.exit(1);
+      }
+    });
+  }
+  void win.loadURL(APP_PAGE).catch(() => {
+    process.stderr.write("无法加载 BlushHub 桌面界面。\n");
+    app.exit(1);
+  });
+  return win;
+}
+
+async function startBlushHub() {
+  protocol.handle("blushhub", (request) => {
+    const url = new URL(request.url);
+    const asset = url.hostname === "app" && request.method === "GET" && STATIC_ASSETS.get(url.pathname);
+    return asset ? net.fetch(asset.href) : new Response(null, { status: 404 });
+  });
+
+  const userData = app.getPath("userData");
+  const settingsStore = createSettingsStore(join(userData, "settings.json"));
+  await settingsStore.load();
+
+  function settingsMeta(current = settingsStore.get()) {
+    return {
+      ...resolveEffectiveAuthOrigin(current),
+      version: app.getVersion(),
+    };
+  }
+
+  const window = openMainWindow();
+  let closing = false;
+  let cachedCatalog = null;
+
+  const configManager = createClientConfigManager({
+    backupRoot: join(userData, "config-backups"),
+    setUserEnv: setUserEnvVar,
+    getUserEnv: getUserEnvVar,
+  });
+
+  const installer = createToolInstaller({
+    openExternal: (url) => shell.openExternal(url),
+    onProgress(progress) {
+      if (!closing && !window.isDestroyed()) {
+        window.webContents.send("blushhub:install-progress", progress);
+      }
+    },
+  });
+
+  let recharge;
+  let paymentWindow;
+
+  const auth = createDesktopAuth({
+    origin: settingsMeta().effectiveAuthOrigin,
+    store: createEncryptedSessionStore(join(userData, "desktop-session.bin"), safeStorage),
+    openExternal: (url) => shell.openExternal(url),
+    notify(status) {
+      if (status.state !== "signed-in") {
+        cachedCatalog = null;
+        recharge?.clear();
+        paymentWindow?.close();
+      }
+      if (!closing && !window.isDestroyed()) {
+        window.webContents.send("blushhub:auth-status", status);
+        if (status.state === "signed-in") {
+          if (window.isMinimized()) window.restore();
+          window.focus();
+        }
+      }
+    },
+  });
+
+  recharge = createRechargeClient({
+    getGateway: () => auth.getGateway(),
+    revalidateAuth: () => auth.revalidate(),
+  });
+
+  paymentWindow = createPaymentWindowController({
+    createBrowserWindow: (opts) => new BrowserWindow(opts),
+    getParentWindow: () => window,
+    getPaymentTarget: (orderId) => recharge.getOrderPaymentTarget(orderId),
+  });
+
+  settingsStore.onChange(() => {
+    if (!closing && !window.isDestroyed()) {
+      window.webContents.send("blushhub:settings-change", {
+        settings: settingsStore.getPublic(),
+        meta: settingsMeta(),
+      });
+    }
+  });
+
+  function isTrusted(event) {
+    return (
+      !closing &&
+      !window.isDestroyed() &&
+      event.sender === window.webContents &&
+      event.senderFrame === window.webContents.mainFrame &&
+      event.senderFrame?.url === APP_PAGE
+    );
+  }
+
+  function handleTrusted(channel, handler) {
+    ipcMain.handle(channel, async (event, payload) => {
+      if (!isTrusted(event)) return { ok: false, error: "请求来源无效。" };
+      try {
+        return await handler(payload);
+      } catch (error) {
+        return { ok: false, error: error instanceof Error ? error.message : "操作失败，请重试。" };
+      }
+    });
+  }
+
+  function syncOriginIfSignedOut() {
+    const nextOrigin = settingsMeta().effectiveAuthOrigin;
+    if (nextOrigin !== auth.getOrigin()) {
+      return !auth.setOrigin(nextOrigin);
+    }
+    return false;
+  }
+
+  // Window IPC
+  window.on("maximize", () => {
+    if (!closing && !window.isDestroyed()) window.webContents.send("blushhub:window-state", { maximized: true });
+  });
+  window.on("unmaximize", () => {
+    if (!closing && !window.isDestroyed()) window.webContents.send("blushhub:window-state", { maximized: false });
+  });
+  handleTrusted("blushhub:window-minimize", () => { window.minimize(); return { ok: true }; });
+  handleTrusted("blushhub:window-toggle-maximize", () => {
+    if (window.isMaximized()) window.unmaximize();
+    else window.maximize();
+    return { maximized: window.isMaximized() };
+  });
+  handleTrusted("blushhub:window-close", () => { window.close(); return { ok: true }; });
+  handleTrusted("blushhub:get-window-state", () => ({ maximized: window.isMaximized() }));
+
+  // Auth IPC
+  handleTrusted("blushhub:auth-status", () => auth.getStatus());
+  handleTrusted("blushhub:sign-in", () => {
+    syncOriginIfSignedOut();
+    return auth.signIn();
+  });
+  handleTrusted("blushhub:reopen-authorize", () => auth.reopenAuthorizePage());
+  handleTrusted("blushhub:cancel-sign-in", () => auth.cancelSignIn());
+  handleTrusted("blushhub:retry-session", () => {
+    syncOriginIfSignedOut();
+    return auth.restore();
+  });
+  handleTrusted("blushhub:refresh-profile", () => auth.refreshProfile());
+  handleTrusted("blushhub:sign-out", async () => {
+    const res = await auth.signOut();
+    syncOriginIfSignedOut();
+    return res;
+  });
+  handleTrusted("blushhub:open-web-console", async (subpath) => {
+    const safeSubpath = typeof subpath === "string" && ALLOWED_CONSOLE_PATHS.has(subpath) ? subpath : "/";
+    const origin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
+    await shell.openExternal(new URL(safeSubpath, origin).href);
+    return { ok: true };
+  });
+
+  // Catalog IPC
+  handleTrusted("blushhub:get-catalog", async () => {
+    const gateway = auth.getGateway();
+    if (!gateway) return { ok: false, code: "NOT_SIGNED_IN", error: "请先登录 BlushHub。" };
+    const loaded = await loadFullCatalog(gateway);
+    if (!loaded.ok) {
+      if (loaded.code === "UNAUTHORIZED") void auth.revalidate();
+      return loaded;
+    }
+    cachedCatalog = loaded.catalog;
+    return loaded;
+  });
+
+  // Tool inspection, installation, config import/restore & launch IPC
+  async function inspectAllTools() {
+    const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
+    const [detected, codexCfg, claudeCfg, agyCfg] = await Promise.all([
+      detectRuntimeAndTools(),
+      configManager.inspectToolConfig("codex", expectedOrigin),
+      configManager.inspectToolConfig("claude", expectedOrigin),
+      configManager.inspectToolConfig("antigravity", expectedOrigin),
+    ]);
+    return {
+      ok: true,
+      runtime: detected.runtime,
+      tools: {
+        codex: { ...detected.tools.codex, config: codexCfg },
+        claude: { ...detected.tools.claude, config: claudeCfg },
+        antigravity: { ...detected.tools.antigravity, config: agyCfg },
+      },
+    };
+  }
+
+  handleTrusted("blushhub:inspect-tools", inspectAllTools);
+
+  handleTrusted("blushhub:install-tool", async (target) => {
+    if (!["nodejs", "codex", "claude", "antigravity"].includes(target)) {
+      return { ok: false, error: "不支持的安装目标。" };
+    }
+    const { npmRegistry } = settingsStore.get();
+    const res = await installer.install(target, { npmRegistry });
+    const snapshot = await inspectAllTools();
+    return { ...res, inspection: snapshot };
+  });
+
+  handleTrusted("blushhub:cancel-install", () => installer.cancelActiveInstall());
+
+  handleTrusted("blushhub:import-tool-config", async (payload) => {
+    const gateway = auth.getGateway();
+    if (!gateway) return { ok: false, error: "请先登录 BlushAPI 账号后再一键导入。" };
+    const clientId = payload?.clientId;
+    if (!["codex", "claude", "antigravity"].includes(clientId)) {
+      return { ok: false, error: "不支持的客户端类型。" };
+    }
+    const groupId = Number(payload?.groupId);
+    const modelId = typeof payload?.modelId === "string" ? payload.modelId.trim() : "";
+    if (!Number.isSafeInteger(groupId) || groupId <= 0 || !modelId) {
+      return { ok: false, error: "请先选择要导入的分组和模型。" };
+    }
+
+    if (!cachedCatalog) {
+      const loaded = await loadFullCatalog(gateway);
+      if (loaded.ok) cachedCatalog = loaded.catalog;
+    }
+    const group = cachedCatalog?.groups?.find((g) => g.id === groupId);
+    if (!group) {
+      return { ok: false, error: "所选分组不存在或当前账号无权访问，请刷新模型目录。" };
+    }
+    const targetModel = group.models.find((m) => m.id === modelId);
+    if (!targetModel || !modelMatchesClient(targetModel, clientId)) {
+      return { ok: false, error: "所选模型不支持当前客户端的通信协议，请重新选择。" };
+    }
+
+    const currentSettings = settingsStore.get();
+    const cred = await resolveClientCredential(gateway, {
+      client: clientId,
+      groupId,
+      customApiKey: currentSettings.customApiKey,
+    });
+    if (!cred.ok) {
+      if (cred.code === "UNAUTHORIZED") void auth.revalidate();
+      return cred;
+    }
+
+    const detected = await detectRuntimeAndTools();
+    const compatibleGroupModels = group.models
+      .filter((m) => modelMatchesClient(m, clientId))
+      .map((m) => m.id);
+
+    const opusModelId = typeof payload?.opusModelId === "string" ? payload.opusModelId.trim() : "";
+    const haikuModelId = typeof payload?.haikuModelId === "string" ? payload.haikuModelId.trim() : "";
+
+    const imported = await configManager.importConfig(clientId, {
+      origin: gateway.origin,
+      apiKey: cred.apiKey,
+      groupId,
+      groupName: group.name,
+      modelId,
+      opusModelId,
+      haikuModelId,
+      groupModels: compatibleGroupModels,
+      groupHeader: cred.groupHeader,
+      useAntigravityRoute: clientId === "claude" && Boolean(payload?.useAntigravityRoute),
+      nodeExecutable: detected.runtime.nodePath || "node",
+    });
+    if (!imported.ok) return imported;
+
+    // Persist user's group & model preference for this client.
+    await settingsStore.update({
+      ...(clientId === "claude" && typeof payload?.useAntigravityRoute === "boolean"
+        ? { claudeUseAntigravityRoute: payload.useAntigravityRoute }
+        : {}),
+      toolSelections: {
+        [clientId]: {
+          groupId,
+          modelId,
+          ...(clientId === "claude" ? { opusModelId, haikuModelId } : {}),
+        },
+      },
+    });
+
+    return {
+      ok: true,
+      keyMode: cred.mode,
+      keyName: cred.keyName,
+      filesWritten: imported.filesWritten,
+      configStatus: imported.status,
+    };
+  });
+
+  handleTrusted("blushhub:restore-tool-config", async (clientId) => {
+    if (!["codex", "claude", "antigravity"].includes(clientId)) {
+      return { ok: false, error: "不支持的客户端类型。" };
+    }
+    const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
+    return await configManager.restoreConfig(clientId, expectedOrigin);
+  });
+
+  handleTrusted("blushhub:launch-tool", async (target) => {
+    if (!["codex", "claude", "antigravity"].includes(target)) {
+      return { ok: false, error: "不支持的启动目标。" };
+    }
+    return await installer.launchTool(target);
+  });
+
+  handleTrusted("blushhub:open-official-docs", async (target) => {
+    const url = OFFICIAL_DOWNLOAD_URLS[target];
+    if (!url) return { ok: false, error: "未知的链接目标。" };
+    await shell.openExternal(url);
+    return { ok: true };
+  });
+
+  // Recharge & Redeem IPC
+  handleTrusted("blushhub:recharge-info", () => recharge.getInfo());
+  handleTrusted("blushhub:recharge-create-order", (payload) => recharge.createOrder(payload));
+  handleTrusted("blushhub:recharge-get-order", (orderId) => recharge.getOrder(orderId));
+  handleTrusted("blushhub:recharge-verify-order", async (outTradeNo) => {
+    const res = await recharge.verifyOrder(outTradeNo);
+    if (res.ok && res.order?.status === "COMPLETED") {
+      paymentWindow.close(res.order.orderId);
+      void auth.refreshProfile();
+    }
+    return res;
+  });
+  handleTrusted("blushhub:recharge-cancel-order", async (orderId) => {
+    paymentWindow.close(orderId);
+    const res = await recharge.cancelOrder(orderId);
+    if (res.ok && res.alreadyPaid) void auth.refreshProfile();
+    return res;
+  });
+  handleTrusted("blushhub:recharge-list-orders", (params) => recharge.listOrders(params));
+  handleTrusted("blushhub:recharge-open-window", (orderId) => paymentWindow.open(orderId));
+  handleTrusted("blushhub:recharge-open-external", async (orderId) => {
+    const url = recharge.getOrderPaymentUrl(orderId);
+    if (!url) return { ok: false, error: "该订单没有可在外部浏览器打开的支付链接。" };
+    await shell.openExternal(url);
+    return { ok: true };
+  });
+  handleTrusted("blushhub:recharge-redeem", async (code) => {
+    const res = await recharge.redeemCode(code);
+    if (res.ok) await auth.refreshProfile();
+    return res;
+  });
+  handleTrusted("blushhub:recharge-redeem-history", (params) => recharge.listRedeemHistory(params));
+
+  // Settings IPC
+  handleTrusted("blushhub:get-settings", () => ({
+    settings: settingsStore.getPublic(),
+    meta: settingsMeta(),
+  }));
+  handleTrusted("blushhub:update-settings", async (patch) => {
+    const res = await settingsStore.update(patch);
+    if (!res.ok) return res;
+    const requiresReauth = syncOriginIfSignedOut();
+    return { ...res, meta: settingsMeta(), ...(requiresReauth ? { requiresReauth: true } : {}) };
+  });
+  handleTrusted("blushhub:reset-settings", async () => {
+    const res = await settingsStore.reset();
+    const requiresReauth = syncOriginIfSignedOut();
+    return { ...res, meta: settingsMeta(), ...(requiresReauth ? { requiresReauth: true } : {}) };
+  });
+
+  app.on("second-instance", () => {
+    if (window.isMinimized()) window.restore();
+    window.focus();
+  });
+
+  window.on("close", () => {
+    closing = true;
+    installer.cancelActiveInstall();
+    paymentWindow.close();
+    auth.close();
+  });
+  window.on("closed", () => app.quit());
+
+  void auth.restore();
+}
+
+if (app.requestSingleInstanceLock()) {
+  void app.whenReady().then(startBlushHub).catch(() => {
+    process.stderr.write("无法启动 BlushHub 桌面应用。\n");
+    app.exit(1);
+  });
+} else {
+  app.quit();
+}
