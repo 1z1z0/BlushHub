@@ -8,6 +8,7 @@
  * balance recharge and redeem-code flows.
  */
 import { app, BrowserWindow, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
+import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
@@ -47,6 +48,13 @@ app.setName("BlushHub");
 function openMainWindow() {
   Menu.setApplicationMenu(null);
   const isSmokeTest = process.env.BLUSHHUB_SMOKE_TEST === "1";
+  const packagedIcon = process.resourcesPath ? join(process.resourcesPath, "icon.ico") : "";
+  const devIcon = fileURLToPath(new URL("../build/icon.ico", import.meta.url));
+  const windowIcon = packagedIcon && existsSync(packagedIcon)
+    ? packagedIcon
+    : existsSync(devIcon)
+      ? devIcon
+      : undefined;
   const win = new BrowserWindow({
     title: "BlushHub",
     width: 1080,
@@ -58,6 +66,7 @@ function openMainWindow() {
     resizable: true,
     backgroundColor: "#070708",
     autoHideMenuBar: true,
+    ...(windowIcon ? { icon: windowIcon } : {}),
     webPreferences: {
       preload: fileURLToPath(new URL("./preload.cjs", import.meta.url)),
       nodeIntegration: false,

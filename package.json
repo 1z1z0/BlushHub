@@ -1,6 +1,7 @@
 {
   "name": "blush-hub",
   "version": "0.1.0",
+  "author": "BlushAPI",
   "private": true,
   "description": "BlushHub — AI 编程工具（Codex / Claude Code / Antigravity）一键下载、BlushAPI 模型一键导入与内置充值启动器",
   "type": "module",
@@ -15,21 +16,51 @@
     "test": "node --test --test-timeout=30000",
     "test:smoke": "electron .",
     "pack:dir": "electron-builder --dir",
-    "pack:win": "electron-builder --win nsis portable"
+    "pack:win": "electron-builder --win portable zip",
+    "pack:installer": "electron-builder --win nsis portable zip"
   },
   "build": {
     "appId": "com.blushapi.blushhub",
     "productName": "BlushHub",
+    "npmRebuild": false,
+    "electronDist": "node_modules/electron/dist",
     "files": [
       "desktop/**/*",
       "THIRD_PARTY_NOTICES.md",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
+      }
+    ],
     "win": {
+      "icon": "build/icon.ico",
       "target": [
-        "nsis",
-        "portable"
+        {
+          "target": "portable",
+          "arch": ["x64"]
+        },
+        {
+          "target": "zip",
+          "arch": ["x64"]
+        }
       ]
+    },
+    "artifactName": "BlushHub-${version}-win-${arch}.${ext}",
+    "nsis": {
+      "artifactName": "BlushHub-Setup-${version}.exe",
+      "oneClick": false,
+      "perMachine": false,
+      "allowElevation": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "installerLanguages": ["zh_CN", "en_US"]
+    },
+    "portable": {
+      "artifactName": "BlushHub-Portable-${version}.exe"
     }
   },
   "devDependencies": {
