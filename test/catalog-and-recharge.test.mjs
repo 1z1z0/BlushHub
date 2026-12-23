@@ -239,6 +239,84 @@ test("recharge client validates SSRF-safe payment URLs, creates idempotent order
   assert.equal(redeemRes.receipt.value, 25);
 });
 
+test("web_jwt session loads /groups/available catalog, provisions /api/v1/keys single-group key, and routes recharge to /api/v1/payment/*", async () => {
+  const webGateway = {
+    origin: "https://blushapi.com",
+    baseUrl: "https://blushapi.com/v1",
+    credentialKind: "web_jwt",
+    apiKey: "eyJhbGciOiJIUzI1NiJ9.webjwt",
+    capabilities: { desktopRecharge: true },
+  };
+
+  const catRes = await loadFullCatalog(webGateway, async (url) => {
+    const u = new URL(String(url));
+    if (u.pathname === "/api/v1/groups/available") {
+      return jsonResponse(200, {
+        code: 0,
+        data: [
+          {
+            id: 24,
+            name: "Codex Team",
+            rate_multiplier: 0.1,
+            allowed_protocols: ["openai_responses"],
+            models: ["gpt-5.4"],
+          },
+        ],
+      });
+    }
+    if (u.pathname === "/api/v1/groups/rates") {
+      return jsonResponse(200, { code: 0, data: { "24": 0.07 } });
+    }
+    return jsonResponse(200, { code: 0, data: [] });
+  });
+  assert.equal(catRes.ok, true);
+  assert.equal(catRes.catalog.groups[0].rate, 0.07);
+  assert.equal(modelMatchesClient(catRes.catalog.groups[0].models[0], "codex"), true);
+
+  let createdPayload = null;
+  const keyRes = await resolveClientCredential(
+    webGateway,
+    { client: "codex", groupId: 24, groupName: "Codex Team" },
+    async (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v1/keys" && (!init?.method || init.method === "GET")) {
+        return jsonResponse(200, { code: 0, data: { items: [] } });
+      }
+      if (u.pathname === "/api/v1/keys" && init?.method === "POST") {
+        createdPayload = JSON.parse(init.body);
+        return jsonResponse(200, {
+          code: 0,
+          data: { id: 88, name: createdPayload.name, key: "sk-web-permanent-123" },
+        });
+      }
+      return jsonResponse(404, {});
+    },
+  );
+  assert.equal(keyRes.ok, true);
+  assert.equal(keyRes.mode, "dedicated_key");
+  assert.equal(keyRes.apiKey, "sk-web-permanent-123");
+  assert.equal(createdPayload.is_composite, false);
+  assert.equal(createdPayload.group_id, 24);
+
+  let paymentInfoCalled = false;
+  const webRecharge = createRechargeClient({
+    getGateway: () => webGateway,
+    fetcher: async (url) => {
+      if (new URL(String(url)).pathname === "/api/v1/payment/checkout-info") {
+        paymentInfoCalled = true;
+        return jsonResponse(200, {
+          code: 0,
+          data: { base_currency: "CNY", methods: [{ type: "alipay", name: "支付宝" }], plans: [] },
+        });
+      }
+      return jsonResponse(404, {});
+    },
+  });
+  const infoRes = await webRecharge.getInfo();
+  assert.equal(infoRes.ok, true);
+  assert.equal(paymentInfoCalled, true);
+});
+
 test("IPC channel parity, static assets existence, and strict CSP compliance (no innerHTML or inline style)", async () => {
   const preloadSrc = await readFile(join(PROJECT_ROOT, "desktop", "preload.cjs"), "utf8");
   const mainSrc = await readFile(join(PROJECT_ROOT, "desktop", "main.mjs"), "utf8");

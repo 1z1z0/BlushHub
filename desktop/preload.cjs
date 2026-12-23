@@ -21,6 +21,7 @@ contextBridge.exposeInMainWorld("blushHub", {
   // Auth & account profile
   getAuthStatus: () => ipcRenderer.invoke("blushhub:auth-status"),
   signIn: () => ipcRenderer.invoke("blushhub:sign-in"),
+  signInPkce: () => ipcRenderer.invoke("blushhub:sign-in-pkce"),
   reopenAuthorizePage: () => ipcRenderer.invoke("blushhub:reopen-authorize"),
   cancelSignIn: () => ipcRenderer.invoke("blushhub:cancel-sign-in"),
   retrySession: () => ipcRenderer.invoke("blushhub:retry-session"),

@@ -7,7 +7,7 @@
  * installations, writes & restores CLI/IDE configs, and manages built-in
  * balance recharge and redeem-code flows.
  */
-import { app, BrowserWindow, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
+import { app, BrowserWindow, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ import { createClientConfigManager } from "./client-configs.mjs";
 import { createPaymentWindowController } from "./payment-window.mjs";
 import { createRechargeClient } from "./recharge.mjs";
 import { createSettingsStore, resolveEffectiveAuthOrigin } from "./settings.mjs";
+import { createWebLoginWindowController } from "./web-login-window.mjs";
 import {
   createToolInstaller,
   detectRuntimeAndTools,
@@ -161,10 +162,18 @@ async function startBlushHub() {
   let recharge;
   let paymentWindow;
 
+  const webLoginWindow = createWebLoginWindowController({
+    createBrowserWindow: (opts) => new BrowserWindow(opts),
+    getParentWindow: () => window,
+    sessionFromPartition: (part) => session.fromPartition(part),
+  });
+
   const auth = createDesktopAuth({
     origin: settingsMeta().effectiveAuthOrigin,
     store: createEncryptedSessionStore(join(userData, "desktop-session.bin"), safeStorage),
     openExternal: (url) => shell.openExternal(url),
+    webLoginWindow,
+    onDiagnosticLog: (line) => logFatalStartup(line),
     notify(status) {
       if (status.state !== "signed-in") {
         cachedCatalog = null;
@@ -251,6 +260,10 @@ async function startBlushHub() {
   handleTrusted("blushhub:sign-in", () => {
     syncOriginIfSignedOut();
     return auth.signIn();
+  });
+  handleTrusted("blushhub:sign-in-pkce", () => {
+    syncOriginIfSignedOut();
+    return auth.signInPkce();
   });
   handleTrusted("blushhub:reopen-authorize", () => auth.reopenAuthorizePage());
   handleTrusted("blushhub:cancel-sign-in", () => auth.cancelSignIn());
@@ -348,6 +361,7 @@ async function startBlushHub() {
     const cred = await resolveClientCredential(gateway, {
       client: clientId,
       groupId,
+      groupName: group.name,
       customApiKey: currentSettings.customApiKey,
     });
     if (!cred.ok) {

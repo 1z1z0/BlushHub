@@ -138,6 +138,7 @@ byId("gotoRedeemBtn")?.addEventListener("click", () => navigateTo("recharge", { 
 
 // Auth Controls
 byId("signInBtn")?.addEventListener("click", () => void api.signIn());
+byId("signInPkceBtn")?.addEventListener("click", () => void api.signInPkce());
 byId("reopenAuthBtn")?.addEventListener("click", async () => {
   const res = await api.reopenAuthorizePage();
   if (!res?.ok) showToast({ message: res?.error || "无法重新打开浏览器。", tone: "error" });
@@ -179,6 +180,7 @@ function renderAuthStage() {
   const titleNode = byId("authStateTitle");
   const descNode = byId("authStateDesc");
   const signInBtn = byId("signInBtn");
+  const signInPkceBtn = byId("signInPkceBtn");
   const reopenBtn = byId("reopenAuthBtn");
   const retryBtn = byId("retrySessionBtn");
   const cancelBtn = byId("cancelSignInBtn");
@@ -187,20 +189,26 @@ function renderAuthStage() {
     titleNode.textContent = "正在验证本机安全会话…";
     descNode.textContent = "正在与 BlushAPI 核对登录状态与账户额度。";
     signInBtn.disabled = true;
+    if (signInPkceBtn) signInPkceBtn.hidden = true;
     reopenBtn.hidden = true;
     retryBtn.hidden = true;
     cancelBtn.hidden = true;
   } else if (st.state === "waiting-browser") {
-    titleNode.textContent = "等待浏览器完成授权…";
-    descNode.textContent = "已在系统默认浏览器打开 BlushAPI 授权页面，确认授权后将自动返回客户端。";
+    const isWebWin = st.loginMode === "web-window";
+    titleNode.textContent = isWebWin ? "请在弹出的登录窗口中登录…" : "等待浏览器完成授权…";
+    descNode.textContent = isWebWin
+      ? "支持邮箱密码、LinuxDo、Google、微信等方式登录，登录成功后窗口将自动关闭并同步账号数据。"
+      : "已在系统默认浏览器打开 BlushAPI 授权页面，确认授权后将自动返回客户端。";
     signInBtn.disabled = true;
-    reopenBtn.hidden = !st.canReopenBrowser;
+    if (signInPkceBtn) signInPkceBtn.hidden = true;
+    reopenBtn.hidden = isWebWin ? false : !st.canReopenBrowser;
     retryBtn.hidden = true;
     cancelBtn.hidden = false;
   } else if (st.state === "exchanging") {
-    titleNode.textContent = "正在签发桌面安全凭证…";
-    descNode.textContent = "已收到授权回调，正在建立加密会话。";
+    titleNode.textContent = "正在建立安全会话并同步余额…";
+    descNode.textContent = "已获取授权凭证，正在拉取账户信息。";
     signInBtn.disabled = true;
+    if (signInPkceBtn) signInPkceBtn.hidden = true;
     reopenBtn.hidden = true;
     retryBtn.hidden = true;
     cancelBtn.hidden = true;
@@ -208,6 +216,10 @@ function renderAuthStage() {
     titleNode.textContent = "使用 BlushAPI 账号登录";
     descNode.textContent = "支持一键拉取所有已授权模型分组、自动配置本地编程工具并同步账户余额。";
     signInBtn.disabled = false;
+    if (signInPkceBtn) {
+      signInPkceBtn.hidden = false;
+      signInPkceBtn.disabled = false;
+    }
     reopenBtn.hidden = true;
     retryBtn.hidden = !st.canRetrySaved;
     cancelBtn.hidden = true;

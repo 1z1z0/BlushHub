@@ -455,6 +455,7 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     }
     return {
       origin,
+      credentialKind: gateway.credentialKind || "desktop_api_key",
       apiKey: gateway.apiKey,
       generation: sessionGeneration,
       capabilities: gateway.capabilities ?? null,
@@ -499,13 +500,26 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     });
   }
 
+  function resolveEndpointPath(session, path, method) {
+    if (session.credentialKind === "web_jwt") {
+      if (path === "info") return "/api/v1/payment/checkout-info";
+      if (path === "orders" && method === "GET") return "/api/v1/payment/orders/my";
+      if (path === "orders" && method === "POST") return "/api/v1/payment/orders";
+      if (path === "orders/verify") return "/api/v1/payment/orders/verify";
+      if (path.startsWith("orders/")) return `/api/v1/payment/${path}`;
+      if (path === "redeem") return "/api/v1/redeem";
+      if (path === "redeem/history") return "/api/v1/redeem/history";
+    }
+    return `/api/v1/desktop/recharge/${path}`;
+  }
+
   async function requestJson(path, { method = "GET", body, query, extraHeaders, isInfoProbe = false } = {}) {
     const session = resolveSession();
     if (!session) return { ok: false, code: "NOT_SIGNED_IN", error: "请先登录 BlushHub。" };
-    if (!isInfoProbe && session.capabilities?.desktopRecharge === false) {
+    if (!isInfoProbe && session.credentialKind !== "web_jwt" && session.capabilities?.desktopRecharge === false) {
       return { ok: false, status: 404, code: "NOT_SUPPORTED", error: "当前站点暂未开通桌面端内置充值。" };
     }
-    const url = new URL(`/api/v1/desktop/recharge/${path}`, session.origin);
+    const url = new URL(resolveEndpointPath(session, path, method), session.origin);
     if (query) {
       for (const [k, v] of Object.entries(query)) {
         if (v !== undefined && v !== null && v !== "") url.searchParams.set(k, String(v));

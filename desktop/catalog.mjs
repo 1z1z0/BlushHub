@@ -1,10 +1,11 @@
 /**
- * catalog.mjs loads BlushAPI desktop groups and models, filters eligible
- * groups/models per coding client protocol (`openai_responses`,
- * `anthropic_messages`, `gemini_generate_content`), and resolves dedicated
- * single-group client API keys (`POST /api/v1/desktop/client-keys`) with
- * seamless fallback to the shared desktop Composite Key + `X-Blush-Group-Id`.
+ * catalog.mjs loads BlushAPI groups and models for both `web_jwt` sessions
+ * (`/api/v1/groups/available` + `/api/v1/keys`) and `desktop_api_key` sessions
+ * (`/api/v1/desktop/catalog` + `/api/v1/desktop/client-keys`), filters eligible
+ * groups/models per coding client protocol, and provisions or reuses dedicated
+ * permanent single-group `sk-...` API keys.
  */
+import { randomUUID } from "node:crypto";
 import { normalizeCapabilities } from "./auth.mjs";
 
 const REQUEST_TIMEOUT_MS = 12_000;
@@ -13,6 +14,12 @@ export const CLIENT_PROTOCOL_REQUIREMENTS = Object.freeze({
   codex: Object.freeze(["openai_responses", "openai_chat_completions"]),
   claude: Object.freeze(["anthropic_messages"]),
   antigravity: Object.freeze(["gemini_generate_content"]),
+});
+
+const CLIENT_KEY_PREFIXES = Object.freeze({
+  codex: "BlushHub · Codex",
+  claude: "BlushHub · Claude Code",
+  antigravity: "BlushHub · Antigravity",
 });
 
 function normalizeProtocolList(item) {
@@ -31,15 +38,16 @@ function normalizeProtocolList(item) {
   return [...seen];
 }
 
-function normalizeModelItem(item) {
+function normalizeModelItem(item, fallbackProtocols = []) {
   if (typeof item === "string") {
     const id = item.trim();
-    return id && !id.includes("*") ? { id, displayName: id, protocols: [] } : null;
+    return id && !id.includes("*") ? { id, displayName: id, protocols: [...fallbackProtocols] } : null;
   }
   if (!item || typeof item !== "object") return null;
   const id = typeof item.id === "string" ? item.id.trim() : "";
   if (!id || id.includes("*")) return null;
-  const protocols = normalizeProtocolList(item);
+  const parsedProtos = normalizeProtocolList(item);
+  const protocols = parsedProtos.length > 0 ? parsedProtos : [...fallbackProtocols];
   const displayName =
     (typeof item.display_name === "string" && item.display_name.trim()) ||
     (typeof item.attributes?.display_name === "string" && item.attributes.display_name.trim()) ||
@@ -47,12 +55,6 @@ function normalizeModelItem(item) {
   return { id, displayName, protocols };
 }
 
-/**
- * modelMatchesClient reports whether `model` supports at least one protocol
- * required by `clientId` (`codex`, `claude`, or `antigravity`). When a legacy
- * gateway omits protocol lists altogether, heuristic model-family matching keeps
- * selection usable.
- */
 export function modelMatchesClient(model, clientId) {
   const required = CLIENT_PROTOCOL_REQUIREMENTS[clientId];
   if (!required || !model?.id) return false;
@@ -65,13 +67,123 @@ export function modelMatchesClient(model, clientId) {
   return !lower.startsWith("gpt-image") && !lower.startsWith("nano-banana") && !lower.startsWith("sora") && !lower.startsWith("veo");
 }
 
-/**
- * loadFullCatalog fetches the authenticated user's permitted groups from
- * `/api/v1/desktop/catalog`, enriches group model lists from public
- * `/api/v1/marketplace/models`, and probes `/api/v1/desktop/catalog?group_id=<id>`
- * for any exclusive/private groups not present in the public marketplace.
- */
+async function loadWebJwtCatalog(gateway, fetcher) {
+  const origin = gateway.origin;
+  const authHeaders = { Authorization: `Bearer ${gateway.apiKey}` };
+  const getJson = async (path, timeout = REQUEST_TIMEOUT_MS) => {
+    const res = await fetcher(new URL(path, origin), {
+      headers: authHeaders,
+      cache: "no-store",
+      redirect: "error",
+      credentials: "omit",
+      signal: AbortSignal.timeout(timeout),
+    });
+    const body = await res.json().catch(() => null);
+    return { res, body };
+  };
+
+  const [availRes, ratesRes, marketplace] = await Promise.all([
+    getJson("/api/v1/groups/available?scope=personal"),
+    getJson("/api/v1/groups/rates?scope=personal", 6_000).catch(() => null),
+    fetcher(new URL("/api/v1/marketplace/models?include_capacity=false", origin), {
+      cache: "no-store",
+      redirect: "error",
+      credentials: "omit",
+      signal: AbortSignal.timeout(5_000),
+    })
+      .then(async (r) => (r.ok ? await r.json().catch(() => null) : null))
+      .catch(() => null),
+  ]);
+
+  if (availRes.res.status === 401) {
+    return { ok: false, code: "UNAUTHORIZED", error: "登录会话已过期，请重新登录。" };
+  }
+  if (!availRes.res.ok || availRes.body?.code !== 0 || !Array.isArray(availRes.body.data)) {
+    return {
+      ok: false,
+      code: "CATALOG_ERROR",
+      error: availRes.body?.message || "无法加载当前账号可用的模型分组。",
+    };
+  }
+
+  const userRates = ratesRes?.res?.ok && ratesRes.body?.code === 0 && ratesRes.body.data && typeof ratesRes.body.data === "object"
+    ? ratesRes.body.data
+    : {};
+
+  const marketplaceByGroupId = new Map();
+  if (Array.isArray(marketplace?.data)) {
+    for (const g of marketplace.data) {
+      if (!Number.isSafeInteger(g?.id) || g.id <= 0) continue;
+      marketplaceByGroupId.set(g.id, {
+        displayBrand: typeof g.display_brand === "string" ? g.display_brand : "",
+        description: typeof g.description === "string" ? g.description : "",
+        models: (Array.isArray(g.models) ? g.models : []).map((m) => normalizeModelItem(m)).filter(Boolean),
+      });
+    }
+  }
+
+  const groups = [];
+  for (const g of availRes.body.data) {
+    if (!Number.isSafeInteger(g?.id) || g.id <= 0) continue;
+    const name = (typeof g.display_name === "string" && g.display_name.trim()) || (typeof g.name === "string" ? g.name.trim() : "");
+    if (!name) continue;
+    const market = marketplaceByGroupId.get(g.id);
+    const groupAllowedProtos = Array.isArray(g.allowed_protocols)
+      ? g.allowed_protocols.filter((p) => typeof p === "string").map((p) => p.toLowerCase())
+      : [];
+    const modelProtosMap = g.model_protocols && typeof g.model_protocols === "object" ? g.model_protocols : {};
+
+    let models = [];
+    if (market?.models?.length) {
+      models = market.models;
+    } else if (Array.isArray(g.models) && g.models.length > 0) {
+      models = g.models
+        .map((m) => {
+          const id = typeof m === "string" ? m.trim() : m?.id;
+          const perModelProtos = id && Array.isArray(modelProtosMap[id])
+            ? modelProtosMap[id].map((p) => String(p).toLowerCase())
+            : groupAllowedProtos;
+          return normalizeModelItem(m, perModelProtos);
+        })
+        .filter(Boolean);
+    }
+
+    const customRate = userRates[g.id] ?? userRates[String(g.id)];
+    const rate = typeof customRate === "number" && Number.isFinite(customRate)
+      ? customRate
+      : typeof g.rate_multiplier === "number" && Number.isFinite(g.rate_multiplier)
+        ? g.rate_multiplier
+        : null;
+
+    groups.push({
+      id: g.id,
+      name,
+      rate,
+      displayBrand: g.display_brand || market?.displayBrand || "",
+      description: g.description || market?.description || "",
+      models,
+    });
+  }
+
+  if (!groups.length) {
+    return { ok: false, code: "CATALOG_ERROR", error: "当前账号暂无任何可用的模型分组权限。" };
+  }
+
+  return {
+    ok: true,
+    catalog: {
+      activeGroupId: groups[0].id,
+      groups,
+      capabilities: gateway.capabilities ?? normalizeCapabilities(null),
+    },
+  };
+}
+
 export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
+  if (gateway?.credentialKind === "web_jwt") {
+    return loadWebJwtCatalog(gateway, fetcher);
+  }
+
   const authHeaders = { Authorization: `Bearer ${gateway.apiKey}` };
   const origin = gateway.origin;
 
@@ -112,10 +224,9 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
     const data = primaryCatalog.body.data;
     activeGroupId = Number.isSafeInteger(data.active_group_id) ? data.active_group_id : null;
     rawGroups = Array.isArray(data.groups) ? data.groups : [];
-    activeModels = (Array.isArray(data.models) ? data.models : []).map(normalizeModelItem).filter(Boolean);
+    activeModels = (Array.isArray(data.models) ? data.models : []).map((m) => normalizeModelItem(m)).filter(Boolean);
     if (data.capabilities) capabilities = normalizeCapabilities(data.capabilities);
   } else if (primaryCatalog.res.status === 409 && Array.isArray(marketplace?.data)) {
-    // Stale bound group: try previewing each marketplace group to discover permitted groups.
     for (const candidate of marketplace.data) {
       if (!Number.isSafeInteger(candidate?.id) || candidate.id <= 0) continue;
       const probe = await requestDesktop(`/api/v1/desktop/catalog?group_id=${candidate.id}`);
@@ -123,7 +234,7 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
         rawGroups = probe.body.data.groups;
         activeGroupId = candidate.id;
         activeModels = (Array.isArray(probe.body.data.models) ? probe.body.data.models : [])
-          .map(normalizeModelItem)
+          .map((m) => normalizeModelItem(m))
           .filter(Boolean);
         if (probe.body.data.capabilities) capabilities = normalizeCapabilities(probe.body.data.capabilities);
         break;
@@ -143,7 +254,7 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
   if (Array.isArray(marketplace?.data)) {
     for (const g of marketplace.data) {
       if (!Number.isSafeInteger(g?.id) || g.id <= 0) continue;
-      const models = (Array.isArray(g.models) ? g.models : []).map(normalizeModelItem).filter(Boolean);
+      const models = (Array.isArray(g.models) ? g.models : []).map((m) => normalizeModelItem(m)).filter(Boolean);
       marketplaceByGroupId.set(g.id, {
         displayBrand: typeof g.display_brand === "string" ? g.display_brand : "",
         description: typeof g.description === "string" ? g.description : "",
@@ -162,10 +273,9 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
     } else if (market?.models?.length) {
       models = market.models;
     } else {
-      // Exclusive group absent from public marketplace: preview directly via ?group_id=.
       const preview = await requestDesktop(`/api/v1/desktop/catalog?group_id=${g.id}`).catch(() => null);
       if (preview?.res?.ok && preview.body?.code === 0 && Array.isArray(preview.body.data?.models)) {
-        models = preview.body.data.models.map(normalizeModelItem).filter(Boolean);
+        models = preview.body.data.models.map((m) => normalizeModelItem(m)).filter(Boolean);
       }
     }
     groups.push({
@@ -188,20 +298,135 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
   };
 }
 
-/**
- * resolveClientCredential obtains an API key for importing into an external
- * coding client (`codex`, `claude`, or `antigravity`).
- *
- * Priority:
- * 1. Explicit `customApiKey` configured by the user in Settings.
- * 2. `POST /api/v1/desktop/client-keys` (provisions/reuses a permanent single-group key).
- * 3. Graceful fallback on HTTP 404 (pre-upgrade server): uses the active 30-day
- *    desktop Composite Key plus `X-Blush-Group-Id` header (and switches default
- *    bound group when configuring `antigravity` `agy` CLI).
- */
+function buildWebClientKeyName(client, groupName) {
+  const prefix = CLIENT_KEY_PREFIXES[client] || `BlushHub · ${client}`;
+  const cleanGroup = typeof groupName === "string" ? groupName.trim() : "";
+  const full = cleanGroup ? `${prefix} (${cleanGroup})` : prefix;
+  return full.length <= 80 ? full : `${full.slice(0, 79)}…`;
+}
+
+async function resolveWebJwtClientKey(gateway, { client, groupId, groupName = "" }, fetcher) {
+  const origin = gateway.origin;
+  const authHeaders = {
+    Authorization: `Bearer ${gateway.apiKey}`,
+    "Content-Type": "application/json",
+  };
+  const prefix = CLIENT_KEY_PREFIXES[client] || `BlushHub · ${client}`;
+  const desiredName = buildWebClientKeyName(client, groupName);
+
+  // 1. Check existing active ordinary single-group keys on this group for idempotent reuse.
+  let fallbackExistingGroupKey = null;
+  try {
+    const listUrl = new URL(`/api/v1/keys?page=1&page_size=50&scope=personal&group_id=${groupId}`, origin);
+    const listRes = await fetcher(listUrl, {
+      headers: { Authorization: `Bearer ${gateway.apiKey}` },
+      cache: "no-store",
+      redirect: "error",
+      credentials: "omit",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    if (listRes.status === 401) {
+      return { ok: false, code: "UNAUTHORIZED", error: "登录会话已过期，请重新登录。" };
+    }
+    const listBody = await listRes.json().catch(() => null);
+    const rawItems = Array.isArray(listBody?.data?.items)
+      ? listBody.data.items
+      : Array.isArray(listBody?.data?.list)
+        ? listBody.data.list
+        : Array.isArray(listBody?.data)
+          ? listBody.data
+          : [];
+
+    for (const item of rawItems) {
+      const usablePlainKey =
+        item &&
+        !item.is_composite &&
+        !item.managed_by &&
+        item.group_id === groupId &&
+        item.status === "active" &&
+        (!item.expires_at || Date.parse(item.expires_at) > Date.now()) &&
+        typeof item.key === "string" &&
+        item.key.startsWith("sk-") &&
+        !item.key.includes("•");
+      if (!usablePlainKey) continue;
+      if (typeof item.name === "string" && item.name.startsWith(prefix)) {
+        return {
+          ok: true,
+          mode: "dedicated_key",
+          apiKey: item.key,
+          keyName: item.name,
+          reused: true,
+          groupHeader: null,
+        };
+      }
+      if (!fallbackExistingGroupKey) fallbackExistingGroupKey = item;
+    }
+  } catch {
+    // Proceed to key creation attempt below.
+  }
+
+  // 2. Create a fresh permanent ordinary single-group API key (`is_composite: false`).
+  let createRes;
+  let createBody = null;
+  try {
+    createRes = await fetcher(new URL("/api/v1/keys", origin), {
+      method: "POST",
+      headers: {
+        ...authHeaders,
+        "Idempotency-Key": `blushhub-${client}-${groupId}-${randomUUID().slice(0, 12)}`,
+      },
+      body: JSON.stringify({
+        name: desiredName,
+        scope: "personal",
+        group_id: groupId,
+        is_composite: false,
+      }),
+      cache: "no-store",
+      redirect: "error",
+      credentials: "omit",
+      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    });
+    createBody = await createRes.json().catch(() => null);
+  } catch {
+    return { ok: false, error: "创建客户端专属 API Key 时网络连接失败，请重试。" };
+  }
+
+  if (createRes.ok && createBody?.code === 0 && typeof createBody.data?.key === "string") {
+    return {
+      ok: true,
+      mode: "dedicated_key",
+      apiKey: createBody.data.key,
+      keyName: createBody.data.name || desiredName,
+      reused: false,
+      groupHeader: null,
+    };
+  }
+
+  if (createRes.status === 401) {
+    return { ok: false, code: "UNAUTHORIZED", error: "登录会话已过期，请重新登录。" };
+  }
+
+  // If the account reached its API key count limit, reuse an existing active key for that group when available.
+  if (fallbackExistingGroupKey) {
+    return {
+      ok: true,
+      mode: "dedicated_key",
+      apiKey: fallbackExistingGroupKey.key,
+      keyName: fallbackExistingGroupKey.name || "已有分组密钥",
+      reused: true,
+      groupHeader: null,
+    };
+  }
+
+  return {
+    ok: false,
+    error: createBody?.message || `无法在该分组创建 API Key（HTTP ${createRes.status}）。`,
+  };
+}
+
 export async function resolveClientCredential(
   gateway,
-  { client, groupId, customApiKey = "" },
+  { client, groupId, groupName = "", customApiKey = "" },
   fetcher = globalThis.fetch,
 ) {
   const trimmedCustom = typeof customApiKey === "string" ? customApiKey.trim() : "";
@@ -213,6 +438,10 @@ export async function resolveClientCredential(
       keyName: "自定义 API Key",
       groupHeader: null,
     };
+  }
+
+  if (gateway?.credentialKind === "web_jwt") {
+    return resolveWebJwtClientKey(gateway, { client, groupId, groupName }, fetcher);
   }
 
   const origin = gateway.origin;
@@ -256,12 +485,9 @@ export async function resolveClientCredential(
     return { ok: false, code: "FORBIDDEN", error: "当前账号无权使用所选的模型分组。" };
   }
 
-  // Fallback for gateways that have not yet deployed POST /api/v1/desktop/client-keys.
   if (clientKeyRes.status === 404) {
     const headerName = gateway.capabilities?.groupHeader || "X-Blush-Group-Id";
     if (client === "antigravity") {
-      // agy CLI customModelsConfig does not attach custom HTTP headers; switch
-      // the desktop key's default bound group so unprefixed Gemini requests hit groupId.
       const switchRes = await fetcher(new URL("/api/v1/desktop/group", origin), {
         method: "POST",
         headers: authHeaders,
