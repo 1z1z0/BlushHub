@@ -1,0 +1,23 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-23T12:38:00.000Z",
+  "_comment": "将安装包上传至国内阿里云 OSS / 腾讯云 COS 后，替换下方 url 域名并将本文件放到 BlushAPI 服务器 /opt/sub2api/web/installers.json（即 https://blushapi.com/installers.json）；也可将安装包与本文件直接放入 BlushHub 同级 installers/ 目录作为零网络内置离线包。",
+  "packages": {
+    "claude": {
+      "version": "19.39161.7",
+      "fileName": "Claude-Setup-19.39161.7-x64.exe",
+      "url": "https://your-cn-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub/Claude-Setup-19.39161.7-x64.exe",
+      "upstreamUrl": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
+      "sha256": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e",
+      "installerType": "exe"
+    },
+    "antigravity": {
+      "version": "2.43.0",
+      "fileName": "Antigravity-Setup-2.43.0-x64.exe",
+      "url": "https://your-cn-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub/Antigravity-Setup-2.43.0-x64.exe",
+      "upstreamUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.0-5263520628080640/windows-x64/Antigravity-x64.exe",
+      "sha256": "828623bfa7abcf536e19dfc695cc586e05b50552138cc5b2c9ea1f2bc6f5c3b8",
+      "installerType": "nsis"
+    }
+  }
+}

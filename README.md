@@ -6,10 +6,11 @@
 
 ## 核心功能
 
-1. **三大官方图形化桌面客户端检测、一键直链下载与启动（免 Node.js / 免命令行）**
-   - **OpenAI Codex 桌面客户端**（`OpenAI.Codex` 官方图形化桌面端）：自动识别 Windows 应用商店 MSIX 包或桌面程序，一键唤起商店安装与图形化窗口启动。
-   - **Claude 桌面客户端（内置 Claude Code 图形界面）**（`Anthropic.Claude`）：客户端内置官方安装包 HTTPS 直链流式下载（带实时百分比进度条与 SHA-256 完整性校验），下载完成后自动拉起安装并支持一键打开图形界面。
-   - **Google Antigravity（反重力桌面版）**（`Google.Antigravity`）：内置官方安装包直链流式下载与 SHA-256 校验，一键静默安装与桌面窗口拉起。
+1. **三大官方图形化桌面客户端检测、国内免代理高速镜像 / 内置离线包 / 官方直连三级安装与启动**
+   - **三级自动降级安装管线**：
+     1. **内置离线包直装（0 流量 / 0 代理）**：若 `BlushHub.exe` 同级或 `resources/` 下存在 `installers/` 离线安装包（`.exe` / `.msix`），界面自动切换为 **「一键离线安装（已内置）」**；同时也提供 **「本地包安装」** 按钮可手动选取任意本地 `.exe` / `.msix` 包部署。
+     2. **国内高速镜像源按需直下（免 VPN + 官方 SHA-256 强校验）**：默认自动读取 `<中转站域名>/installers.json`（也可在设置页自定义国内 OSS / COS 清单地址），国内满速直连流式下载并强制校验**官方原始 SHA-256 摘要**防篡改（支持 `.exe`、NSIS `/S` 静默包及 `.msix` 系统级 `Add-AppxPackage` 静默部署）。
+     3. **官方源 + 系统代理回退**：镜像未配置或维护时无缝回退至官方直链，底层采用 Electron `net.fetch`（自动继承 Windows 系统代理与 PAC 规则）；`OpenAI.Codex` 在中国大陆区域下还会自动给出微软商店国内 CDN 免代理切区指引。
 
 2. **协议感知的一键模型导入与无损备份还原**
    - **自动拉取账号权限目录**：登录 BlushAPI 后实时同步当前账号已授权的模型分组、计费倍率与支持协议（`openai_responses`、`anthropic_messages`、`gemini_generate_content`），自动过滤不兼容分组。
@@ -48,7 +49,10 @@ npm run desktop
 npm run typecheck
 npm test
 
-# 4. 打包免安装目录或 Windows 安装包（NSIS + Portable）
+# 4. 一键查询官方最新版与 SHA-256，生成国内 OSS/COS 镜像清单（附加 --download 可直接拉取官方包到本地 installers/）
+npm run sync:installers -- --base-url https://your-cn-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub
+
+# 5. 打包免安装目录或 Windows 安装包（Portable + ZIP）
 npm run pack:dir
 npm run pack:win
 ```

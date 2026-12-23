@@ -36,6 +36,7 @@ contextBridge.exposeInMainWorld("blushHub", {
   // Tool detection, one-click download/install, config import/restore & launch
   inspectTools: () => ipcRenderer.invoke("blushhub:inspect-tools"),
   installTool: (target) => ipcRenderer.invoke("blushhub:install-tool", target),
+  installLocalToolFile: (target) => ipcRenderer.invoke("blushhub:install-local-file", target),
   cancelInstall: () => ipcRenderer.invoke("blushhub:cancel-install"),
   importToolConfig: (payload) => ipcRenderer.invoke("blushhub:import-tool-config", payload),
   restoreToolConfig: (clientId) => ipcRenderer.invoke("blushhub:restore-tool-config", clientId),

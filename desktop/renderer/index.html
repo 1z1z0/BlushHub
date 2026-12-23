@@ -250,6 +250,24 @@
                     <button class="btn-secondary btn-sm" id="saveOriginBtn" type="button">更新地址</button>
                   </div>
                 </div>
+
+                <div class="group-row">
+                  <div class="row-copy">
+                    <span class="row-title">客户端安装包国内镜像清单（可选）</span>
+                    <span class="row-desc" id="mirrorManifestStatusText">
+                      默认自动读取中转站 /installers.json（国内 OSS / COS 满速免代理下载并校验官方 SHA-256），不可用时自动回退官方源。
+                    </span>
+                  </div>
+                  <div class="row-controls">
+                    <input
+                      class="input-text input-w-md"
+                      id="installerManifestInput"
+                      type="url"
+                      placeholder="https://blushapi.com/installers.json"
+                    />
+                    <button class="btn-secondary btn-sm" id="saveManifestUrlBtn" type="button">保存镜像源</button>
+                  </div>
+                </div>
               </div>
             </div>
 

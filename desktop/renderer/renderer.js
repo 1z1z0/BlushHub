@@ -275,7 +275,8 @@ api.onInstallProgress((progress) => {
 
   if (progress.line) {
     // Coalesce rapid download percentage lines into the last line so the log stays clean and readable.
-    if (progress.phase === "downloading" && state.installLines.length > 0 && state.installLines.at(-1)?.startsWith("正在下载官方桌面客户端安装包：")) {
+    const prevLine = state.installLines.at(-1) || "";
+    if (progress.phase === "downloading" && prevLine.startsWith("正在从") && prevLine.includes("下载安装包：")) {
       state.installLines[state.installLines.length - 1] = progress.line;
     } else {
       state.installLines.push(progress.line);
@@ -309,14 +310,18 @@ async function triggerInstall(target, title) {
       showToast({
         heading: res.openedStore
           ? "已打开系统商店安装页"
-          : res.openedBrowser
-            ? "已打开官方下载页"
-            : `${title} 安装完成`,
+          : res.openedAppInstaller
+            ? "已打开 Windows 应用安装器"
+            : res.openedBrowser
+              ? "已打开官方下载页"
+              : `${title} 安装完成`,
         message: res.openedStore
           ? "在弹出的 Microsoft Store 窗口点击「获取 / 安装」即可一键完成桌面端部署。"
-          : res.openedBrowser
-            ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
-            : "桌面客户端安装状态已自动更新，现在可直接一键导入配置并启动客户端。",
+          : res.openedAppInstaller
+            ? "在弹出的 Windows 安装窗口点击「安装」即可完成离线部署。"
+            : res.openedBrowser
+              ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
+              : "桌面客户端安装状态已自动更新，现在可直接一键导入配置并启动客户端。",
         tone: "success",
       });
     } else {
@@ -417,12 +422,55 @@ function renderToolsView() {
       : "尚未导入配置";
 
     const isInstallingThis = state.installingTarget === clientId;
+    const hasBundledOffline = Boolean(toolData?.bundled?.available);
+    const installBtnLabel = isInstallingThis
+      ? "下载安装中…"
+      : toolData?.installed
+        ? hasBundledOffline
+          ? "离线重装 / 更新"
+          : "重装 / 更新客户端"
+        : hasBundledOffline
+          ? "一键离线安装（已内置）"
+          : "一键下载客户端";
+
     const installBtn = el("button", {
       className: "btn-secondary btn-sm",
       type: "button",
       disabled: Boolean(state.installingTarget),
-      text: isInstallingThis ? "下载安装中…" : toolData?.installed ? "重装 / 更新客户端" : "一键下载客户端",
+      text: installBtnLabel,
       onClick: () => void triggerInstall(clientId, spec.title),
+    });
+
+    const localPkgBtn = el("button", {
+      className: "btn-ghost btn-sm",
+      type: "button",
+      disabled: Boolean(state.installingTarget),
+      title: "选择本机已下载的 .exe 或 .msix 离线安装包直接安装",
+      text: "本地包安装",
+      onClick: async () => {
+        if (state.installingTarget) return;
+        state.installingTarget = clientId;
+        renderToolsView();
+        try {
+          const res = await api.installLocalToolFile(clientId);
+          if (res?.inspection?.ok) state.inspection = res.inspection;
+          if (res?.canceled) return;
+          if (res?.ok) {
+            showToast({
+              heading: res.openedAppInstaller ? "已打开 Windows 应用安装器" : `${spec.title} 安装完成`,
+              message: res.openedAppInstaller
+                ? "在弹出的安装窗口点击「安装」即可完成离线部署。"
+                : "离线安装包已部署完成，现在可直接一键导入配置。",
+              tone: "success",
+            });
+          } else {
+            showToast({ heading: "离线安装包部署未完成", message: res?.error || "请检查安装包文件是否完整。", tone: "error" });
+          }
+        } finally {
+          state.installingTarget = null;
+          renderToolsView();
+        }
+      },
     });
 
     const launchBtn = el("button", {
@@ -454,11 +502,18 @@ function renderToolsView() {
           "row-title-line",
           el("span", { className: "row-title", text: spec.title }),
           el("span", "status-indicator", el("span", `status-dot ${installSt.dot}`), el("span", { text: installSt.label })),
+          hasBundledOffline &&
+            el(
+              "span",
+              "status-indicator",
+              el("span", "status-dot is-ok"),
+              el("span", { text: `内置离线包${toolData.bundled.version ? ` v${toolData.bundled.version}` : ""}` }),
+            ),
           el("span", "status-indicator", el("span", `status-dot ${cfg?.configured ? "is-ok" : ""}`), el("span", { text: configSummary })),
         ),
         el("span", { className: "row-desc", text: spec.description }),
       ),
-      el("div", "row-controls", installBtn, launchBtn, docsBtn),
+      el("div", "row-controls", installBtn, localPkgBtn, launchBtn, docsBtn),
     );
 
     // Row 2: Group & Model Selectors
@@ -759,6 +814,19 @@ byId("saveOriginBtn")?.addEventListener("click", async () => {
   });
 });
 
+byId("saveManifestUrlBtn")?.addEventListener("click", async () => {
+  const raw = byId("installerManifestInput").value.trim();
+  const res = await api.updateSettings({ installerManifestUrl: raw });
+  if (!res?.ok) {
+    showToast({ heading: "镜像清单地址无效", message: res?.error || "请输入合法的 HTTPS 清单地址。", tone: "error" });
+    return;
+  }
+  showToast({
+    message: raw ? "自定义国内镜像清单地址已生效。" : "已恢复默认（自动读取中转站 /installers.json）。",
+    tone: "success",
+  });
+});
+
 byId("openKeysWebBtn")?.addEventListener("click", () => void api.openWebConsole("/keys"));
 byId("openUsageWebBtn")?.addEventListener("click", () => void api.openWebConsole("/usage"));
 
@@ -797,6 +865,17 @@ function renderSettingsState() {
   }
   if (document.activeElement !== byId("preLoginOriginInput")) {
     byId("preLoginOriginInput").value = s.authBaseUrlOverride || "";
+  }
+
+  const mirrorStatus = byId("mirrorManifestStatusText");
+  if (mirrorStatus) {
+    mirrorStatus.textContent = s.installerManifestUrl
+      ? `当前自定义镜像清单：${s.installerManifestUrl}（校验官方 SHA-256，不可用时自动回退官方源）`
+      : `默认自动读取 ${effectiveOrigin}/installers.json（国内 OSS / COS 满速免代理下载并校验官方 SHA-256，不可用时自动回退官方源）`;
+  }
+  const manifestInput = byId("installerManifestInput");
+  if (manifestInput && document.activeElement !== manifestInput) {
+    manifestInput.value = s.installerManifestUrl || "";
   }
 }
 

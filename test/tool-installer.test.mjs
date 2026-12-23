@@ -1,0 +1,191 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { validateSettingsPatch } from "../desktop/settings.mjs";
+import {
+  createToolInstaller,
+  findBundledInstaller,
+  inferInstallerType,
+  resolveRemoteManifestEntry,
+  validateMirrorDownloadUrl,
+  verifyFileSha256,
+} from "../desktop/tool-installer.mjs";
+
+function sha256Hex(content) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+test("validateMirrorDownloadUrl allows public HTTPS OSS/COS URLs and blocks SSRF private/loopback targets", () => {
+  assert.equal(
+    validateMirrorDownloadUrl("https://blushhub.oss-cn-hangzhou.aliyuncs.com/pkgs/Claude-Setup.exe"),
+    "https://blushhub.oss-cn-hangzhou.aliyuncs.com/pkgs/Claude-Setup.exe",
+  );
+  assert.equal(validateMirrorDownloadUrl("http://blushhub.oss-cn-hangzhou.aliyuncs.com/Claude.exe"), null);
+  assert.equal(validateMirrorDownloadUrl("https://user:pass@example.com/Claude.exe"), null);
+  assert.equal(validateMirrorDownloadUrl("https://localhost/installers.json"), null);
+  assert.equal(validateMirrorDownloadUrl("https://127.0.0.1/installers.json"), null);
+  assert.equal(validateMirrorDownloadUrl("https://10.0.0.8/Claude.exe"), null);
+  assert.equal(validateMirrorDownloadUrl("https://172.20.1.5/Claude.exe"), null);
+  assert.equal(validateMirrorDownloadUrl("https://192.168.1.10/Claude.exe"), null);
+  assert.equal(validateMirrorDownloadUrl("https://169.254.169.254/latest/meta-data"), null);
+  assert.equal(validateMirrorDownloadUrl("https://[::1]/installers.json"), null);
+  assert.equal(validateMirrorDownloadUrl("https://[fe80::1]/installers.json"), null);
+});
+
+test("findBundledInstaller discovers offline packages from local manifest and convention filenames", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "blushhub-bundled-test-"));
+  try {
+    const claudePayload = Buffer.from("fake-claude-installer-binary");
+    const claudeSha = sha256Hex(claudePayload);
+    await writeFile(join(dir, "Claude-Setup-19.39161.7-x64.exe"), claudePayload);
+    await writeFile(
+      join(dir, "installers.json"),
+      JSON.stringify({
+        packages: {
+          claude: {
+            version: "19.39161.7",
+            fileName: "Claude-Setup-19.39161.7-x64.exe",
+            sha256: claudeSha,
+            installerType: "exe",
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    // Convention drop-in MSIX without manifest entry
+    await mkdir(join(dir, "codex", "dependencies"), { recursive: true });
+    await writeFile(join(dir, "codex", "OpenAI.Codex_26.1215.8310.0_x64.msix"), "fake-msix");
+    await writeFile(join(dir, "codex", "dependencies", "VCLibs.x64.appx"), "fake-dep");
+
+    const claudeBundled = await findBundledInstaller("claude", [dir]);
+    assert.ok(claudeBundled);
+    assert.equal(claudeBundled.version, "19.39161.7");
+    assert.equal(claudeBundled.sha256, claudeSha);
+    assert.equal(claudeBundled.installerType, "exe");
+    const verifyOk = await verifyFileSha256(claudeBundled.filePath, claudeBundled.sha256);
+    assert.equal(verifyOk.ok, true);
+
+    const codexBundled = await findBundledInstaller("codex", [dir]);
+    assert.ok(codexBundled);
+    assert.equal(codexBundled.installerType, "msix");
+    assert.equal(codexBundled.dependencies.length, 1);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveRemoteManifestEntry requires official 64-hex SHA-256 on domestic mirror hosts", async () => {
+  const validSha = "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e";
+
+  const rejectedMissingSha = await resolveRemoteManifestEntry("claude", {
+    manifestUrls: ["https://blushapi.com/installers.json"],
+    fetcher: async () =>
+      new Response(
+        JSON.stringify({
+          packages: {
+            claude: {
+              version: "19.39161.7",
+              url: "https://mirror-cn.aliyuncs.com/Claude.exe",
+              // missing sha256 -> MUST reject untrusted mirror domain
+            },
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.equal(rejectedMissingSha, null);
+
+  const acceptedWithSha = await resolveRemoteManifestEntry("codex", {
+    manifestUrls: ["https://blushapi.com/installers.json"],
+    fetcher: async () =>
+      new Response(
+        JSON.stringify({
+          packages: {
+            codex: {
+              version: "26.1215.8310.0",
+              url: "https://mirror-cn.aliyuncs.com/OpenAI.Codex_x64.msix",
+              sha256: validSha,
+              installerType: "msix",
+            },
+          },
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.ok(acceptedWithSha);
+  assert.equal(acceptedWithSha.installerType, "msix");
+  assert.equal(acceptedWithSha.sha256, validSha);
+  assert.equal(inferInstallerType(acceptedWithSha.url), "msix");
+});
+
+test("mirror SHA-256 mismatch aborts tampered mirror binary and settings validate installerManifestUrl", async () => {
+  const badPatch = validateSettingsPatch({ installerManifestUrl: "http://insecure.example.com/installers.json" });
+  assert.equal(badPatch.ok, false);
+
+  const goodPatch = validateSettingsPatch({
+    installerManifestUrl: "https://blushhub.oss-cn-hangzhou.aliyuncs.com/installers.json",
+  });
+  assert.equal(goodPatch.ok, true);
+  assert.equal(goodPatch.value.installerManifestUrl, "https://blushhub.oss-cn-hangzhou.aliyuncs.com/installers.json");
+
+  const emptyDir = await mkdtemp(join(tmpdir(), "blushhub-empty-installers-"));
+  const events = [];
+  let openedUrl = "";
+  try {
+    const expectedSha = sha256Hex(Buffer.from("authentic-official-binary"));
+    const tamperedBytes = Buffer.from("tampered-corrupted-binary");
+
+    const installer = createToolInstaller({
+      installerDirs: [emptyDir],
+      getMirrorConfig: () => ({ origin: "https://blushapi.com", manifestUrl: "" }),
+      openExternal: async (url) => {
+        openedUrl = url;
+      },
+      onProgress: (ev) => events.push(ev),
+      fetcher: async (url) => {
+        const str = String(url);
+        if (str === "https://blushapi.com/installers.json") {
+          return new Response(
+            JSON.stringify({
+              packages: {
+                claude: {
+                  version: "19.39161.7",
+                  url: "https://mirror-cn.aliyuncs.com/Claude.exe",
+                  sha256: expectedSha,
+                },
+              },
+            }),
+            { status: 200 },
+          );
+        }
+        if (str === "https://mirror-cn.aliyuncs.com/Claude.exe") {
+          return new Response(tamperedBytes, {
+            status: 200,
+            headers: { "Content-Length": String(tamperedBytes.byteLength) },
+          });
+        }
+        // Simulate Tier-3 official fallback unreachable so we don't launch real installer in unit test
+        return new Response("offline", { status: 503 });
+      },
+    });
+
+    if (process.platform === "win32") {
+      const res = await installer.install("claude");
+      assert.equal(res.ok, false);
+      assert.equal(
+        events.some((e) => e.line?.includes("SHA-256 完整性校验未通过") && e.line?.includes("自动回退至官方直连通道")),
+        true,
+      );
+    } else {
+      const res = await installer.install("claude");
+      assert.equal(res.ok, true);
+      assert.ok(openedUrl.includes("claude.ai"));
+    }
+  } finally {
+    await rm(emptyDir, { recursive: true, force: true });
+  }
+});

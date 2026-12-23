@@ -1,0 +1,191 @@
+#!/usr/bin/env node
+/**
+ * tools/sync-installers.mjs fetches the latest official desktop client metadata
+ * (version, official download URL, and official SHA-256) via `winget show`,
+ * optionally downloads and verifies the installer binaries into `./installers/`,
+ * scans any locally staged `OpenAI.Codex*.msix` package, and outputs a
+ * ready-to-publish `installers.json` manifest.
+ *
+ * Usage examples:
+ *   1. Generate manifest for domestic OSS / COS (without downloading binaries):
+ *      npm run sync:installers -- --base-url https://your-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub
+ *
+ *   2. Download & verify official installers locally (for uploading to OSS or making an offline bundle):
+ *      npm run sync:installers -- --download --base-url https://your-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub
+ */
+import { createHash } from "node:crypto";
+import { createWriteStream } from "node:fs";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import { fileExists } from "../desktop/app-file.mjs";
+import {
+  inferInstallerType,
+  resolveWingetInstallerMetadata,
+  verifyFileSha256,
+} from "../desktop/tool-installer.mjs";
+
+const PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+function parseArgs(argv) {
+  const opts = {
+    download: false,
+    baseUrl: process.env.BLUSHHUB_MIRROR_BASE_URL || "",
+    outDir: join(PROJECT_ROOT, "installers"),
+    outFile: "",
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === "--download") {
+      opts.download = true;
+    } else if (arg === "--base-url" && argv[i + 1]) {
+      opts.baseUrl = argv[++i].trim().replace(/\/+$/, "");
+    } else if (arg === "--out-dir" && argv[i + 1]) {
+      opts.outDir = resolve(argv[++i]);
+    } else if (arg === "--out-file" && argv[i + 1]) {
+      opts.outFile = resolve(argv[++i]);
+    }
+  }
+  return opts;
+}
+
+async function computeFileSha256(filePath) {
+  const { createReadStream } = await import("node:fs");
+  const hash = createHash("sha256");
+  await new Promise((res, rej) => {
+    const rs = createReadStream(filePath);
+    rs.on("data", (chunk) => hash.update(chunk));
+    rs.on("error", rej);
+    rs.on("end", res);
+  });
+  return hash.digest("hex").toLowerCase();
+}
+
+async function downloadAndVerify(url, destPath, expectedSha256) {
+  if (await fileExists(destPath)) {
+    const check = await verifyFileSha256(destPath, expectedSha256);
+    if (check.ok) {
+      console.log(`  [已缓存且 SHA-256 校验通过] ${basename(destPath)}`);
+      return;
+    }
+  }
+
+  console.log(`  [开始下载] ${url}`);
+  const res = await fetch(url, { redirect: "follow" });
+  if (!res.ok || !res.body) {
+    throw new Error(`HTTP ${res.status} when downloading ${url}`);
+  }
+  const total = Number(res.headers.get("content-length")) || 0;
+  const hash = createHash("sha256");
+  const ws = createWriteStream(destPath);
+  const reader = res.body.getReader();
+  let received = 0;
+  let lastPrint = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!value?.byteLength) continue;
+    const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+    hash.update(buf);
+    received += buf.byteLength;
+    if (!ws.write(buf)) {
+      await new Promise((r) => ws.once("drain", r));
+    }
+    const now = Date.now();
+    if (now - lastPrint >= 500) {
+      lastPrint = now;
+      const pct = total > 0 ? `${Math.round((received / total) * 100)}%` : `${(received / 1048576).toFixed(1)} MB`;
+      process.stdout.write(`\r  进度: ${pct} (${(received / 1048576).toFixed(1)} MB)   `);
+    }
+  }
+  await new Promise((r, rej) => ws.end((err) => (err ? rej(err) : r())));
+  process.stdout.write("\n");
+
+  const actual = hash.digest("hex").toLowerCase();
+  if (expectedSha256 && actual !== expectedSha256.toLowerCase()) {
+    throw new Error(`SHA-256 mismatch for ${basename(destPath)}: expected ${expectedSha256}, got ${actual}`);
+  }
+  console.log(`  [下载完成并校验通过] ${basename(destPath)} (SHA-256: ${actual})`);
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  await mkdir(opts.outDir, { recursive: true });
+
+  const wingetCandidate = join(
+    process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"),
+    "Microsoft",
+    "WindowsApps",
+    "winget.exe",
+  );
+  const wingetPath = (await fileExists(wingetCandidate)) ? wingetCandidate : "winget.exe";
+
+  const targets = [
+    { id: "claude", wingetId: "Anthropic.Claude", prefix: "Claude-Setup", installerType: "exe" },
+    { id: "antigravity", wingetId: "Google.Antigravity", prefix: "Antigravity-Setup", installerType: "nsis" },
+  ];
+
+  const packages = {};
+
+  for (const t of targets) {
+    console.log(`正在从 winget 查询 ${t.wingetId} 官方最新版本与 SHA-256…`);
+    const meta = await resolveWingetInstallerMetadata(wingetPath, t.wingetId);
+    if (!meta?.url || !meta?.sha256) {
+      console.warn(`  [警告] 未能解析 ${t.wingetId} 的直链或 SHA-256，已跳过。`);
+      continue;
+    }
+    const safeVer = (meta.version || "latest").replace(/[^0-9a-zA-Z._-]/g, "_");
+    const fileName = `${t.prefix}-${safeVer}-x64.exe`;
+    const destPath = join(opts.outDir, fileName);
+
+    if (opts.download) {
+      await downloadAndVerify(meta.url, destPath, meta.sha256);
+    }
+
+    packages[t.id] = {
+      version: meta.version || "latest",
+      fileName,
+      url: opts.baseUrl ? `${opts.baseUrl}/${fileName}` : meta.url,
+      upstreamUrl: meta.url,
+      sha256: meta.sha256,
+      installerType: t.installerType,
+    };
+  }
+
+  // Also scan outDir for any manually placed OpenAI.Codex `.msix` / `.msixbundle` / `.exe`
+  const files = await readdir(opts.outDir);
+  const codexLocal = files.find((f) => /^(?:openai\.codex|codex|chatgpt).*\.(?:msixbundle|msix|exe)$/i.test(f));
+  if (codexLocal) {
+    const fullCodex = join(opts.outDir, codexLocal);
+    const sha256 = await computeFileSha256(fullCodex);
+    const verMatch = /(\d+\.\d+\.\d+(?:\.\d+)?)/.exec(codexLocal);
+    packages.codex = {
+      version: verMatch?.[1] || "latest",
+      fileName: codexLocal,
+      ...(opts.baseUrl ? { url: `${opts.baseUrl}/${codexLocal}` } : {}),
+      sha256,
+      installerType: inferInstallerType(codexLocal),
+    };
+    console.log(`已识别本地 Codex 离线包: ${codexLocal} (SHA-256: ${sha256})`);
+  }
+
+  const manifest = {
+    schemaVersion: 1,
+    generatedAt: new Date().toISOString(),
+    packages,
+  };
+
+  const manifestPath = opts.outFile || join(opts.outDir, "installers.json");
+  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  console.log(`\n清单已生成: ${manifestPath}`);
+  if (!opts.baseUrl) {
+    console.log("提示: 部署国内 OSS/COS 时请附加 `--base-url https://你的国内OSS域名/目录`，并将生成的 installers.json 放到服务器 `/opt/sub2api/web/installers.json`。");
+  }
+}
+
+main().catch((err) => {
+  console.error("同步安装包清单失败:", err instanceof Error ? err.message : err);
+  process.exit(1);
+});

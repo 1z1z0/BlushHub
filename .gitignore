@@ -5,3 +5,12 @@ out/
 .DS_Store
 Thumbs.db
 .agents/plans/
+installers/*.exe
+installers/*.msix
+installers/*.msixbundle
+installers/*.appx
+installers/*.appxbundle
+installers/installers.json
+installers/codex/
+installers/claude/
+installers/antigravity/

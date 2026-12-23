@@ -5,21 +5,30 @@
  *   2. Anthropic Claude Desktop App (`Claude` MSIX / Win32 `.exe`, with built-in Claude Code GUI)
  *   3. Google Antigravity Desktop App (`Antigravity.exe`)
  *
- * It downloads official Windows desktop `.exe` installers directly inside
- * BlushHub with live byte/percentage progress and SHA-256 verification (or
- * triggers Microsoft Store installation for `OpenAI.Codex`), and launches the
- * GUI desktop applications directly without opening terminal CLI windows.
+ * It implements a 3-tier domestic-friendly installation pipeline:
+ *   Tier 1 (Zero-Network Offline Bundle): Local `installers/` directory beside
+ *     `BlushHub.exe` or inside `resources/installers/` (`.exe` / `.msix`).
+ *   Tier 2 (Domestic High-Speed Mirror): Remote `installers.json` manifest from
+ *     domestic OSS / COS / BlushAPI static mirror with mandatory official
+ *     SHA-256 verification before execution.
+ *   Tier 3 (Official Upstream Fallback): Official HTTPS direct download via
+ *     Electron `net.fetch` (inheriting Windows System Proxy / PAC) or Microsoft
+ *     Store channel for `OpenAI.Codex`.
  */
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
-import { createWriteStream } from "node:fs";
-import { mkdir, rm } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { fileExists } from "./app-file.mjs";
 
 const PROBE_TIMEOUT_MS = 10_000;
+const MANIFEST_TIMEOUT_MS = 6_500;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
+const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
 export const OFFICIAL_DOWNLOAD_URLS = Object.freeze({
   codex: "https://openai.com/codex/",
@@ -42,7 +51,19 @@ const ALLOWED_INSTALLER_HOSTS = [
   "cdn.oaistatic.com",
 ];
 
-function isTrustedInstallerUrl(rawUrl) {
+const CLIENT_LABELS = Object.freeze({
+  codex: "OpenAI Codex 桌面客户端",
+  claude: "Claude 桌面客户端",
+  antigravity: "Google Antigravity 桌面客户端",
+});
+
+const BUNDLED_FILE_PATTERNS = Object.freeze({
+  codex: /^(?:openai\.codex|codex|chatgpt).*\.(?:msixbundle|msix|appxbundle|appx|exe)$/i,
+  claude: /^claude.*\.(?:exe|msixbundle|msix)$/i,
+  antigravity: /^antigravity.*\.exe$/i,
+});
+
+export function isTrustedInstallerUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
@@ -51,6 +72,301 @@ function isTrustedInstallerUrl(rawUrl) {
   } catch {
     return false;
   }
+}
+
+function isPrivateOrLoopbackHost(hostname) {
+  const clean = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (
+    !clean ||
+    clean === "localhost" ||
+    clean.endsWith(".localhost") ||
+    clean.endsWith(".local") ||
+    clean.endsWith(".internal")
+  ) {
+    return true;
+  }
+  const ipKind = isIP(clean);
+  if (ipKind === 4) {
+    const parts = clean.split(".").map(Number);
+    const [a, b] = parts;
+    if (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (ipKind === 6) {
+    if (
+      clean === "::" ||
+      clean === "::1" ||
+      clean.startsWith("fc") ||
+      clean.startsWith("fd") ||
+      clean.startsWith("fe8") ||
+      clean.startsWith("fe9") ||
+      clean.startsWith("fea") ||
+      clean.startsWith("feb")
+    ) {
+      return true;
+    }
+    if (clean.startsWith("::ffff:")) {
+      return isPrivateOrLoopbackHost(clean.slice(7));
+    }
+  }
+  return false;
+}
+
+/**
+ * validateMirrorDownloadUrl ensures a mirror or manifest URL uses HTTPS without
+ * embedded credentials and never targets loopback, link-local, or RFC1918 LAN
+ * addresses (SSRF protection).
+ */
+export function validateMirrorDownloadUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null;
+    if (isPrivateOrLoopbackHost(parsed.hostname)) return null;
+    return parsed.href;
+  } catch {
+    return null;
+  }
+}
+
+export function inferInstallerType(filePathOrUrl, explicitType = "") {
+  const normalizedExplicit = typeof explicitType === "string" ? explicitType.trim().toLowerCase() : "";
+  if (["msix", "msixbundle", "appx", "appxbundle"].includes(normalizedExplicit)) return "msix";
+  if (normalizedExplicit === "nsis") return "nsis";
+  if (normalizedExplicit === "exe") return "exe";
+
+  let pathname = String(filePathOrUrl || "");
+  try {
+    if (/^https?:\/\//i.test(pathname)) pathname = new URL(pathname).pathname;
+  } catch {}
+  const ext = extname(pathname).toLowerCase();
+  if ([".msix", ".msixbundle", ".appx", ".appxbundle"].includes(ext)) return "msix";
+  return "exe";
+}
+
+export function getDefaultBundledInstallerDirs(env = process.env) {
+  const candidates = [
+    env.BLUSHHUB_INSTALLERS_DIR ? resolve(env.BLUSHHUB_INSTALLERS_DIR) : null,
+    env.PORTABLE_EXECUTABLE_DIR ? join(env.PORTABLE_EXECUTABLE_DIR, "installers") : null,
+    process.execPath ? join(dirname(process.execPath), "installers") : null,
+    process.resourcesPath ? join(process.resourcesPath, "installers") : null,
+    fileURLToPath(new URL("../installers", import.meta.url)),
+  ].filter(Boolean);
+
+  const unique = [];
+  const seen = new Set();
+  for (const dir of candidates) {
+    const key = process.platform === "win32" ? dir.toLowerCase() : dir;
+    if (!seen.has(key)) {
+      seen.add(key);
+      unique.push(dir);
+    }
+  }
+  return unique;
+}
+
+async function readLocalManifestFile(dir) {
+  for (const name of ["installers.json", "manifest.json"]) {
+    const full = join(dir, name);
+    if (await fileExists(full)) {
+      try {
+        const raw = await readFile(full, "utf8");
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object") return parsed;
+      } catch {
+        // Ignore malformed optional local manifest and fall back to filename scan.
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * findBundledInstaller inspects candidate local `installers/` folders for an
+ * offline installer matching `target` (`codex` | `claude` | `antigravity`).
+ */
+export async function findBundledInstaller(target, searchDirs = getDefaultBundledInstallerDirs()) {
+  const pattern = BUNDLED_FILE_PATTERNS[target];
+  if (!pattern) return null;
+
+  for (const baseDir of searchDirs) {
+    if (!baseDir || !(await fileExists(baseDir))) continue;
+
+    // 1. Check local installers.json / manifest.json inside baseDir
+    const manifest = await readLocalManifestFile(baseDir);
+    const pkgContainer = manifest?.packages && typeof manifest.packages === "object" ? manifest.packages : manifest;
+    const entry = pkgContainer?.[target];
+    if (entry && typeof entry === "object") {
+      const relFile = typeof entry.file === "string" ? entry.file.trim() : typeof entry.fileName === "string" ? entry.fileName.trim() : "";
+      if (relFile && !relFile.includes("..")) {
+        const candidatePath = resolve(baseDir, relFile);
+        if (candidatePath.startsWith(resolve(baseDir)) && (await fileExists(candidatePath))) {
+          const depPaths = [];
+          if (Array.isArray(entry.dependencies)) {
+            for (const dep of entry.dependencies) {
+              if (typeof dep === "string" && !dep.includes("..")) {
+                const depFull = resolve(baseDir, dep);
+                if (depFull.startsWith(resolve(baseDir)) && (await fileExists(depFull))) {
+                  depPaths.push(depFull);
+                }
+              }
+            }
+          }
+          return {
+            filePath: candidatePath,
+            fileName: basename(candidatePath),
+            version: typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : null,
+            sha256: typeof entry.sha256 === "string" && SHA256_HEX_RE.test(entry.sha256.trim())
+              ? entry.sha256.trim().toLowerCase()
+              : null,
+            installerType: inferInstallerType(candidatePath, entry.installerType),
+            dependencies: depPaths,
+          };
+        }
+      }
+    }
+
+    // 2. Scan `<baseDir>/<target>/` and `<baseDir>/` for drop-in installer packages
+    for (const scanDir of [join(baseDir, target), baseDir]) {
+      try {
+        const items = await readdir(scanDir, { withFileTypes: true });
+        const matches = [];
+        for (const item of items) {
+          if (!item.isFile() || !pattern.test(item.name)) continue;
+          const full = join(scanDir, item.name);
+          const info = await stat(full);
+          if (info.size > 0) {
+            matches.push({ full, name: item.name, mtimeMs: info.mtimeMs });
+          }
+        }
+        if (matches.length > 0) {
+          matches.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          const chosen = matches[0];
+          const depDir = join(scanDir, "dependencies");
+          const depPaths = [];
+          if (await fileExists(depDir)) {
+            try {
+              const depItems = await readdir(depDir, { withFileTypes: true });
+              for (const d of depItems) {
+                if (d.isFile() && /\.(?:msix|msixbundle|appx|appxbundle)$/i.test(d.name)) {
+                  depPaths.push(join(depDir, d.name));
+                }
+              }
+            } catch {}
+          }
+          return {
+            filePath: chosen.full,
+            fileName: chosen.name,
+            version: null,
+            sha256: null,
+            installerType: inferInstallerType(chosen.full),
+            dependencies: depPaths,
+          };
+        }
+      } catch {
+        // Directory does not exist or unreadable; continue scanning.
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * resolveRemoteManifestEntry queries configured domestic mirror `installers.json`
+ * URLs and returns a validated package descriptor with mandatory official SHA-256.
+ */
+export async function resolveRemoteManifestEntry(
+  target,
+  { manifestUrls = [], fetcher = globalThis.fetch, signal } = {},
+) {
+  for (const rawManifestUrl of manifestUrls) {
+    const safeManifestUrl = validateMirrorDownloadUrl(rawManifestUrl);
+    if (!safeManifestUrl) continue;
+
+    const timeoutCtrl = new AbortController();
+    const timer = setTimeout(() => timeoutCtrl.abort(), MANIFEST_TIMEOUT_MS);
+    timer.unref?.();
+    const onParentAbort = () => timeoutCtrl.abort();
+    signal?.addEventListener("abort", onParentAbort, { once: true });
+
+    try {
+      const res = await fetcher(safeManifestUrl, {
+        method: "GET",
+        headers: { Accept: "application/json", "Cache-Control": "no-cache" },
+        signal: timeoutCtrl.signal,
+      });
+      if (!res.ok) continue;
+      const data = await res.json();
+      const container =
+        data?.data?.packages && typeof data.data.packages === "object"
+          ? data.data.packages
+          : data?.packages && typeof data.packages === "object"
+            ? data.packages
+            : data;
+      const entry = container?.[target];
+      if (!entry || typeof entry !== "object") continue;
+
+      const safeUrl = validateMirrorDownloadUrl(entry.url);
+      if (!safeUrl) continue;
+
+      const rawSha = typeof entry.sha256 === "string" ? entry.sha256.trim() : "";
+      const hasValidSha = SHA256_HEX_RE.test(rawSha);
+
+      // Security invariant: any non-official mirror host MUST carry a 64-hex SHA-256 digest.
+      if (!hasValidSha && !isTrustedInstallerUrl(safeUrl)) {
+        continue;
+      }
+
+      return {
+        url: safeUrl,
+        sha256: hasValidSha ? rawSha.toLowerCase() : null,
+        version: typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : null,
+        installerType: inferInstallerType(safeUrl, entry.installerType),
+        manifestUrl: safeManifestUrl,
+      };
+    } catch {
+      if (signal?.aborted) throw new Error("已取消下载。");
+      // Otherwise proceed to next candidate manifest URL or Tier-3 fallback.
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+    }
+  }
+  return null;
+}
+
+export async function verifyFileSha256(filePath, expectedSha256) {
+  if (!expectedSha256) return { ok: true, actualSha256: null };
+  if (!SHA256_HEX_RE.test(expectedSha256)) {
+    return { ok: false, actualSha256: null, error: "期望的 SHA-256 摘要格式无效。" };
+  }
+  const hash = createHash("sha256");
+  await new Promise((resolveStream, rejectStream) => {
+    const rs = createReadStream(filePath);
+    rs.on("data", (chunk) => hash.update(chunk));
+    rs.on("error", rejectStream);
+    rs.on("end", resolveStream);
+  });
+  const actualSha256 = hash.digest("hex").toLowerCase();
+  if (actualSha256 !== expectedSha256.toLowerCase()) {
+    return {
+      ok: false,
+      actualSha256,
+      error: "安装包 SHA-256 完整性校验未通过，已拦截执行。",
+    };
+  }
+  return { ok: true, actualSha256 };
 }
 
 function buildAugmentedPath(env = process.env, home = homedir()) {
@@ -75,7 +391,7 @@ function buildAugmentedPath(env = process.env, home = homedir()) {
 }
 
 function runCommandCapture(command, args, { timeoutMs = PROBE_TIMEOUT_MS, env = process.env } = {}) {
-  return new Promise((resolve) => {
+  return new Promise((resolveCmd) => {
     let stdout = "";
     let stderr = "";
     let settled = false;
@@ -83,7 +399,7 @@ function runCommandCapture(command, args, { timeoutMs = PROBE_TIMEOUT_MS, env = 
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve(result);
+      resolveCmd(result);
     };
 
     let child;
@@ -131,14 +447,15 @@ async function locateOnPath(binaryName) {
 
 /**
  * probeWindowsDesktopApps inspects Appx/MSIX desktop packages (`OpenAI.Codex`,
- * `Claude`) and PE file version info for Win32 desktop executables in one
- * single fast PowerShell invocation.
+ * `Claude`), PE file version info for Win32 desktop executables, and current
+ * Windows Home GeoId in one fast PowerShell invocation.
  */
 async function probeWindowsDesktopApps(exePathsToVersionCheck = []) {
   const script = `
 $ErrorActionPreference = 'SilentlyContinue'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$result = @{ appx = @{}; exeVersions = @{} }
+$result = @{ appx = @{}; exeVersions = @{}; geoId = 0 }
+try { $result.geoId = [int](Get-WinHomeLocation).GeoId } catch {}
 foreach ($pkg in (Get-AppxPackage | Where-Object { $_.Name -in @('OpenAI.Codex', 'Claude') })) {
   $appId = $null
   try {
@@ -173,20 +490,39 @@ $result | ConvertTo-Json -Compress -Depth 4
       timeoutMs: 10_000,
     },
   );
-  if (!res.ok || !res.stdout) return { appx: {}, exeVersions: {} };
+  if (!res.ok || !res.stdout) return { appx: {}, exeVersions: {}, geoId: 0 };
   try {
     return JSON.parse(res.stdout);
   } catch {
-    return { appx: {}, exeVersions: {} };
+    return { appx: {}, exeVersions: {}, geoId: 0 };
   }
 }
 
-export async function detectRuntimeAndTools({ homeDir = homedir(), env = process.env } = {}) {
+export async function detectRuntimeAndTools({
+  homeDir = homedir(),
+  env = process.env,
+  installerDirs = getDefaultBundledInstallerDirs(env),
+} = {}) {
   const isWin = process.platform === "win32";
   const localAppData = env.LOCALAPPDATA || join(homeDir, "AppData", "Local");
   const programFiles = env.ProgramFiles || "C:\\Program Files";
 
-  const nodePath = await locateOnPath(isWin ? "node.exe" : "node");
+  const [nodePath, bundledCodex, bundledClaude, bundledAgy] = await Promise.all([
+    locateOnPath(isWin ? "node.exe" : "node"),
+    findBundledInstaller("codex", installerDirs),
+    findBundledInstaller("claude", installerDirs),
+    findBundledInstaller("antigravity", installerDirs),
+  ]);
+
+  const toBundledSummary = (b) =>
+    b
+      ? {
+          available: true,
+          fileName: b.fileName,
+          version: b.version,
+          installerType: b.installerType,
+        }
+      : { available: false, fileName: null, version: null, installerType: null };
 
   if (!isWin) {
     const codexMac = await resolveFirstExistingPath(["/Applications/Codex.app", "/Applications/ChatGPT.app"]);
@@ -195,9 +531,9 @@ export async function detectRuntimeAndTools({ homeDir = homedir(), env = process
     return {
       runtime: { platform: process.platform, nodeInstalled: Boolean(nodePath), nodePath: nodePath ?? null },
       tools: {
-        codex: { installed: Boolean(codexMac), version: null, executablePath: codexMac, aumid: null },
-        claude: { installed: Boolean(claudeMac), version: null, executablePath: claudeMac, aumid: null },
-        antigravity: { installed: Boolean(agyMac), ideInstalled: Boolean(agyMac), version: null, executablePath: agyMac },
+        codex: { installed: Boolean(codexMac), version: null, executablePath: codexMac, aumid: null, bundled: toBundledSummary(bundledCodex) },
+        claude: { installed: Boolean(claudeMac), version: null, executablePath: claudeMac, aumid: null, bundled: toBundledSummary(bundledClaude) },
+        antigravity: { installed: Boolean(agyMac), ideInstalled: Boolean(agyMac), version: null, executablePath: agyMac, bundled: toBundledSummary(bundledAgy) },
       },
     };
   }
@@ -230,6 +566,7 @@ export async function detectRuntimeAndTools({ homeDir = homedir(), env = process
       platform: process.platform,
       nodeInstalled: Boolean(nodePath),
       nodePath: nodePath ?? null,
+      geoId: Number(winMeta.geoId) || 0,
     },
     tools: {
       codex: {
@@ -238,6 +575,7 @@ export async function detectRuntimeAndTools({ homeDir = homedir(), env = process
         version: codexAppx?.version || (codexWin32Exe && winMeta.exeVersions?.[codexWin32Exe]) || null,
         executablePath: codexWin32Exe ?? null,
         aumid: codexAppx?.aumid || null,
+        bundled: toBundledSummary(bundledCodex),
       },
       claude: {
         installed: Boolean(claudeAppx?.aumid || claudeWin32Exe),
@@ -245,12 +583,14 @@ export async function detectRuntimeAndTools({ homeDir = homedir(), env = process
         version: claudeAppx?.version || (claudeWin32Exe && winMeta.exeVersions?.[claudeWin32Exe]) || null,
         executablePath: claudeWin32Exe ?? null,
         aumid: claudeAppx?.aumid || null,
+        bundled: toBundledSummary(bundledClaude),
       },
       antigravity: {
         installed: Boolean(antigravityExe || agyDesktopShortcut),
         ideInstalled: Boolean(antigravityExe || agyDesktopShortcut),
         version: (antigravityExe && winMeta.exeVersions?.[antigravityExe]) || null,
         executablePath: antigravityExe ?? null,
+        bundled: toBundledSummary(bundledAgy),
       },
     },
   };
@@ -292,7 +632,7 @@ export async function setUserEnvVar(name, value) {
  * resolveWingetInstallerMetadata queries `winget show --id <packageId> -e` to
  * extract the official HTTPS `.exe` installer URL and SHA-256 hash.
  */
-async function resolveWingetInstallerMetadata(wingetPath, packageId) {
+export async function resolveWingetInstallerMetadata(wingetPath, packageId) {
   if (!wingetPath) return null;
   const res = await runCommandCapture(
     wingetPath,
@@ -313,27 +653,57 @@ async function resolveWingetInstallerMetadata(wingetPath, packageId) {
 }
 
 /**
- * createToolInstaller downloads and launches official GUI desktop client
- * installers (`codex`, `claude`, `antigravity`) with live byte/percentage
- * progress and launches installed GUI desktop clients directly.
+ * createToolInstaller coordinates 3-tier desktop client installation (local
+ * bundled offline packages -> domestic mirror `installers.json` -> official
+ * upstream via Electron `net.fetch` with system-proxy support) plus manual
+ * local package installation and GUI application launch.
  */
-export function createToolInstaller({ openExternal, onProgress = () => {} }) {
+export function createToolInstaller({
+  openExternal,
+  onProgress = () => {},
+  fetcher = globalThis.fetch,
+  getMirrorConfig = () => ({ origin: "https://blushapi.com", manifestUrl: "" }),
+  installerDirs,
+} = {}) {
   let activeTask = null;
 
   function emit(target, phase, line, extra = {}) {
     onProgress({ target, phase, line, timestamp: Date.now(), ...extra });
   }
 
-  async function downloadFileWithProgress(target, url, destFile, { expectedSha256 = null, signal }) {
-    const res = await fetch(url, {
+  async function downloadFileWithProgress(
+    target,
+    url,
+    destFile,
+    { expectedSha256 = null, allowMirrorWithSha256 = false, sourceLabel = "官方源", signal } = {},
+  ) {
+    if (allowMirrorWithSha256) {
+      if (!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) {
+        throw new Error("镜像清单缺少有效的官方 SHA-256 校验值，已拒绝下载。");
+      }
+      if (!validateMirrorDownloadUrl(url)) {
+        throw new Error("镜像下载链接不满足 HTTPS 安全规范。");
+      }
+    } else if (!isTrustedInstallerUrl(url)) {
+      throw new Error("安装包直链不在官方可信域名白名单内。");
+    }
+
+    const res = await fetcher(url, {
       redirect: "follow",
       signal,
     });
     if (!res.ok || !res.body) {
       throw new Error(`下载安装包失败（HTTP ${res.status}）`);
     }
-    if (!isTrustedInstallerUrl(res.url || url)) {
-      void res.body.cancel().catch(() => {});
+
+    const finalUrl = res.url || url;
+    if (allowMirrorWithSha256) {
+      if (!validateMirrorDownloadUrl(finalUrl)) {
+        void res.body.cancel?.().catch(() => {});
+        throw new Error("镜像重定向目标地址不满足 HTTPS 安全规范。");
+      }
+    } else if (!isTrustedInstallerUrl(finalUrl)) {
+      void res.body.cancel?.().catch(() => {});
       throw new Error("安装包重定向目标域名不在官方可信白名单内。");
     }
 
@@ -366,7 +736,7 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
           const percent = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : null;
           const dlMB = (downloadedBytes / (1024 * 1024)).toFixed(1);
           const totMB = totalBytes > 0 ? `${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : "未知大小";
-          emit(target, "downloading", `正在下载官方桌面客户端安装包：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`, {
+          emit(target, "downloading", `正在从${sourceLabel}下载安装包：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`, {
             percent,
             downloadedBytes,
             totalBytes,
@@ -383,33 +753,39 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
       throw error;
     }
 
-    const actualSha256 = hash.digest("hex");
-    if (expectedSha256 && actualSha256.toLowerCase() !== expectedSha256.toLowerCase()) {
+    const actualSha256 = hash.digest("hex").toLowerCase();
+    if (expectedSha256 && actualSha256 !== expectedSha256.toLowerCase()) {
       await rm(destFile, { force: true }).catch(() => {});
       throw new Error("安装包 SHA-256 完整性校验未通过，已自动清理临时文件。");
     }
 
-    emit(target, "verifying", `安装包下载完成${expectedSha256 ? "（SHA-256 官方签名摘要校验通过）" : ""}，正在启动安装程序…`, {
-      percent: 100,
-      downloadedBytes,
-      totalBytes: totalBytes || downloadedBytes,
-    });
+    emit(
+      target,
+      "verifying",
+      `安装包下载完成${expectedSha256 ? "（官方 SHA-256 完整性校验通过）" : ""}，正在启动安装程序…`,
+      {
+        percent: 100,
+        downloadedBytes,
+        totalBytes: totalBytes || downloadedBytes,
+      },
+    );
   }
 
-  function runInstallerProcess(target, exePath, args = []) {
-    return new Promise((resolve) => {
+  function runInstallerProcess(target, exePath, args = [], extraEnv = {}) {
+    return new Promise((resolveProc) => {
       let settled = false;
       const finish = (result) => {
         if (settled) return;
         settled = true;
         clearTimeout(timer);
-        resolve(result);
+        resolveProc(result);
       };
 
       let child;
       try {
         child = spawn(exePath, args, {
-          windowsHide: false,
+          env: { ...process.env, ...extraEnv },
+          windowsHide: exePath.toLowerCase().endsWith("powershell.exe"),
           stdio: ["ignore", "pipe", "pipe"],
         });
       } catch (err) {
@@ -447,12 +823,122 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
     });
   }
 
+  async function executeLocalPackage(
+    target,
+    packagePath,
+    { installerType = inferInstallerType(packagePath), expectedSha256 = null, dependencies = [], version = null, skipVerify = false } = {},
+  ) {
+    const label = CLIENT_LABELS[target] || target;
+    if (!skipVerify && expectedSha256) {
+      emit(target, "verifying", `正在校验 ${basename(packagePath)} 的官方 SHA-256 签名摘要…`, { percent: 95 });
+      const check = await verifyFileSha256(packagePath, expectedSha256);
+      if (!check.ok) {
+        return { ok: false, error: check.error };
+      }
+    }
+
+    if (installerType === "msix") {
+      emit(target, "installing", `正在通过 Windows 系统部署引擎静默安装 ${basename(packagePath)}…`, { percent: 98 });
+      const psScript = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$pkgPath = $env:__BLUSHHUB_MSIX_PATH
+$depsRaw = $env:__BLUSHHUB_MSIX_DEPS
+$deps = @()
+if ($depsRaw) { $deps = @($depsRaw | ConvertFrom-Json) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } }
+if ($deps.Count -gt 0) {
+  Add-AppxPackage -LiteralPath $pkgPath -DependencyPath $deps -ForceApplicationShutdown
+} else {
+  Add-AppxPackage -LiteralPath $pkgPath -ForceApplicationShutdown
+}
+Write-Output "MSIX 桌面包部署完成。"
+`;
+      const appxRes = await runInstallerProcess(
+        target,
+        "powershell.exe",
+        ["-NoProfile", "-NonInteractive", "-Command", psScript],
+        {
+          __BLUSHHUB_MSIX_PATH: packagePath,
+          __BLUSHHUB_MSIX_DEPS: JSON.stringify(dependencies),
+        },
+      );
+      if (appxRes.ok) {
+        emit(target, "completed", `${label}${version ? ` (v${version})` : ""} 安装完成！`, { percent: 100 });
+        return { ok: true };
+      }
+      // Fallback to native Windows App Installer GUI if silent Add-AppxPackage needs interactive dependency resolution
+      spawn("explorer.exe", [packagePath], { detached: true, stdio: "ignore" }).unref();
+      emit(
+        target,
+        "completed",
+        `已唤起 Windows 原生应用安装器打开 ${basename(packagePath)}，点击「安装」即可完成部署。`,
+        { percent: 100 },
+      );
+      return { ok: true, openedAppInstaller: true };
+    }
+
+    // Win32 / NSIS `.exe` installer
+    emit(target, "installing", `正在运行 ${label} 安装程序…`, { percent: 98 });
+    const silentFirst = target === "antigravity" || installerType === "nsis";
+    const firstRes = await runInstallerProcess(target, packagePath, silentFirst ? ["/S"] : []);
+    if (!firstRes.ok && silentFirst) {
+      const interactiveRes = await runInstallerProcess(target, packagePath, []);
+      if (!interactiveRes.ok) return interactiveRes;
+    } else if (!firstRes.ok) {
+      return firstRes;
+    }
+
+    emit(target, "completed", `${label}${version ? ` (v${version})` : ""} 安装完成！`, { percent: 100 });
+    return { ok: true };
+  }
+
+  function buildCandidateManifestUrls() {
+    const cfg = getMirrorConfig?.() || {};
+    const urls = [];
+    if (cfg.manifestUrl) urls.push(cfg.manifestUrl);
+    if (process.env.BLUSH_INSTALLER_MANIFEST_URL) urls.push(process.env.BLUSH_INSTALLER_MANIFEST_URL);
+    if (cfg.origin) {
+      try {
+        urls.push(new URL("/installers.json", cfg.origin).href);
+      } catch {}
+    }
+    return [...new Set(urls.filter(Boolean))];
+  }
+
+  async function installFromLocalFile(target, filePath) {
+    if (activeTask) {
+      return { ok: false, error: `当前正在下载或安装 ${activeTask.target}，请等待完成后再试。` };
+    }
+    if (!filePath || !(await fileExists(filePath))) {
+      return { ok: false, error: "所选本地安装包不存在。" };
+    }
+    const ext = extname(filePath).toLowerCase();
+    if (![".exe", ".msix", ".msixbundle", ".appx", ".appxbundle"].includes(ext)) {
+      return { ok: false, error: "仅支持 .exe、.msix 或 .msixbundle 格式的桌面客户端安装包。" };
+    }
+
+    activeTask = { target, cancel: () => {} };
+    try {
+      emit(target, "installing", `已选择本地离线安装包：${basename(filePath)}`, { percent: 50 });
+      return await executeLocalPackage(target, filePath, {
+        installerType: inferInstallerType(filePath),
+      });
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : "本地安装包执行失败。";
+      emit(target, "failed", msg);
+      return { ok: false, error: msg };
+    } finally {
+      activeTask = null;
+    }
+  }
+
   async function install(target) {
     if (activeTask) {
       return { ok: false, error: `当前正在下载或安装 ${activeTask.target}，请等待完成后再试。` };
     }
     const controller = new AbortController();
     activeTask = { target, cancel: () => controller.abort() };
+    const label = CLIENT_LABELS[target] || target;
 
     try {
       if (process.platform !== "win32") {
@@ -460,14 +946,79 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
         return { ok: true, openedBrowser: true };
       }
 
+      // =========================================================================
+      // TIER 1: Built-in Local Offline Bundle (`installers/` directory — 0 VPN!)
+      // =========================================================================
+      const bundled = await findBundledInstaller(target, installerDirs ?? getDefaultBundledInstallerDirs());
+      if (bundled) {
+        emit(
+          target,
+          "verifying",
+          `检测到内置离线安装包 ${bundled.fileName}（免网络 / 免代理直装）…`,
+          { percent: 60 },
+        );
+        return await executeLocalPackage(target, bundled.filePath, {
+          installerType: bundled.installerType,
+          expectedSha256: bundled.sha256,
+          dependencies: bundled.dependencies,
+          version: bundled.version,
+        });
+      }
+
+      // =========================================================================
+      // TIER 2: Domestic Mirror Manifest (`installers.json` — OSS / COS + SHA-256)
+      // =========================================================================
+      const manifestUrls = buildCandidateManifestUrls();
+      if (manifestUrls.length > 0) {
+        emit(target, "resolving", `正在检查 ${label} 国内免代理高速镜像源…`, { percent: 3 });
+        const mirrorEntry = await resolveRemoteManifestEntry(target, {
+          manifestUrls,
+          fetcher,
+          signal: controller.signal,
+        });
+        if (mirrorEntry) {
+          const dlDir = join(tmpdir(), "blushhub-installers");
+          await mkdir(dlDir, { recursive: true });
+          const ext = mirrorEntry.installerType === "msix" ? ".msix" : ".exe";
+          const mirrorDest = join(dlDir, `${target}-mirror-${Date.now()}${ext}`);
+          try {
+            await downloadFileWithProgress(target, mirrorEntry.url, mirrorDest, {
+              expectedSha256: mirrorEntry.sha256,
+              allowMirrorWithSha256: true,
+              sourceLabel: "国内高速镜像",
+              signal: controller.signal,
+            });
+            return await executeLocalPackage(target, mirrorDest, {
+              installerType: mirrorEntry.installerType,
+              version: mirrorEntry.version,
+              skipVerify: true, // Already verified streaming SHA-256 during download
+            });
+          } catch (mirrorErr) {
+            if (controller.signal.aborted) throw mirrorErr;
+            const reason = mirrorErr instanceof Error ? mirrorErr.message : "连接失败";
+            emit(
+              target,
+              "resolving",
+              `国内镜像下载未就绪（${reason}），正在自动回退至官方直连通道（自动兼容系统代理）…`,
+              { percent: 6 },
+            );
+          } finally {
+            await rm(mirrorDest, { force: true }).catch(() => {});
+          }
+        }
+      }
+
+      // =========================================================================
+      // TIER 3: Official Upstream Fallback (Electron `net.fetch` w/ System Proxy)
+      // =========================================================================
       const wingetPath =
         (await resolveFirstExistingPath([
           join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Microsoft", "WindowsApps", "winget.exe"),
         ])) ?? (await locateOnPath("winget.exe"));
 
-      // 1. OpenAI Codex Desktop App (Official Microsoft Store Desktop App 9PLM9XGG6VKS)
+      // 3A. OpenAI Codex Desktop App (`9PLM9XGG6VKS`)
       if (target === "codex") {
-        emit("codex", "resolving", "正在通过系统商店通道准备 OpenAI Codex 桌面客户端…", { percent: 10 });
+        emit("codex", "resolving", "正在通过微软官方商店国内直连 CDN 准备 OpenAI Codex 桌面客户端…", { percent: 12 });
         if (wingetPath) {
           const storeInstall = await runInstallerProcess("codex", wingetPath, [
             "install",
@@ -483,23 +1034,28 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
             return { ok: true };
           }
         }
-        // Native Windows Store protocol popup directly to OpenAI Codex Desktop App install page
+        const detected = await detectRuntimeAndTools();
+        if (detected.runtime?.geoId === 45) {
+          emit(
+            "codex",
+            "installing",
+            "提示：微软商店下载本身国内直连免代理；若商店页提示「当前地区不可用」，在 Windows 设置 → 时间和语言 → 语言和区域 → 将「国家或地区」切换为「美国」即可免代理一键获取。",
+          );
+        }
         await openExternal("ms-windows-store://pdp/?ProductId=9PLM9XGG6VKS");
         emit(
           "codex",
           "completed",
-          "已唤起 Windows 应用商店「OpenAI Codex 桌面版」专属安装窗口，点击「获取 / 安装」即可一键完成桌面端部署。",
+          "已唤起 Windows 应用商店「OpenAI Codex 桌面版」专属安装窗口，点击「获取 / 安装」即可完成部署。",
           { percent: 100 },
         );
         return { ok: true, openedStore: true };
       }
 
-      // 2. Claude Desktop App (`Anthropic.Claude`) & 3. Google Antigravity Desktop App (`Google.Antigravity`)
+      // 3B. Claude Desktop App (`Anthropic.Claude`) & Google Antigravity Desktop App (`Google.Antigravity`)
       if (target === "claude" || target === "antigravity") {
         const wingetId = target === "claude" ? "Anthropic.Claude" : "Google.Antigravity";
-        const label = target === "claude" ? "Claude 桌面客户端" : "Google Antigravity 桌面客户端";
-
-        emit(target, "resolving", `正在解析 ${label} 最新官方安装包直链…`, { percent: 4 });
+        emit(target, "resolving", `正在解析 ${label} 最新官方安装包直链（自动继承系统代理设置）…`, { percent: 8 });
         const meta = await resolveWingetInstallerMetadata(wingetPath, wingetId);
         const downloadUrl = meta?.url || FALLBACK_DIRECT_INSTALLER_URLS[target] || "";
 
@@ -510,20 +1066,15 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
           try {
             await downloadFileWithProgress(target, downloadUrl, installerFile, {
               expectedSha256: meta?.sha256 ?? null,
+              allowMirrorWithSha256: false,
+              sourceLabel: "官方源",
               signal: controller.signal,
             });
-            // Antigravity uses Nullsoft NSIS (`/S` silent per-user install); Claude Desktop `.exe` installs cleanly automatically.
-            const installerArgs = target === "antigravity" ? ["/S"] : [];
-            const runRes = await runInstallerProcess(target, installerFile, installerArgs);
-            if (!runRes.ok && target === "antigravity") {
-              // Retry interactive installer if silent switch was declined
-              const interactiveRes = await runInstallerProcess(target, installerFile, []);
-              if (!interactiveRes.ok) return interactiveRes;
-            } else if (!runRes.ok) {
-              return runRes;
-            }
-            emit(target, "completed", `${label}${meta?.version ? ` (v${meta.version})` : ""} 安装完成！`, { percent: 100 });
-            return { ok: true };
+            return await executeLocalPackage(target, installerFile, {
+              installerType: target === "antigravity" ? "nsis" : "exe",
+              version: meta?.version ?? null,
+              skipVerify: true,
+            });
           } finally {
             await rm(installerFile, { force: true }).catch(() => {});
           }
@@ -549,12 +1100,12 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
   }
 
   async function launchTool(target) {
-    const detected = await detectRuntimeAndTools();
+    const detected = await detectRuntimeAndTools({ installerDirs: installerDirs ?? getDefaultBundledInstallerDirs() });
     const isWin = process.platform === "win32";
     const info = detected.tools[target];
 
     if (!info?.installed) {
-      return { ok: false, error: "尚未检测到该桌面客户端，请先点击「一键下载安装」。" };
+      return { ok: false, error: "尚未检测到该桌面客户端，请先点击「一键下载客户端」。" };
     }
 
     if (isWin && info.aumid) {
@@ -589,6 +1140,7 @@ export function createToolInstaller({ openExternal, onProgress = () => {} }) {
 
   return {
     install,
+    installFromLocalFile,
     launchTool,
     cancelActiveInstall() {
       if (!activeTask) return { ok: false };

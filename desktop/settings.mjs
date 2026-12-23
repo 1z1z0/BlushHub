@@ -16,6 +16,7 @@ export const defaultSettings = Object.freeze({
   theme: "dark",
   npmRegistry: "https://registry.npmmirror.com",
   authBaseUrlOverride: "",
+  installerManifestUrl: "",
   customApiKey: "",
   claudeUseAntigravityRoute: false,
   toolSelections: Object.freeze({
@@ -30,6 +31,7 @@ function cloneDefaults() {
     theme: defaultSettings.theme,
     npmRegistry: defaultSettings.npmRegistry,
     authBaseUrlOverride: "",
+    installerManifestUrl: "",
     customApiKey: "",
     claudeUseAntigravityRoute: false,
     toolSelections: {
@@ -85,6 +87,25 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
         next.authBaseUrlOverride = validateAuthOrigin(trimmed);
       } catch (error) {
         return { ok: false, error: error instanceof Error ? error.message : "站点地址无效。" };
+      }
+    }
+  }
+  if (Object.hasOwn(patch, "installerManifestUrl")) {
+    if (typeof patch.installerManifestUrl !== "string") {
+      return { ok: false, error: "镜像清单地址须为字符串。" };
+    }
+    const trimmed = patch.installerManifestUrl.trim();
+    if (!trimmed) {
+      next.installerManifestUrl = "";
+    } else {
+      try {
+        const parsed = new URL(trimmed);
+        if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
+          return { ok: false, error: "镜像清单地址必须为 HTTPS URL。" };
+        }
+        next.installerManifestUrl = parsed.href;
+      } catch {
+        return { ok: false, error: "镜像清单地址格式无效，请输入完整 HTTPS 地址。" };
       }
     }
   }

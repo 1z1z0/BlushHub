@@ -7,7 +7,7 @@
  * installations, writes & restores CLI/IDE configs, and manages built-in
  * balance recharge and redeem-code flows.
  */
-import { app, BrowserWindow, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -152,6 +152,11 @@ async function startBlushHub() {
 
   const installer = createToolInstaller({
     openExternal: (url) => shell.openExternal(url),
+    fetcher: (url, init) => net.fetch(url, init),
+    getMirrorConfig: () => ({
+      origin: auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
+      manifestUrl: settingsStore.get().installerManifestUrl || process.env.BLUSH_INSTALLER_MANIFEST_URL || "",
+    }),
     onProgress(progress) {
       if (!closing && !window.isDestroyed()) {
         window.webContents.send("blushhub:install-progress", progress);
@@ -324,6 +329,25 @@ async function startBlushHub() {
       return { ok: false, error: "不支持的客户端安装目标。" };
     }
     const res = await installer.install(target);
+    const snapshot = await inspectAllTools();
+    return { ...res, inspection: snapshot };
+  });
+
+  handleTrusted("blushhub:install-local-file", async (target) => {
+    if (!["codex", "claude", "antigravity"].includes(target)) {
+      return { ok: false, error: "不支持的客户端安装目标。" };
+    }
+    const picked = await dialog.showOpenDialog(window, {
+      title: "选择桌面客户端离线安装包 (.exe / .msix)",
+      properties: ["openFile"],
+      filters: [
+        { name: "Windows 桌面安装包", extensions: ["exe", "msix", "msixbundle", "appx", "appxbundle"] },
+      ],
+    });
+    if (picked.canceled || !picked.filePaths?.[0]) {
+      return { ok: false, canceled: true };
+    }
+    const res = await installer.installFromLocalFile(target, picked.filePaths[0]);
     const snapshot = await inspectAllTools();
     return { ...res, inspection: snapshot };
   });
