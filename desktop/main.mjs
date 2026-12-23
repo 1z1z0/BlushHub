@@ -8,7 +8,7 @@
  * balance recharge and redeem-code flows.
  */
 import { app, BrowserWindow, ipcMain, Menu, net, protocol, safeStorage, shell } from "electron";
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
@@ -81,24 +81,34 @@ function openMainWindow() {
   win.webContents.session.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   win.webContents.session.setPermissionCheckHandler(() => false);
   if (isSmokeTest) {
+    const smokeOutFile = process.env.BLUSHHUB_SMOKE_OUT || "";
+    const writeSmokeResult = (text) => {
+      if (smokeOutFile) {
+        try { writeFileSync(smokeOutFile, text, "utf8"); } catch {}
+      }
+    };
     const smokeErrors = [];
     win.webContents.on("console-message", (_event, level, message) => {
       if (level >= 3) smokeErrors.push(message);
     });
     win.webContents.on("did-finish-load", async () => {
       try {
-        await new Promise((r) => setTimeout(r, 350));
-        const hasSignIn = await win.webContents.executeJavaScript(
-          'Boolean(document.getElementById("signInBtn") && typeof window.blushHub?.getSettings === "function")',
+        await new Promise((r) => setTimeout(r, 400));
+        const probe = await win.webContents.executeJavaScript(
+          '(() => { const btn = document.getElementById("signInBtn"); return { ok: Boolean(btn && typeof window.blushHub?.getSettings === "function"), title: document.title, bg: getComputedStyle(document.body).backgroundColor }; })()',
         );
-        if (!hasSignIn || smokeErrors.length > 0) {
-          process.stderr.write(`SMOKE_FAILED: hasSignIn=${hasSignIn} errors=${smokeErrors.join(" | ")}\n`);
+        if (!probe?.ok || smokeErrors.length > 0) {
+          const msg = `SMOKE_FAILED: probe=${JSON.stringify(probe)} errors=${smokeErrors.join(" | ")}`;
+          writeSmokeResult(msg);
+          process.stderr.write(`${msg}\n`);
           app.exit(1);
           return;
         }
+        writeSmokeResult(`SMOKE_OK ${JSON.stringify(probe)}`);
         process.stdout.write("SMOKE_OK\n");
         app.exit(0);
       } catch (err) {
+        writeSmokeResult(`SMOKE_EXCEPTION: ${err}`);
         process.stderr.write(`SMOKE_EXCEPTION: ${err}\n`);
         app.exit(1);
       }
@@ -479,11 +489,21 @@ async function startBlushHub() {
   void auth.restore();
 }
 
+function logFatalStartup(message) {
+  try {
+    const dir = app.getPath("userData");
+    mkdirSync(dir, { recursive: true });
+    appendFileSync(join(dir, "startup.log"), `[${new Date().toISOString()}] ${message}\n`, "utf8");
+  } catch {}
+  process.stderr.write(`${message}\n`);
+}
+
 if (app.requestSingleInstanceLock()) {
-  void app.whenReady().then(startBlushHub).catch(() => {
-    process.stderr.write("无法启动 BlushHub 桌面应用。\n");
+  void app.whenReady().then(startBlushHub).catch((err) => {
+    logFatalStartup(`无法启动 BlushHub 桌面应用: ${err instanceof Error ? err.stack || err.message : String(err)}`);
     app.exit(1);
   });
 } else {
+  logFatalStartup("检测到已有实例运行或无法创建单实例锁文件 (requestSingleInstanceLock=false)，当前进程退出。");
   app.quit();
 }

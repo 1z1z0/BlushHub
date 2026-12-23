@@ -22,6 +22,7 @@
   "build": {
     "appId": "com.blushapi.blushhub",
     "productName": "BlushHub",
+    "asar": true,
     "npmRebuild": false,
     "electronDist": "node_modules/electron/dist",
     "files": [
