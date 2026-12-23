@@ -32,6 +32,7 @@ test("buildCodexConfigToml updates BlushAPI routing while preserving user MCP & 
   const next = buildCodexConfigToml({
     existingToml: existing,
     origin: "https://blushapi.com",
+    apiKey: "sk-codex-inline-bearer",
     modelId: "gpt-5.4",
     groupHeader: { name: "X-Blush-Group-Id", value: "24" },
   });
@@ -40,6 +41,7 @@ test("buildCodexConfigToml updates BlushAPI routing while preserving user MCP & 
   assert.match(next, /model = "gpt-5\.4"/);
   assert.match(next, /personality = "pragmatic"/);
   assert.match(next, /base_url = "https:\/\/blushapi\.com\/v1"/);
+  assert.match(next, /experimental_bearer_token = "sk-codex-inline-bearer"/);
   assert.match(next, /http_headers = \{ "X-Blush-Group-Id" = "24" \}/);
   assert.match(next, /\[mcp_servers\.filesystem\]/);
   assert.match(next, /\[projects\."C:\/work\/demo"\]/);
@@ -69,6 +71,7 @@ test("buildClaudeSettingsJson merges BlushAPI env vars without clobbering permis
   });
 
   const parsed = JSON.parse(dedicatedJson);
+  assert.equal(parsed.model, "claude-sonnet-4-6");
   assert.deepEqual(parsed.permissions, { allow: ["Read(*)"] });
   assert.equal(parsed.env.MY_CUSTOM_FLAG, "1");
   assert.equal(parsed.env.ANTHROPIC_API_KEY, undefined);
@@ -76,6 +79,7 @@ test("buildClaudeSettingsJson merges BlushAPI env vars without clobbering permis
   assert.equal(parsed.env.ANTHROPIC_BASE_URL, "https://blushapi.com/antigravity");
   assert.equal(parsed.env.ANTHROPIC_AUTH_TOKEN, "sk-dedicated-key");
   assert.equal(parsed.env.ANTHROPIC_MODEL, "claude-sonnet-4-6");
+  assert.equal(parsed.env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "BlushAPI · claude-sonnet-4-6");
   assert.equal(parsed.env.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-opus-4-6");
   assert.equal(parsed.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-haiku-4-5-20251001");
 });
@@ -113,10 +117,12 @@ test("createClientConfigManager imports, inspects, executes Antigravity MCP serv
   const envMap = new Map([["GEMINI_API_KEY", "old-gemini-key"]]);
 
   try {
-    // Seed pre-existing Codex and Claude files to verify exact byte-level restore
+    // Seed pre-existing Codex config.toml & auth.json (verifying auth.json desktop session is untouched)
     await mkdir(join(homeDir, ".codex"), { recursive: true });
     const originalCodexToml = "# user original codex\nmodel = \"o3\"\n";
+    const originalDesktopAuth = '{"tokens":{"access_token":"chatgpt-desktop-oauth"}}\n';
     await writeFile(join(homeDir, ".codex", "config.toml"), originalCodexToml, "utf8");
+    await writeFile(join(homeDir, ".codex", "auth.json"), originalDesktopAuth, "utf8");
 
     const manager = createClientConfigManager({
       homeDir,
@@ -140,11 +146,12 @@ test("createClientConfigManager imports, inspects, executes Antigravity MCP serv
     assert.equal(codexImport.status.configured, true);
     assert.equal(codexImport.status.activeModel, "gpt-5.4");
     assert.equal(codexImport.status.hasBackup, true);
+    assert.equal(await readFile(manager.paths.codex.authJson, "utf8"), originalDesktopAuth);
 
     const codexRestore = await manager.restoreConfig("codex", "https://blushapi.com");
     assert.equal(codexRestore.ok, true);
     assert.equal(await readFile(manager.paths.codex.configToml, "utf8"), originalCodexToml);
-    assert.equal(await fileExists(manager.paths.codex.authJson), false);
+    assert.equal(await readFile(manager.paths.codex.authJson, "utf8"), originalDesktopAuth);
 
     // 2. Claude import & restore
     const claudeImport = await manager.importConfig("claude", {

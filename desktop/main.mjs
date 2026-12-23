@@ -320,11 +320,10 @@ async function startBlushHub() {
   handleTrusted("blushhub:inspect-tools", inspectAllTools);
 
   handleTrusted("blushhub:install-tool", async (target) => {
-    if (!["nodejs", "codex", "claude", "antigravity"].includes(target)) {
-      return { ok: false, error: "不支持的安装目标。" };
+    if (!["codex", "claude", "antigravity"].includes(target)) {
+      return { ok: false, error: "不支持的客户端安装目标。" };
     }
-    const { npmRegistry } = settingsStore.get();
-    const res = await installer.install(target, { npmRegistry });
+    const res = await installer.install(target);
     const snapshot = await inspectAllTools();
     return { ...res, inspection: snapshot };
   });
@@ -388,7 +387,8 @@ async function startBlushHub() {
       groupModels: compatibleGroupModels,
       groupHeader: cred.groupHeader,
       useAntigravityRoute: clientId === "claude" && Boolean(payload?.useAntigravityRoute),
-      nodeExecutable: detected.runtime.nodePath || "node",
+      nodeExecutable: detected.runtime.nodePath || "",
+      electronNodeExecutable: process.execPath,
     });
     if (!imported.ok) return imported;
 

@@ -53,6 +53,7 @@ function parseJsonObjectOrEmpty(raw) {
 export function buildCodexConfigToml({
   existingToml = "",
   origin,
+  apiKey = "",
   modelId,
   groupHeader = null,
 }) {
@@ -107,7 +108,7 @@ export function buildCodexConfigToml({
 
   const q = (v) => JSON.stringify(String(v));
   const topBlock = [
-    "# BlushHub managed Codex configuration",
+    "# BlushHub managed Codex Desktop configuration",
     `model_provider = "blushapi"`,
     `model = ${q(modelId)}`,
     `review_model = ${q(modelId)}`,
@@ -120,8 +121,14 @@ export function buildCodexConfigToml({
     `name = "BlushAPI"`,
     `base_url = ${q(base)}`,
     `wire_api = "responses"`,
-    "requires_openai_auth = true",
   ];
+  if (apiKey) {
+    // Use experimental_bearer_token directly on the provider block so Codex Desktop's
+    // GUI ChatGPT account session in auth.json stays completely intact!
+    providerLines.push(`experimental_bearer_token = ${q(apiKey)}`);
+  } else {
+    providerLines.push("requires_openai_auth = true");
+  }
   if (groupHeader?.name && groupHeader?.value) {
     providerLines.push(`http_headers = { ${q(groupHeader.name)} = ${q(groupHeader.value)} }`);
   }
@@ -154,8 +161,11 @@ export function buildClaudeSettingsJson({
   existingEnv.ANTHROPIC_AUTH_TOKEN = apiKey;
   existingEnv.ANTHROPIC_MODEL = modelId;
   existingEnv.ANTHROPIC_DEFAULT_SONNET_MODEL = modelId;
+  existingEnv.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME = `BlushAPI · ${modelId}`;
   existingEnv.ANTHROPIC_DEFAULT_OPUS_MODEL = opusModelId || modelId;
+  existingEnv.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME = `BlushAPI · ${opusModelId || modelId}`;
   existingEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL = haikuModelId || modelId;
+  existingEnv.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME = `BlushAPI · ${haikuModelId || modelId}`;
 
   if (groupHeader?.name && groupHeader?.value) {
     existingEnv.ANTHROPIC_CUSTOM_HEADERS = `${groupHeader.name}: ${groupHeader.value}`;
@@ -166,7 +176,7 @@ export function buildClaudeSettingsJson({
     delete existingEnv.ANTHROPIC_CUSTOM_HEADERS;
   }
 
-  return JSON.stringify({ ...doc, env: existingEnv }, null, 2) + "\n";
+  return JSON.stringify({ ...doc, model: modelId, env: existingEnv }, null, 2) + "\n";
 }
 
 /**
@@ -481,10 +491,11 @@ export function createClientConfigManager({
       const toml = await readTextIfExists(paths.codex.configToml);
       const authRaw = await readTextIfExists(paths.codex.authJson);
       const auth = parseJsonObjectOrEmpty(authRaw);
+      const hasInlineBearer = Boolean(toml && /experimental_bearer_token\s*=\s*"[^"]+"/i.test(toml));
+      const hasAuthFileKey = typeof auth.OPENAI_API_KEY === "string" && auth.OPENAI_API_KEY.length > 0;
       const configured =
         Boolean(toml && toml.toLowerCase().includes(root)) &&
-        typeof auth.OPENAI_API_KEY === "string" &&
-        auth.OPENAI_API_KEY.length > 0;
+        (hasInlineBearer || hasAuthFileKey);
       const modelMatch = toml ? /^\s*model\s*=\s*"([^"]+)"/m.exec(toml) : null;
       return {
         configured,
@@ -551,7 +562,8 @@ export function createClientConfigManager({
       groupModels = [],
       groupHeader = null,
       useAntigravityRoute = false,
-      nodeExecutable = "node",
+      nodeExecutable = "",
+      electronNodeExecutable = "",
     } = options;
 
     if (!origin || !apiKey || !modelId) {
@@ -559,22 +571,18 @@ export function createClientConfigManager({
     }
 
     if (clientId === "codex") {
-      await createBackupSnapshot(backupRoot, "codex", [paths.codex.configToml, paths.codex.authJson], {
+      await createBackupSnapshot(backupRoot, "codex", [paths.codex.configToml], {
         modelId,
         groupId,
         groupName,
       });
       const existingToml = (await readTextIfExists(paths.codex.configToml)) ?? "";
-      const nextToml = buildCodexConfigToml({ existingToml, origin, modelId, groupHeader });
-
-      const existingAuth = parseJsonObjectOrEmpty(await readTextIfExists(paths.codex.authJson));
-      const nextAuth = JSON.stringify({ ...existingAuth, OPENAI_API_KEY: apiKey }, null, 2) + "\n";
+      const nextToml = buildCodexConfigToml({ existingToml, origin, apiKey, modelId, groupHeader });
 
       await writeAtomicFile(paths.codex.configToml, nextToml);
-      await writeAtomicFile(paths.codex.authJson, nextAuth);
       return {
         ok: true,
-        filesWritten: [paths.codex.configToml, paths.codex.authJson],
+        filesWritten: [paths.codex.configToml],
         status: await inspectToolConfig("codex", origin),
       };
     }
@@ -658,12 +666,20 @@ export function createClientConfigManager({
         ],
       };
 
+      const useSystemNode = Boolean(nodeExecutable && nodeExecutable !== "node");
+      const mcpCommand = useSystemNode
+        ? toPosixPath(nodeExecutable)
+        : electronNodeExecutable
+          ? toPosixPath(electronNodeExecutable)
+          : "node";
+
       const mcpConfig = {
         mcpServers: {
           models: {
-            command: toPosixPath(nodeExecutable || "node"),
+            command: mcpCommand,
             args: [toPosixPath(paths.antigravity.mcpServerMjs)],
             env: {
+              ...(!useSystemNode && electronNodeExecutable ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
               BLUSH_ORIGIN: normalizeGatewayRoot(origin),
               BLUSH_API_KEY: apiKey,
               BLUSH_DEFAULT_GROUP_ID: groupId ? String(groupId) : "",

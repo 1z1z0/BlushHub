@@ -6,10 +6,10 @@
 
 ## 核心功能
 
-1. **三大编程工具检测、一键下载与启动**
-   - **OpenAI Codex CLI**（`@openai/codex`）：自动检测本机 Node.js / npm 环境并支持国内镜像（`npmmirror`）一键全局安装或更新。
-   - **Anthropic Claude Code**（`@anthropic-ai/claude-code`）：一键全局安装、更新并在 Windows Terminal / PowerShell 中直接启动。
-   - **Google Antigravity（反重力）**（Desktop IDE + `agy` CLI）：自动识别桌面端与命令行安装状态，支持通过 `winget` 一键安装或引导官方安装包。
+1. **三大官方图形化桌面客户端检测、一键直链下载与启动（免 Node.js / 免命令行）**
+   - **OpenAI Codex 桌面客户端**（`OpenAI.Codex` 官方图形化桌面端）：自动识别 Windows 应用商店 MSIX 包或桌面程序，一键唤起商店安装与图形化窗口启动。
+   - **Claude 桌面客户端（内置 Claude Code 图形界面）**（`Anthropic.Claude`）：客户端内置官方安装包 HTTPS 直链流式下载（带实时百分比进度条与 SHA-256 完整性校验），下载完成后自动拉起安装并支持一键打开图形界面。
+   - **Google Antigravity（反重力桌面版）**（`Google.Antigravity`）：内置官方安装包直链流式下载与 SHA-256 校验，一键静默安装与桌面窗口拉起。
 
 2. **协议感知的一键模型导入与无损备份还原**
    - **自动拉取账号权限目录**：登录 BlushAPI 后实时同步当前账号已授权的模型分组、计费倍率与支持协议（`openai_responses`、`anthropic_messages`、`gemini_generate_content`），自动过滤不兼容分组。

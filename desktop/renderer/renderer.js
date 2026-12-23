@@ -21,23 +21,23 @@ const CLIENT_PROTOCOLS = {
 const TOOL_SPECS = [
   {
     id: "codex",
-    title: "OpenAI Codex CLI",
-    packageHint: "@openai/codex",
-    description: "OpenAI 终端编码智能体，自动写入 ~/.codex/config.toml 与 auth.json，完整保留已有 MCP 服务与项目配置。",
+    title: "OpenAI Codex 桌面客户端",
+    packageHint: "OpenAI.Codex Desktop",
+    description: "OpenAI 官方图形化桌面端应用，一键写入 ~/.codex/config.toml 专属服务商令牌，不破坏原有桌面登录会话与 MCP 插件。",
     configLabel: "~/.codex/config.toml",
   },
   {
     id: "claude",
-    title: "Anthropic Claude Code",
-    packageHint: "@anthropic-ai/claude-code",
-    description: "Claude 官方命令行编程助手，非破坏性注入 ANTHROPIC_BASE_URL 与密钥，保留权限规则、Hooks 与插件。",
+    title: "Claude 桌面客户端（内置 Claude Code）",
+    packageHint: "Anthropic.Claude Desktop",
+    description: "Anthropic 官方图形化桌面客户端（侧边栏内置 Code 编程界面），一键内置下载安装包并无损接入 BlushAPI 模型。",
     configLabel: "~/.claude/settings.json",
   },
   {
     id: "antigravity",
-    title: "Google Antigravity（反重力）",
-    packageHint: "Desktop IDE + agy CLI",
-    description: "官方合规双通道接入：同步配置 agy CLI 自定义 Gemini 模型，并向桌面端 IDE 注入零依赖 BlushAPI 桥接插件。",
+    title: "Google Antigravity（反重力桌面版）",
+    packageHint: "Google.Antigravity Desktop",
+    description: "Google 反重力官方桌面端，一键内置直链下载安装包，并自动向桌面端注入零依赖 BlushAPI 中转桥接插件。",
     configLabel: "~/.gemini/config/plugins/blushapi",
   },
 ];
@@ -255,11 +255,32 @@ api.onInstallProgress((progress) => {
   const logBox = byId("installLogBox");
   const logTitle = byId("installLogTitle");
   const logPre = byId("installLogPre");
+  const progressWrap = byId("installProgressWrap");
+  const progressBar = byId("installProgressBar");
+  const percentLabel = byId("installPercentLabel");
+
   logBox.hidden = false;
-  logTitle.textContent = `安装日志 · ${progress.target}`;
+  const specTitle = TOOL_SPECS.find((s) => s.id === progress.target)?.title || progress.target;
+  logTitle.textContent = `客户端下载与安装 · ${specTitle}`;
+
+  if (typeof progress.percent === "number" && Number.isFinite(progress.percent)) {
+    progressWrap.hidden = false;
+    progressBar.value = Math.max(0, Math.min(100, progress.percent));
+    percentLabel.textContent = `${Math.round(progress.percent)}%`;
+  } else if (progress.phase === "resolving" || progress.phase === "installing") {
+    progressWrap.hidden = false;
+    progressBar.removeAttribute("value");
+    percentLabel.textContent = "";
+  }
+
   if (progress.line) {
-    state.installLines.push(progress.line);
-    if (state.installLines.length > 160) state.installLines.shift();
+    // Coalesce rapid download percentage lines into the last line so the log stays clean and readable.
+    if (progress.phase === "downloading" && state.installLines.length > 0 && state.installLines.at(-1)?.startsWith("正在下载官方桌面客户端安装包：")) {
+      state.installLines[state.installLines.length - 1] = progress.line;
+    } else {
+      state.installLines.push(progress.line);
+      if (state.installLines.length > 120) state.installLines.shift();
+    }
     logPre.textContent = state.installLines.join("\n");
     logPre.scrollTop = logPre.scrollHeight;
   }
@@ -267,13 +288,16 @@ api.onInstallProgress((progress) => {
 
 async function triggerInstall(target, title) {
   if (state.installingTarget) {
-    showToast({ message: "当前已有安装任务正在运行，请稍候。", tone: "error" });
+    showToast({ message: "当前已有客户端下载任务正在进行，请稍候。", tone: "error" });
     return;
   }
   state.installingTarget = target;
-  state.installLines = [`开始安装 / 更新 ${title}…`];
+  state.installLines = [`准备下载并安装 ${title}…`];
   byId("installLogBox").hidden = false;
-  byId("installLogTitle").textContent = `正在安装 · ${title}`;
+  byId("installProgressWrap").hidden = false;
+  byId("installProgressBar").value = 0;
+  byId("installPercentLabel").textContent = "0%";
+  byId("installLogTitle").textContent = `正在下载 · ${title}`;
   byId("installLogPre").textContent = state.installLines.join("\n");
   byId("cancelInstallBtn").hidden = false;
   renderToolsView();
@@ -283,14 +307,20 @@ async function triggerInstall(target, title) {
     if (res?.inspection?.ok) state.inspection = res.inspection;
     if (res?.ok) {
       showToast({
-        heading: res.openedBrowser ? "已打开官方下载页" : `${title} 已就绪`,
-        message: res.openedBrowser
-          ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
-          : "本机环境检测状态已自动刷新。",
+        heading: res.openedStore
+          ? "已打开系统商店安装页"
+          : res.openedBrowser
+            ? "已打开官方下载页"
+            : `${title} 安装完成`,
+        message: res.openedStore
+          ? "在弹出的 Microsoft Store 窗口点击「获取 / 安装」即可一键完成桌面端部署。"
+          : res.openedBrowser
+            ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
+            : "桌面客户端安装状态已自动更新，现在可直接一键导入配置并启动客户端。",
         tone: "success",
       });
     } else {
-      showToast({ heading: `${title} 安装未完成`, message: res?.error || "请查看安装日志重试。", tone: "error" });
+      showToast({ heading: `${title} 下载或安装未完成`, message: res?.error || "请查看进度面板说明后重试。", tone: "error" });
     }
   } finally {
     state.installingTarget = null;
@@ -298,8 +328,6 @@ async function triggerInstall(target, title) {
     renderToolsView();
   }
 }
-
-byId("installNodeBtn")?.addEventListener("click", () => void triggerInstall("nodejs", "Node.js LTS"));
 
 // Catalog & Tool Selection Helpers
 function syncDraftSelectionsFromSettingsAndCatalog() {
@@ -343,29 +371,15 @@ function syncDraftSelectionsFromSettingsAndCatalog() {
   }
 }
 
-function formatInstallStatus(toolId, toolData) {
+function formatInstallStatus(_toolId, toolData) {
   if (!toolData) return { dot: "", label: "正在检测…" };
-  if (toolId === "antigravity") {
-    if (toolData.ideInstalled && toolData.cliInstalled) {
-      return {
-        dot: "is-ok",
-        label: `桌面端与 agy CLI 均已安装${toolData.version ? ` (v${toolData.version})` : ""}`,
-      };
-    }
-    if (toolData.ideInstalled) return { dot: "is-ok", label: "桌面端已安装（可直接注入插件与配置）" };
-    if (toolData.cliInstalled) return { dot: "is-ok", label: `agy CLI 已安装${toolData.version ? ` (v${toolData.version})` : ""}` };
-    return { dot: "is-warn", label: "本机未检测到 Antigravity（仍可预写入配置与插件）" };
-  }
   if (toolData.installed) {
-    return { dot: "is-ok", label: `已安装${toolData.version ? ` v${toolData.version}` : ""}` };
+    return { dot: "is-ok", label: `桌面版已安装${toolData.version ? ` v${toolData.version}` : ""}` };
   }
-  return { dot: "is-warn", label: "未安装" };
+  return { dot: "is-warn", label: "未检测到桌面客户端" };
 }
 
 function renderToolsView() {
-  const runtime = state.inspection?.runtime;
-  byId("nodeMissingBanner").hidden = !runtime || (runtime.nodeInstalled && runtime.npmInstalled);
-
   const catalogTextNode = byId("topCatalogSummaryText");
   if (state.catalog?.groups?.length) {
     const totalModels = new Set(state.catalog.groups.flatMap((g) => g.models.map((m) => m.id))).size;
@@ -407,7 +421,7 @@ function renderToolsView() {
       className: "btn-secondary btn-sm",
       type: "button",
       disabled: Boolean(state.installingTarget),
-      text: isInstallingThis ? "安装中…" : toolData?.installed ? "更新工具" : "一键安装",
+      text: isInstallingThis ? "下载安装中…" : toolData?.installed ? "重装 / 更新客户端" : "一键下载客户端",
       onClick: () => void triggerInstall(clientId, spec.title),
     });
 
@@ -415,10 +429,10 @@ function renderToolsView() {
       className: "btn-secondary btn-sm",
       type: "button",
       disabled: !toolData?.installed,
-      text: "启动",
+      text: "打开客户端",
       onClick: async () => {
         const res = await api.launchTool(clientId);
-        if (!res?.ok) showToast({ message: res?.error || "启动失败。", tone: "error" });
+        if (!res?.ok) showToast({ message: res?.error || "打开客户端失败。", tone: "error" });
       },
     });
 
@@ -706,11 +720,6 @@ const setThemeSeg = bindSegmentedControl(byId("themeSegmented"), async (nextThem
   await api.updateSettings({ theme: nextTheme });
 });
 
-const setRegistrySeg = bindSegmentedControl(byId("registrySegmented"), async (nextRegistry) => {
-  const res = await api.updateSettings({ npmRegistry: nextRegistry });
-  if (res?.ok) showToast({ message: "NPM 下载源已更新。", duration: 2200 });
-});
-
 byId("saveCustomKeyBtn")?.addEventListener("click", async () => {
   const input = byId("customApiKeyInput");
   const raw = input.value.trim();
@@ -770,7 +779,6 @@ function renderSettingsState() {
 
   applyTheme(s.theme);
   setThemeSeg(s.theme);
-  setRegistrySeg(s.npmRegistry);
 
   const customKeyStatus = byId("customKeyStatusText");
   const clearKeyBtn = byId("clearCustomKeyBtn");
