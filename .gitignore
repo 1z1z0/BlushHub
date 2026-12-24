@@ -1,6 +1,7 @@
 node_modules/
 dist/
 out/
+desktop/renderer-dist/
 *.log
 .DS_Store
 Thumbs.db

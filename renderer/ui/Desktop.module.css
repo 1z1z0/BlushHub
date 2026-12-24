@@ -1,0 +1,137 @@
+/* Desktop.module.css sizes the window and its embedded review surface.
+   Container queries measure the space left by the inspector and gallery
+   navigation. Dialogs mounted in Radix portals use the same semantic tokens
+   and typography as their workspace triggers. */
+.preview {
+  container: desktop / inline-size; display: flex; position: relative; height: 92dvh;
+  min-width: 0; min-height: 0; background: var(--dock); color: var(--ink);
+}
+:where(div) > .preview { flex: 1; }
+.frame, .main, .side, .content { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.frame {
+  flex: 1; margin: 10px; border-radius: var(--r-panel); border: 1px solid var(--line);
+  background: var(--canvas); overflow: hidden; position: relative; box-shadow: var(--shadow);
+}
+.frame[hidden], .content[hidden] { display: none; }
+.preview[data-max="true"] .frame { margin: 0; border-radius: 0; border: 0; }
+.title, .toolbar, .nav, .plain, .line, .row, .actions, .notice, .catalog, .toast {
+  display: flex; align-items: center; gap: var(--s2); min-width: 0;
+}
+.title {
+  min-height: 46px; padding-inline: 14px 8px; background: var(--shell);
+  font: var(--activity-font); user-select: none; gap: 5px;
+}
+.title strong { font-size: .9375rem; font-weight: 550; }
+.title small { margin-left: 5px; }
+.title button:last-child:hover { color: var(--danger); background: var(--red-a3); }
+.drag { flex: 1; align-self: stretch; -webkit-app-region: drag; }
+.title button { -webkit-app-region: no-drag; }
+.content, .main, .workspace { flex: 1; }
+.workspace { display: flex; min-height: 0; min-width: 0; }
+.side { width: min(256px, 28%); background: var(--shell); padding: 0 10px 10px; gap: var(--s2); }
+.recent, .messages { flex: 1; min-height: 0; overflow: auto; scrollbar-width: thin; }
+.toolbar { padding: 5px 12px; flex-wrap: wrap; color: var(--secondary); font: var(--activity-font); }
+.nav, .plain {
+  background: transparent; border: none; color: var(--secondary);
+  font: var(--activity-font); padding: 5px 8px; border-radius: var(--r-button);
+  min-height: 30px; text-align: left;
+}
+.nav { width: 100%; flex: 1; }
+.side > .nav { flex: none; }
+.side .stack { margin-top: 4px; gap: 3px; }
+.side .stack > small { padding: 6px 8px; }
+.side .line { gap: 2px; }
+.preview[data-standalone="true"] { height: 100dvh; }
+.nav:hover, .plain:hover { background: var(--hover); color: var(--ink); }
+.nav[aria-pressed="true"] { background: var(--selected); color: var(--ink); }
+.nav > span:not(:global(.rt-Spinner)), .fill, .nav small, .plain > span:not(:global(.rt-Spinner)) {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.nav > span:not(:global(.rt-Spinner)), .fill { flex: 1; }
+.nav > :global(.rt-Spinner) { flex: none; }
+.nav small, .detail, .stack small, .title small, .hint { display: block; font-size: var(--font-size-1); color: var(--muted); }
+.detail { overflow-wrap: anywhere; margin-block: var(--s2); }
+.stack small.error, .error { color: var(--danger); }
+.line { justify-content: space-between; min-height: 32px; overflow-wrap: anywhere; }
+.stack { display: grid; grid-template-columns: minmax(0,1fr); gap: var(--s2); margin-block: var(--s3); }
+.row, .actions, .catalog, .notice { flex-wrap: wrap; font: var(--activity-font); color: var(--secondary); }
+.actions { justify-content: flex-end; margin-top: var(--s3); gap: var(--s4); overflow-wrap: anywhere; }
+.row { gap: var(--s4); margin-block: var(--s3); }
+.notice { justify-content: center; padding: 5px; }
+.notice[role="alert"] { color: var(--danger); }
+.center {
+  flex: 1; min-height: 0; height: 100%; overflow: auto; text-align: center;
+  display: flex; align-items: center; flex-direction: column; gap: var(--s4);
+  padding: var(--s4); color: var(--secondary); overflow-wrap: anywhere;
+}
+.center::before, .center::after { content: ""; flex: 1; }
+.center h2, .login h2 { font-weight: 500; letter-spacing: -.02em; color: var(--ink); margin: 0; font-size: var(--font-size-4); }
+.center .row { justify-content: center; }
+.center details, .center pre { white-space: pre-wrap; max-width: 100%; }
+/* Anchor the brand mark, heading, status and primary action in the middle
+   track so optional handoff controls in the lower track never shift them. */
+.login {
+  flex: 1; min-height: 0; height: 100%; overflow: auto; scrollbar-width: thin;
+  display: grid; grid-template-rows: minmax(var(--s4), 1fr) auto minmax(auto, 1fr);
+  justify-items: center; text-align: center;
+  padding-inline: var(--s4); color: var(--secondary); overflow-wrap: anywhere;
+}
+.loginStage {
+  grid-row: 2; display: flex; flex-direction: column; align-items: center;
+  gap: var(--s3); width: min(360px, 100%);
+}
+.loginStatus {
+  min-height: 2.75em; width: 100%;
+  display: flex; align-items: flex-start; justify-content: center;
+}
+.loginStatus[data-state="failed"] { color: var(--danger); }
+.loginAction {
+  height: 36px; display: flex; align-items: center; justify-content: center; gap: var(--s2);
+}
+.loginExtra {
+  grid-row: 3; align-self: start; padding-block: var(--s3) var(--s4);
+  width: 100%; display: flex; flex-direction: column; align-items: center;
+}
+.login .row { justify-content: center; margin-block: 0; }
+.toast {
+  position: absolute; z-index: 3; top: 52px; left: 50%; transform: translateX(-50%);
+  width: max-content; max-width: 94%; font: var(--activity-font); overflow-wrap: anywhere;
+  background: var(--surface); padding: 5px 6px 5px 14px; border-radius: 20px;
+  border: 1px solid var(--strong-line); box-shadow: var(--shadow);
+}
+.turn { display: grid; gap: var(--s4); grid-template-columns: minmax(0,1fr); width: min(752px, 100% - 32px); margin: 24px auto; }
+.turn .notice { justify-content: flex-start; padding: 0; }
+.bottom {
+  display: flex; flex-direction: column; gap: 8px; width: min(778px, 100% - 32px);
+  margin: 0 auto 19px; min-height: 0; max-height: 85%; overflow: auto; scrollbar-width: thin;
+}
+.bottom > :not(.approval) { flex-shrink: 0; }
+.approval { min-height: 110px; margin-inline: 5px; overflow: auto; scrollbar-width: thin; }
+.catalog { gap: 4px; justify-content: space-between; }
+.catalog .hint { padding-block: var(--s2); }
+.issue { color: var(--warning); font: var(--activity-font); padding: 6px; border: 0; background: transparent; }
+.issue:hover { text-decoration: underline; }
+.mobile { display: none; }
+/* Use the toolbar account menu when a second navigation column would
+   leave too little space for the composer and the approval footer. */
+@container desktop (max-width: 730px) {
+  .side, .wide { display: none; }
+  .mobile { display: flex; }
+  .frame { margin: 3px; }
+}
+.workspace[data-sidebar="false"] .mobile { display: flex; }
+@container desktop (max-width: 520px) {
+  .toolbar { gap: 2px; padding-inline: 6px; }
+  .toolbar .plain span, .toolbar .plain svg:last-child { display: none; }
+  .bottom { width: calc(100% - 12px); margin-bottom: 6px; gap: 4px; }
+  .center { gap: 10px; padding: 8px; }
+  .login { padding-inline: 8px; }
+  .loginStage { gap: 10px; }
+  .center h2, .login h2 { font-size: 1rem; }
+  .title { padding-inline: 8px 4px; }
+  .catalog { justify-content: flex-start; }
+  .catalog .hint { font-size: .75rem; }
+}
+@container desktop (max-width: 360px) {
+  .title small, .mobile .nav > span:not(:global(.rt-Spinner)) { display: none; }
+}

@@ -317,7 +317,7 @@ test("web_jwt session loads /groups/available catalog, provisions /api/v1/keys s
   assert.equal(paymentInfoCalled, true);
 });
 
-test("IPC channel parity, static assets existence, and strict CSP compliance (no innerHTML or inline style)", async () => {
+test("IPC channel parity, BlushNext UI assets, and strict CSP/security compliance", async () => {
   const preloadSrc = await readFile(join(PROJECT_ROOT, "desktop", "preload.cjs"), "utf8");
   const mainSrc = await readFile(join(PROJECT_ROOT, "desktop", "main.mjs"), "utf8");
 
@@ -328,29 +328,45 @@ test("IPC channel parity, static assets existence, and strict CSP compliance (no
     assert.equal(handledChannels.has(ch), true, `Missing main-process handler for IPC channel: ${ch}`);
   }
 
-  const rendererFiles = [
+  const requiredRendererFiles = [
     "index.html",
-    "styles.css",
-    "logo.svg",
-    "dom.js",
-    "dialog-controls.js",
-    "qr-svg.js",
-    "recharge-panel.js",
-    "renderer.js",
+    "main.tsx",
+    "App.tsx",
+    "App.module.css",
+    "types/blushHub.ts",
+    "components/AuthStage.tsx",
+    "components/ToolsView.tsx",
+    "components/BillingView.tsx",
+    "components/SettingsView.tsx",
+    "components/ToastRegion.tsx",
+    "ui/Blush.tsx",
+    "ui/theme.css",
+    "ui/RechargePanel.tsx",
+    "ui/RechargePanel.module.css",
+    "ui/Settings.module.css",
+    "ui/qrCode.ts",
+    "ui/fonts/GoogleSansFlex.ttf",
+    "ui/fonts/OFL.txt",
+    "ui/brand-icons/openai.svg",
+    "ui/brand-icons/anthropic.svg",
+    "ui/brand-icons/google.svg",
   ];
 
-  for (const name of rendererFiles) {
-    const fullPath = join(PROJECT_ROOT, "desktop", "renderer", name);
-    assert.equal(await fileExists(fullPath), true, `Missing renderer asset: ${name}`);
+  for (const relPath of requiredRendererFiles) {
+    const fullPath = join(PROJECT_ROOT, "renderer", relPath);
+    assert.equal(await fileExists(fullPath), true, `Missing renderer asset: ${relPath}`);
+    if (relPath.endsWith(".ttf")) continue;
     const content = await readFile(fullPath, "utf8");
-    if (name.endsWith(".js") || name.endsWith(".html")) {
-      assert.equal(/\.innerHTML\s*=/.test(content), false, `Forbidden innerHTML assignment in ${name}`);
+    if (relPath.endsWith(".ts") || relPath.endsWith(".tsx") || relPath.endsWith(".html")) {
+      assert.equal(/\.innerHTML\s*=/.test(content), false, `Forbidden innerHTML assignment in ${relPath}`);
+      assert.equal(/dangerouslySetInnerHTML/.test(content), false, `Forbidden dangerouslySetInnerHTML in ${relPath}`);
     }
-    if (name.endsWith(".html")) {
-      assert.equal(/\sstyle="/i.test(content), false, `Forbidden inline style attribute in ${name}`);
+    if (relPath.endsWith(".html")) {
+      assert.equal(/\sstyle="/i.test(content), false, `Forbidden inline style attribute in ${relPath}`);
+      assert.equal(content.includes("Content-Security-Policy"), true, "Missing CSP meta tag in index.html");
     }
-    if (name === "styles.css") {
-      assert.equal(/transition\s*:\s*all\b/i.test(content), false, "Forbidden transition: all in styles.css");
+    if (relPath.endsWith(".css")) {
+      assert.equal(/transition\s*:\s*all\b/i.test(content), false, `Forbidden transition: all in ${relPath}`);
     }
   }
 });

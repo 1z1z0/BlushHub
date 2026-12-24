@@ -1,0 +1,53 @@
+/* Settings.module.css keeps the dialog proportional to the desktop window.
+   The settings column scrolls independently so long categories never hide
+   the close button or the other navigation choices on the left. */
+.dialog:global(.rt-DialogContent) {
+  display: grid; grid-template-columns: 224px minmax(0,1fr); padding: 0; height: 80dvh;
+  max-height: 90dvh; width: min(1024px, calc(100vw - 32px)); max-width: calc(100vw - 32px);
+  min-width: 0; border-radius: 22px; overflow: hidden;
+}
+.dialog aside { background: var(--shell); color: var(--secondary); padding: 12px 8px; overflow: auto; display: flex; flex-direction: column; gap: 10px; min-width: 0; max-width: 100%; }
+.dialog aside label { display: flex; align-items: center; gap: 6px; border: 1px solid var(--strong-line); border-radius: 20px; background: var(--hover); min-height: 32px; padding-inline: 10px; }
+.dialog aside input { border: none; outline: none; background: transparent; color: inherit; font-size: .75rem; min-width: 0; }
+.dialog aside label:focus-within { border-color: var(--focus); }
+.dialog aside h4 { margin: 14px 8px 6px; font-size: .7rem; color: var(--muted); font-weight: 500; }
+.dialog aside button, .layout button, .close {
+  display: flex; align-items: center; gap: 8px; color: inherit; font: inherit; background: transparent; border: none; border-radius: 7px;
+}
+.dialog aside button { width: 100%; padding: 5px 8px; min-height: 32px; margin-bottom: 2px; font: var(--activity-font); }
+.dialog aside button span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dialog aside input { width: 100%; }
+.categories { overflow: auto; scrollbar-width: thin; min-width: 0; max-width: 100%; }
+.dialog aside button:hover, .close:hover, .layout button:hover { background: var(--hover); }
+.dialog aside button[aria-pressed="true"] { background: var(--selected); color: var(--ink); }
+.account { margin-top: auto; display: flex; align-items: center; gap: 10px; padding: 8px; }
+.options { overflow-y: auto; overflow-x: hidden; min-width: 0; max-width: 100%; padding: 32px clamp(24px, 6vw, 74px); overflow-wrap: anywhere; scrollbar-width: thin; }
+.options h2 { font-size: var(--font-size-4); font-weight: 500; margin: 0 32px 6px 0; line-height: 28px; outline: none; }
+.options h3 { font-size: var(--font-size-2); font-weight: 550; margin: 24px 0 10px; }
+.options p { margin: 4px 0 18px; color: var(--muted); }
+.dialog :is(label,span,button,div) > small { color: var(--muted); font-size: .75rem; line-height: 1.45; font-weight: 400; }
+.group :is(span,div) > small, .account small { display: block; margin-top: 2px; }
+.layout { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+.layout button, .group { border: 1px solid var(--line); border-radius: 12px; }
+.group { min-width: 0; max-width: 100%; }
+.layout button { flex-direction: column; align-items: flex-start; text-align: left; padding: 14px; gap: 5px; }
+.layout button[aria-pressed="true"] { background: var(--selected); border-color: var(--strong-line); color: var(--ink); }
+.layout strong { margin-top: 6px; font-weight: 550; }
+.group > * { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 10px 12px; flex-wrap: wrap; min-width: 0; }
+.group > * + * { border-top: 1px solid var(--line); }
+.group > * > :first-child { flex: 1 1 130px; min-width: 0; }
+.group > * > :last-child { min-width: 0; max-width: 100%; }
+.close { position: absolute; right: 14px; top: 14px; padding: 6px; color: var(--muted); background: var(--canvas); }
+@media (max-width: 759px) {
+  .dialog:global(.rt-DialogContent) {
+    display: flex; flex-direction: column;
+    width: calc(100vw - 24px); max-width: calc(100vw - 24px);
+  }
+  .dialog aside { flex-shrink: 0; }
+  .dialog aside label { margin-right: 42px; }
+  .categories { display: flex; overflow-x: auto; gap: 4px; }
+  .dialog aside button { width: max-content; }
+  .dialog aside h4, .dialog .account { display: none; }
+  .options { padding: 16px; flex: 1; }
+  .layout { grid-template-columns: 1fr; }
+}

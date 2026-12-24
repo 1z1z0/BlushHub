@@ -8,9 +8,9 @@
  * balance recharge and redeem-code flows.
  */
 import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
-import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClientConfigManager } from "./client-configs.mjs";
@@ -28,20 +28,37 @@ import {
 
 const APP_PAGE = "blushhub://app/index.html";
 const ALLOWED_CONSOLE_PATHS = new Set(["/", "/keys", "/usage", "/redeem", "/purchase", "/models"]);
+const RENDERER_DIST_DIR = resolve(fileURLToPath(new URL("./renderer-dist", import.meta.url)));
 
-const STATIC_ASSETS = new Map([
-  ["/index.html", new URL("./renderer/index.html", import.meta.url)],
-  ["/styles.css", new URL("./renderer/styles.css", import.meta.url)],
-  ["/logo.svg", new URL("./renderer/logo.svg", import.meta.url)],
-  ["/dom.js", new URL("./renderer/dom.js", import.meta.url)],
-  ["/dialog-controls.js", new URL("./renderer/dialog-controls.js", import.meta.url)],
-  ["/qr-svg.js", new URL("./renderer/qr-svg.js", import.meta.url)],
-  ["/recharge-panel.js", new URL("./renderer/recharge-panel.js", import.meta.url)],
-  ["/renderer.js", new URL("./renderer/renderer.js", import.meta.url)],
-]);
+function resolveRendererAsset(pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname || "/");
+  } catch {
+    return null;
+  }
+  const normalized = decoded === "/" ? "/index.html" : decoded;
+  if (!normalized.startsWith("/") || normalized.includes("\0") || normalized.includes("\\")) {
+    return null;
+  }
+  const segments = normalized.split("/").filter(Boolean);
+  if (segments.length === 0 || segments.some((seg) => seg === "." || seg === ".." || seg.startsWith("."))) {
+    return null;
+  }
+  const target = resolve(RENDERER_DIST_DIR, ...segments);
+  const rel = relative(RENDERER_DIST_DIR, target);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) {
+    return null;
+  }
+  try {
+    return statSync(target).isFile() ? pathToFileURL(target) : null;
+  } catch {
+    return null;
+  }
+}
 
 protocol.registerSchemesAsPrivileged([
-  { scheme: "blushhub", privileges: { standard: true, secure: true, supportFetchAPI: true } },
+  { scheme: "blushhub", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
 ]);
 
 app.setName("BlushHub");
@@ -65,7 +82,7 @@ function openMainWindow() {
     show: !isSmokeTest,
     frame: false,
     resizable: true,
-    backgroundColor: "#070708",
+    backgroundColor: "#111113",
     autoHideMenuBar: true,
     ...(windowIcon ? { icon: windowIcon } : {}),
     webPreferences: {
@@ -96,7 +113,7 @@ function openMainWindow() {
       try {
         await new Promise((r) => setTimeout(r, 400));
         const probe = await win.webContents.executeJavaScript(
-          '(() => { const btn = document.getElementById("signInBtn"); return { ok: Boolean(btn && typeof window.blushHub?.getSettings === "function"), title: document.title, bg: getComputedStyle(document.body).backgroundColor }; })()',
+          '(() => { const root = document.querySelector(".radix-themes"); const stage = document.getElementById("signInBtn") || document.querySelector(\'[aria-label="主导航"]\'); return { ok: Boolean(root && stage && typeof window.blushHub?.getSettings === "function"), signedIn: Boolean(document.querySelector(\'[aria-label="主导航"]\')), hasSignInBtn: Boolean(document.getElementById("signInBtn")), title: document.title, bg: getComputedStyle(document.body).backgroundColor }; })()',
         );
         if (!probe?.ok || smokeErrors.length > 0) {
           const msg = `SMOKE_FAILED: probe=${JSON.stringify(probe)} errors=${smokeErrors.join(" | ")}`;
@@ -125,7 +142,7 @@ function openMainWindow() {
 async function startBlushHub() {
   protocol.handle("blushhub", (request) => {
     const url = new URL(request.url);
-    const asset = url.hostname === "app" && request.method === "GET" && STATIC_ASSETS.get(url.pathname);
+    const asset = url.hostname === "app" && request.method === "GET" ? resolveRendererAsset(url.pathname) : null;
     return asset ? net.fetch(asset.href) : new Response(null, { status: 404 });
   });
 

@@ -1,0 +1,142 @@
+/* theme.css supplies the shared visual vocabulary for Blush UI.
+   Tokens live on Radix theme roots so nested dialogs and menus receive
+   the same text metrics, interaction colors and palette as their triggers. */
+@font-face {
+  font-family: "Google Sans Flex";
+  src: url("./fonts/GoogleSansFlex.ttf") format("truetype");
+  font-weight: 1 1000;
+  font-display: swap;
+}
+.radix-themes {
+  --cjk-font-family: "Noto Sans SC", "Microsoft YaHei UI", "Microsoft YaHei";
+  --default-font-family: "Google Sans Flex", var(--cjk-font-family), sans-serif;
+  --code-font-family: var(--default-font-family);
+  --heading-font-family: var(--default-font-family);
+  --quote-font-family: var(--default-font-family);
+  --em-font-family: var(--default-font-family);
+  --strong-font-family: var(--default-font-family);
+  font-family: var(--default-font-family);
+  font-optical-sizing: auto;
+  --font-size-1: .75rem;
+  --font-size-2: .875rem;
+  --font-size-3: 1rem;
+  --font-size-4: 1.25rem;
+  /* @project-doc docs/interfaces/frontend_ui_specification.md#typography */
+  --activity-font: 400 .8125rem/1.5 var(--default-font-family);
+  --activity-gap: 6px;
+  --activity-indent: 12px;
+  --s1: 4px; --s2: 8px; --s3: 12px; --s4: 16px; --s5: 24px; --s6: 32px;
+  --r-field: 6px; --r-button: 8px; --r-panel: 12px; --r-composer: 21px;
+  --brand: #b8265f;
+  --on-brand: #fff1f6;
+  --canvas: #fff;
+  --shell: #f4f4f6;
+  --dock: #f8f8fa;
+  --surface: #f4f4f6;
+  --hover: #eceef2;
+  --selected: #e5e8ed;
+  --ink: #191b21;
+  --secondary: #545c69;
+  --muted: #687180;
+  --line: #e2e5ea;
+  --strong-line: #d3d8df;
+  --accent: #2869c8;
+  --accent-hover: #1f58ae;
+  --focus: var(--secondary);
+  --success: #14754a;
+  --danger: #ba3541;
+  --warning: #956008;
+  --shadow: 0 2px 4px #18254006, 0 8px 28px #18254009;
+  --duration: 150ms;
+  font-size: var(--font-size-2);
+  color: var(--ink);
+  background-color: var(--canvas);
+}
+.radix-themes.dark, .dark .radix-themes {
+  color-scheme: dark;
+  --canvas: #080809;
+  --shell: #111113;
+  --dock: #0e0e12;
+  --surface: #17171b;
+  --hover: #1d1d21;
+  --selected: #262629;
+  --ink: #f4f4f6;
+  --secondary: #c3c3ca;
+  --muted: #99999f;
+  --line: #1d1d20;
+  --strong-line: #2b2b30;
+  --accent: #93bbff;
+  --accent-hover: #aacaff;
+  --success: #71d7a6;
+  --danger: #ff929a;
+  --warning: #f6c16b;
+  --shadow: 0 3px 18px #0002;
+}
+.radix-themes *, .radix-themes *::before, .radix-themes *::after { box-sizing: border-box; }
+/* Freeze transitions while BlushTheme commits the opposite appearance so
+   custom surfaces, Radix built-ins and portals flip on the same frame. */
+.theme-switching, .theme-switching *, .theme-switching *::before, .theme-switching *::after {
+  transition: none !important;
+}
+.radix-themes :where(button:not(:disabled), [role="menuitem"], summary) { cursor: pointer; }
+.radix-themes :is(button, input, textarea, select, pre, code, kbd, samp) { font-family: var(--default-font-family); }
+.radix-themes :where(svg) { flex-shrink: 0; }
+/* Keep keyboard focus distinct from the selected value and action color,
+   including portaled controls and Radix switch and slider pseudo-elements. */
+.radix-themes, .radix-themes [data-accent-color] {
+  --focus-8: var(--focus);
+  --focus-a2: var(--gray-a2);
+  --focus-a5: var(--gray-a5);
+}
+.radix-themes :is(button, summary, pre, [tabindex="0"]):focus-visible {
+  outline: 2px solid var(--focus); outline-offset: -2px;
+}
+.radix-themes .rt-Button { border-radius: 18px; font-size: .8125rem; font-weight: 500; height: 30px; }
+.radix-themes .rt-Button:where([data-accent-color="blue"],[data-accent-color=""]) { --accent-9: #2869c8; --accent-10: #1f58ae; }
+.radix-themes .rt-IconButton { margin: 0; border-radius: var(--r-button); }
+/* Radix can mount the theme on the tooltip itself. Keep its background,
+   label and arrow paired even when the portal is outside the window. */
+.radix-themes.rt-TooltipContent, .radix-themes .rt-TooltipContent {
+  background: var(--ink); color: var(--canvas); box-shadow: var(--shadow);
+}
+.radix-themes .rt-TooltipText { color: var(--canvas); font: var(--activity-font); }
+.radix-themes .rt-TooltipArrow { fill: var(--ink); }
+@media (prefers-reduced-motion: reduce) {
+  .radix-themes *, .radix-themes *::before, .radix-themes *::after {
+    animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important;
+  }
+}
+.radix-themes .rt-DialogContent {
+  border-radius: 20px; background: var(--canvas); border: 1px solid var(--line); box-shadow: var(--shadow);
+}
+.radix-themes :is(.rt-TextFieldRoot, .rt-SelectTrigger) {
+  border-radius: 20px; background: var(--surface); box-shadow: inset 0 0 0 1px var(--strong-line);
+}
+.radix-themes :is(.rt-TextFieldRoot, .rt-TextAreaRoot):focus-within {
+  outline: none; box-shadow: inset 0 0 0 1px var(--focus);
+}
+.radix-themes :is(.rt-BaseMenuContent, .rt-SelectContent, .rt-PopoverContent) {
+  background: var(--shell); border-radius: 11px; border: 1px solid var(--strong-line);
+  box-shadow: 0 6px 19px #0002;
+}
+.radix-themes :is(.rt-BaseMenuItem, .rt-SelectItem) {
+  font-size: .8125rem; font-weight: 400; border-radius: 6px; color: var(--secondary);
+  min-height: 26px; height: auto;
+}
+.radix-themes :is(.rt-BaseMenuItem,.rt-SelectItem):is([data-highlighted],[data-state="open"]) {
+  background: var(--selected); color: var(--ink);
+}
+.radix-themes .rt-BaseMenuLabel { font-size: .75rem; height: 23px; font-weight: 450; color: var(--muted); }
+.radix-themes .rt-SwitchRoot { --accent-9: #306de0; }
+.radix-themes .rt-SegmentedControlRoot { --radius-2: 18px; }
+.radix-themes .rt-SegmentedControlItem { font-size: .8125rem; font-weight: 400; }
+.radix-themes .rt-SegmentedControlItemLabel {
+  border-radius: max(0.5px, calc(var(--segmented-control-border-radius) - 1px));
+  margin: 1px;
+}
+.radix-themes .rt-SegmentedControlItem[data-state='off']:not([disabled]):hover .rt-SegmentedControlItemSeparator,
+.radix-themes .rt-SegmentedControlItem[data-state='off']:not([disabled]):hover + .rt-SegmentedControlItem .rt-SegmentedControlItemSeparator {
+  opacity: 0;
+}
+.radix-themes :is(.rt-Heading, strong) { font-weight: 550; }
+.radix-themes.rt-BaseMenuContent { background: var(--shell); }

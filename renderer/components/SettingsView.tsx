@@ -1,0 +1,356 @@
+import { useEffect, useRef, useState } from "react";
+import { Button, SegmentedControl, TextField } from "@radix-ui/themes";
+import { ExternalLink, KeyRound, LogOut, Trash2 } from "lucide-react";
+import type {
+  AuthStatus,
+  PublicSettings,
+  SettingsMeta,
+  ThemePreference,
+  ToastInput,
+} from "../types/blushHub";
+import s from "../App.module.css";
+
+interface SettingsViewProps {
+  auth: AuthStatus;
+  settings: PublicSettings | null;
+  settingsMeta: SettingsMeta | null;
+  onChangeTheme: (theme: ThemePreference) => void;
+  onShowToast: (toast: ToastInput) => void;
+}
+
+export function SettingsView({
+  auth,
+  settings,
+  settingsMeta,
+  onChangeTheme,
+  onShowToast,
+}: SettingsViewProps) {
+  const [customKeyDraft, setCustomKeyDraft] = useState("");
+  const [originDraft, setOriginDraft] = useState(settings?.authBaseUrlOverride ?? "");
+  const [manifestDraft, setManifestDraft] = useState(settings?.installerManifestUrl ?? "");
+  const [savingKey, setSavingKey] = useState(false);
+  const [savingOrigin, setSavingOrigin] = useState(false);
+  const [savingManifest, setSavingManifest] = useState(false);
+  const [signOutArmed, setSignOutArmed] = useState(false);
+  const armTimerRef = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    setOriginDraft(settings?.authBaseUrlOverride ?? "");
+  }, [settings?.authBaseUrlOverride]);
+
+  useEffect(() => {
+    setManifestDraft(settings?.installerManifestUrl ?? "");
+  }, [settings?.installerManifestUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (armTimerRef.current !== undefined) window.clearTimeout(armTimerRef.current);
+    };
+  }, []);
+
+  const effectiveOrigin = settingsMeta?.effectiveAuthOrigin || "https://blushapi.com";
+  const themeValue: ThemePreference = settings?.theme ?? "dark";
+
+  async function handleSaveCustomKey() {
+    const raw = customKeyDraft.trim();
+    if (!raw) {
+      onShowToast({ message: "请输入要保存的 sk-... 密钥，或点击「清除」恢复自动签发。", tone: "error" });
+      return;
+    }
+    setSavingKey(true);
+    try {
+      const res = await window.blushHub.updateSettings({ customApiKey: raw });
+      if (!res?.ok) {
+        onShowToast({ heading: "保存失败", message: res?.error || "密钥格式无效。", tone: "error" });
+        return;
+      }
+      setCustomKeyDraft("");
+      onShowToast({
+        heading: "自定义密钥已保存",
+        message: "后续一键导入将优先写入该持久密钥。",
+        tone: "success",
+      });
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleClearCustomKey() {
+    setSavingKey(true);
+    try {
+      const res = await window.blushHub.updateSettings({ customApiKey: "" });
+      if (res?.ok) {
+        setCustomKeyDraft("");
+        onShowToast({ message: "已清除自定义密钥，恢复自动签发模式。" });
+      }
+    } finally {
+      setSavingKey(false);
+    }
+  }
+
+  async function handleSaveOrigin() {
+    setSavingOrigin(true);
+    try {
+      const res = await window.blushHub.updateSettings({ authBaseUrlOverride: originDraft.trim() });
+      if (!res?.ok) {
+        onShowToast({ heading: "站点地址无效", message: res?.error || "请输入合法的 HTTPS 站点。", tone: "error" });
+        return;
+      }
+      onShowToast({
+        message:
+          auth.state === "signed-in"
+            ? "新站点地址已保存，退出当前账号重新登录后生效。"
+            : "站点地址已更新。",
+        tone: "success",
+      });
+    } finally {
+      setSavingOrigin(false);
+    }
+  }
+
+  async function handleSaveManifest() {
+    setSavingManifest(true);
+    try {
+      const raw = manifestDraft.trim();
+      const res = await window.blushHub.updateSettings({ installerManifestUrl: raw });
+      if (!res?.ok) {
+        onShowToast({
+          heading: "镜像清单地址无效",
+          message: res?.error || "请输入合法的 HTTPS 清单地址。",
+          tone: "error",
+        });
+        return;
+      }
+      onShowToast({
+        message: raw ? "自定义国内镜像清单地址已生效。" : "已恢复默认（自动读取中转站 /installers.json）。",
+        tone: "success",
+      });
+    } finally {
+      setSavingManifest(false);
+    }
+  }
+
+  async function handleSignOutClick() {
+    if (!signOutArmed) {
+      setSignOutArmed(true);
+      if (armTimerRef.current !== undefined) window.clearTimeout(armTimerRef.current);
+      armTimerRef.current = window.setTimeout(() => setSignOutArmed(false), 4_000);
+      return;
+    }
+    if (armTimerRef.current !== undefined) window.clearTimeout(armTimerRef.current);
+    setSignOutArmed(false);
+    await window.blushHub.signOut();
+  }
+
+  return (
+    <section className={s.pageRail} aria-label="连接与设置">
+      <div className={s.pageHeader}>
+        <div>
+          <h1 className={s.pageTitle}>连接与设置</h1>
+          <p className={s.pageSubtitle}>管理界面主题、自定义持久密钥、中转站网关地址及账号会话。</p>
+        </div>
+      </div>
+
+      {/* Appearance */}
+      <div className={s.sectionBlock}>
+        <h2 className={s.sectionHeading}>界面外观</h2>
+        <div className={s.group}>
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle}>界面主题</span>
+              <span className={s.rowDesc}>采用 BlushNext 双主题体系，支持浅色、深色与跟随系统无闪烁切换。</span>
+            </div>
+            <SegmentedControl.Root
+              aria-label="界面主题"
+              radius="full"
+              value={themeValue}
+              onValueChange={(value) => {
+                if (value === "dark" || value === "light" || value === "system") {
+                  onChangeTheme(value);
+                }
+              }}
+            >
+              <SegmentedControl.Item value="dark">深色</SegmentedControl.Item>
+              <SegmentedControl.Item value="light">浅色</SegmentedControl.Item>
+              <SegmentedControl.Item value="system">跟随系统</SegmentedControl.Item>
+            </SegmentedControl.Root>
+          </div>
+        </div>
+      </div>
+
+      {/* Key & Gateway */}
+      <div className={s.sectionBlock}>
+        <h2 className={s.sectionHeading}>导入密钥与网关站点</h2>
+        <div className={s.group}>
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle}>自定义持久 API Key（可选）</span>
+              <span className={s.rowDesc}>
+                {settings?.hasCustomApiKey
+                  ? `当前已配置自定义持久密钥：${settings.customApiKeyMasked}（一键导入时将优先使用该密钥）。`
+                  : "默认留空即可：导入时会自动签发或复用该分组专属的永久密钥（未升级后端时自动回退至桌面复合密钥）。"}
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              <TextField.Root
+                className={s.inputFixed}
+                type="password"
+                placeholder="sk-..."
+                autoComplete="off"
+                aria-label="自定义持久 API Key"
+                value={customKeyDraft}
+                onChange={(event) => setCustomKeyDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && !savingKey) {
+                    event.preventDefault();
+                    void handleSaveCustomKey();
+                  }
+                }}
+              />
+              <Button type="button" disabled={savingKey} onClick={() => void handleSaveCustomKey()}>
+                <KeyRound size={14} />
+                保存密钥
+              </Button>
+              {settings?.hasCustomApiKey && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  color="gray"
+                  disabled={savingKey}
+                  onClick={() => void handleClearCustomKey()}
+                >
+                  <Trash2 size={14} />
+                  清除
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle}>中转站服务地址</span>
+              <span className={s.rowDesc}>
+                当前生效地址：{effectiveOrigin}
+                {settingsMeta?.authOriginSource === "env" ? "（由环境变量锁定）" : ""}
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              <TextField.Root
+                className={s.inputFixed}
+                type="url"
+                placeholder="https://blushapi.com"
+                aria-label="中转站服务地址"
+                value={originDraft}
+                onChange={(event) => setOriginDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && !savingOrigin) {
+                    event.preventDefault();
+                    void handleSaveOrigin();
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                disabled={savingOrigin}
+                onClick={() => void handleSaveOrigin()}
+              >
+                更新地址
+              </Button>
+            </div>
+          </div>
+
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle}>客户端安装包国内镜像清单（可选）</span>
+              <span className={s.rowDesc}>
+                {settings?.installerManifestUrl
+                  ? `当前自定义镜像清单：${settings.installerManifestUrl}（校验官方 SHA-256，不可用时自动回退官方源）`
+                  : `默认自动读取 ${effectiveOrigin}/installers.json（国内 OSS / COS 满速免代理下载并校验官方 SHA-256，不可用时自动回退官方源）`}
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              <TextField.Root
+                className={s.inputFixed}
+                type="url"
+                placeholder="https://blushapi.com/installers.json"
+                aria-label="客户端安装包国内镜像清单"
+                value={manifestDraft}
+                onChange={(event) => setManifestDraft(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && !savingManifest) {
+                    event.preventDefault();
+                    void handleSaveManifest();
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                disabled={savingManifest}
+                onClick={() => void handleSaveManifest()}
+              >
+                保存镜像源
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Console & Account Security */}
+      <div className={s.sectionBlock}>
+        <h2 className={s.sectionHeading}>控制台与账号安全</h2>
+        <div className={s.group}>
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle}>BlushAPI 网页控制台</span>
+              <span className={s.rowDesc}>在浏览器中查看详细令牌调用日志、API Key 列表与模型广场。</span>
+            </div>
+            <div className={s.rowControls}>
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                onClick={() => void window.blushHub.openWebConsole("/keys")}
+              >
+                <ExternalLink size={14} />
+                管理 API Keys
+              </Button>
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                onClick={() => void window.blushHub.openWebConsole("/usage")}
+              >
+                <ExternalLink size={14} />
+                查看用量明细
+              </Button>
+            </div>
+          </div>
+
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle}>退出当前账号</span>
+              <span className={s.rowDesc}>
+                仅清除 BlushHub 本机登录会话，不会吊销已导入到 Codex / Claude / Antigravity 的持久密钥。
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              <Button
+                type="button"
+                variant={signOutArmed ? "solid" : "soft"}
+                color={signOutArmed ? "red" : "gray"}
+                onClick={() => void handleSignOutClick()}
+              >
+                <LogOut size={14} />
+                {signOutArmed ? "再次点击确认退出" : "退出登录"}
+              </Button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  );
+}
