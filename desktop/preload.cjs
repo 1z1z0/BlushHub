@@ -44,6 +44,11 @@ contextBridge.exposeInMainWorld("blushHub", {
   openOfficialDocs: (target) => ipcRenderer.invoke("blushhub:open-official-docs", target),
   onInstallProgress: (handler) => subscribe("blushhub:install-progress", handler),
 
+  // Claude Desktop built-in local routing proxy control
+  getClaudeDesktopProxyStatus: () => ipcRenderer.invoke("blushhub:claude-desktop-proxy-status"),
+  toggleClaudeDesktopProxy: (action) => ipcRenderer.invoke("blushhub:claude-desktop-proxy-toggle", action),
+  onClaudeDesktopProxyChange: (handler) => subscribe("blushhub:claude-desktop-proxy-change", handler),
+
   // Built-in balance recharge, QR / isolated payment window & redeem codes
   getRechargeInfo: () => ipcRenderer.invoke("blushhub:recharge-info"),
   createRechargeOrder: (payload) => ipcRenderer.invoke("blushhub:recharge-create-order", payload),

@@ -19,7 +19,6 @@ import { ToastRegion, type ToastItem } from "./components/ToastRegion";
 import {
   ToolsView,
   type InstallDrawerState,
-  type ToolsDraftMap,
 } from "./components/ToolsView";
 import {
   TOOL_SPECS,
@@ -28,20 +27,61 @@ import {
   type ActiveView,
   type AuthStatus,
   type CatalogData,
+  type ClaudeDesktopProxyStatus,
   type ClientId,
+  type InstallerTarget,
   type PublicSettings,
   type SettingsMeta,
   type ThemePreference,
   type ToastInput,
-  type ToolSelection,
+  type ToolSelectionsMap,
   type ToolsInspectionResult,
 } from "./types/blushHub";
 import s from "./App.module.css";
 
-const INITIAL_DRAFTS: ToolsDraftMap = {
-  codex: { groupId: null, modelId: "" },
-  claude: { groupId: null, modelId: "", opusModelId: "", haikuModelId: "", useAntigravityRoute: false },
-  antigravity: { groupId: null, modelId: "" },
+const INITIAL_DRAFTS: ToolSelectionsMap = {
+  codex: {
+    groupId: null,
+    modelId: "",
+    reviewModelId: "",
+    reasoningEffort: "medium",
+    planModeReasoningEffort: "",
+    subagentModelId: "",
+    catalogModels: [],
+  },
+  "claude-code": {
+    groupId: null,
+    modelId: "",
+    sonnetModelId: "",
+    opusModelId: "",
+    fableModelId: "",
+    haikuModelId: "",
+    sonnetModelName: "",
+    opusModelName: "",
+    fableModelName: "",
+    haikuModelName: "",
+    subagentModelId: "",
+    useAntigravityRoute: false,
+  },
+  "claude-desktop": {
+    groupId: null,
+    mode: "auto",
+    sonnetModelId: "",
+    opusModelId: "",
+    fableModelId: "",
+    haikuModelId: "",
+    sonnetLabel: "",
+    opusLabel: "",
+    fableLabel: "",
+    haikuLabel: "",
+  },
+  antigravity: {
+    groupId: null,
+    wireProtocol: "genai",
+    modelId: "",
+    selectedModels: [],
+    generateEffortVariants: true,
+  },
 };
 
 const INITIAL_INSTALL_DRAWER: InstallDrawerState = {
@@ -54,57 +94,201 @@ const INITIAL_INSTALL_DRAWER: InstallDrawerState = {
 };
 
 function mergeDraftsFromCatalog(
-  current: ToolsDraftMap,
+  current: ToolSelectionsMap,
   settings: PublicSettings | null,
   catalog: CatalogData | null,
   inspection: ToolsInspectionResult | null,
-  preserveClaudeRoute: boolean,
-): ToolsDraftMap {
+  touchedFields: Set<string>,
+): ToolSelectionsMap {
   const saved = settings?.toolSelections;
-  const next: ToolsDraftMap = {
-    codex: { ...current.codex },
-    claude: {
-      ...current.claude,
-      useAntigravityRoute:
-        !preserveClaudeRoute && typeof settings?.claudeUseAntigravityRoute === "boolean"
-          ? settings.claudeUseAntigravityRoute
-          : current.claude.useAntigravityRoute,
-    },
-    antigravity: { ...current.antigravity },
+  const next: ToolSelectionsMap = {
+    codex: { ...current.codex, catalogModels: [...current.codex.catalogModels] },
+    "claude-code": { ...current["claude-code"] },
+    "claude-desktop": { ...current["claude-desktop"] },
+    antigravity: { ...current.antigravity, selectedModels: [...current.antigravity.selectedModels] },
   };
 
-  for (const spec of TOOL_SPECS) {
-    const clientId = spec.id;
-    const savedTool = saved?.[clientId];
-    const draft = next[clientId];
-    const inspectedModel = inspection?.tools?.[clientId]?.config?.activeModel || "";
-    const compatibleGroups = (catalog?.groups ?? []).filter((g) =>
-      g.models.some((m) => modelMatchesClient(m, clientId)),
-    );
-    if (!compatibleGroups.length) continue;
-
-    const preferredGroupIds = [draft.groupId, savedTool?.groupId, catalog?.activeGroupId].filter(
-      (id): id is number => typeof id === "number" && id > 0,
-    );
-    const chosenGroup =
-      preferredGroupIds.map((gid) => compatibleGroups.find((g) => g.id === gid)).find(Boolean) ??
-      compatibleGroups[0];
-    draft.groupId = chosenGroup.id;
-
-    const compatibleModels = chosenGroup.models.filter((m) => modelMatchesClient(m, clientId));
-    const preferredModels = [draft.modelId, savedTool?.modelId, inspectedModel].filter(Boolean);
-    const chosenModel =
-      preferredModels.map((mid) => compatibleModels.find((m) => m.id === mid)).find(Boolean) ??
-      compatibleModels[0];
-    draft.modelId = chosenModel?.id ?? "";
-
-    if (clientId === "claude") {
-      const opusCandidate = draft.opusModelId || savedTool?.opusModelId || "";
-      const haikuCandidate = draft.haikuModelId || savedTool?.haikuModelId || "";
-      next.claude.opusModelId = compatibleModels.some((m) => m.id === opusCandidate) ? opusCandidate : "";
-      next.claude.haikuModelId = compatibleModels.some((m) => m.id === haikuCandidate) ? haikuCandidate : "";
+  if (!touchedFields.has("claude-code.useAntigravityRoute")) {
+    const savedRoute = saved?.["claude-code"]?.useAntigravityRoute ?? settings?.claudeUseAntigravityRoute;
+    if (typeof savedRoute === "boolean") {
+      next["claude-code"].useAntigravityRoute = savedRoute;
     }
   }
+
+  if (!touchedFields.has("claude-desktop.mode") && saved?.["claude-desktop"]?.mode) {
+    next["claude-desktop"].mode = saved["claude-desktop"].mode;
+  }
+
+  if (!touchedFields.has("antigravity.wireProtocol")) {
+    const savedProto =
+      saved?.antigravity?.wireProtocol ??
+      inspection?.tools?.antigravity?.config?.wireProtocol ??
+      next.antigravity.wireProtocol;
+    if (savedProto === "genai" || savedProto === "openai") {
+      next.antigravity.wireProtocol = savedProto;
+    }
+  }
+
+  if (
+    !touchedFields.has("antigravity.generateEffortVariants") &&
+    typeof saved?.antigravity?.generateEffortVariants === "boolean"
+  ) {
+    next.antigravity.generateEffortVariants = saved.antigravity.generateEffortVariants;
+  }
+
+  // 1. Codex
+  {
+    const groups = (catalog?.groups ?? []).filter((g) => g.models.some((m) => modelMatchesClient(m, "codex")));
+    if (groups.length > 0) {
+      const savedCodex = saved?.codex;
+      const inspected = inspection?.tools?.codex?.config;
+      const preferredGids = [next.codex.groupId, savedCodex?.groupId, catalog?.activeGroupId].filter(
+        (id): id is number => typeof id === "number" && id > 0,
+      );
+      const group = preferredGids.map((gid) => groups.find((g) => g.id === gid)).find(Boolean) ?? groups[0];
+      next.codex.groupId = group.id;
+
+      const models = group.models.filter((m) => modelMatchesClient(m, "codex"));
+      const validIds = new Set(models.map((m) => m.id));
+      const pick = (...cands: Array<string | null | undefined>) =>
+        cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+
+      next.codex.modelId = pick(next.codex.modelId, savedCodex?.modelId, inspected?.activeModel) || (models[0]?.id ?? "");
+      next.codex.reviewModelId = pick(next.codex.reviewModelId, savedCodex?.reviewModelId);
+      next.codex.subagentModelId = pick(next.codex.subagentModelId, savedCodex?.subagentModelId);
+
+      if (!touchedFields.has("codex.reasoningEffort")) {
+        const eff = savedCodex?.reasoningEffort || inspected?.reasoningEffort || "medium";
+        if (eff === "" || eff === "low" || eff === "medium" || eff === "high" || eff === "xhigh") {
+          next.codex.reasoningEffort = eff;
+        }
+      }
+      if (!touchedFields.has("codex.planModeReasoningEffort")) {
+        const planEff = savedCodex?.planModeReasoningEffort || inspected?.planModeReasoningEffort || "";
+        if (planEff === "" || planEff === "low" || planEff === "medium" || planEff === "high" || planEff === "xhigh") {
+          next.codex.planModeReasoningEffort = planEff;
+        }
+      }
+
+      const rawCatalog = next.codex.catalogModels.length > 0 ? next.codex.catalogModels : (savedCodex?.catalogModels ?? []);
+      const filteredCatalog = rawCatalog.filter((id) => validIds.has(id));
+      next.codex.catalogModels =
+        filteredCatalog.length > 0
+          ? [...new Set([next.codex.modelId, ...filteredCatalog].filter(Boolean))]
+          : models.slice(0, 6).map((m) => m.id);
+    }
+  }
+
+  // 2. Claude Code
+  {
+    const groups = (catalog?.groups ?? []).filter((g) => g.models.some((m) => modelMatchesClient(m, "claude-code")));
+    if (groups.length > 0) {
+      const savedCC = saved?.["claude-code"];
+      const inspected = inspection?.tools?.["claude-code"]?.config;
+      const preferredGids = [next["claude-code"].groupId, savedCC?.groupId, catalog?.activeGroupId].filter(
+        (id): id is number => typeof id === "number" && id > 0,
+      );
+      const group = preferredGids.map((gid) => groups.find((g) => g.id === gid)).find(Boolean) ?? groups[0];
+      next["claude-code"].groupId = group.id;
+
+      const models = group.models.filter((m) => modelMatchesClient(m, "claude-code"));
+      const validIds = new Set(models.map((m) => m.id));
+      const pick = (...cands: Array<string | null | undefined>) =>
+        cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+
+      next["claude-code"].modelId =
+        pick(next["claude-code"].modelId, savedCC?.modelId, inspected?.activeModel) || (models[0]?.id ?? "");
+      next["claude-code"].sonnetModelId = pick(next["claude-code"].sonnetModelId, savedCC?.sonnetModelId);
+      next["claude-code"].opusModelId = pick(next["claude-code"].opusModelId, savedCC?.opusModelId);
+      next["claude-code"].fableModelId = pick(next["claude-code"].fableModelId, savedCC?.fableModelId);
+      next["claude-code"].haikuModelId = pick(next["claude-code"].haikuModelId, savedCC?.haikuModelId);
+      next["claude-code"].subagentModelId = pick(next["claude-code"].subagentModelId, savedCC?.subagentModelId);
+      if (!touchedFields.has("claude-code.sonnetModelName") && savedCC?.sonnetModelName) {
+        next["claude-code"].sonnetModelName = savedCC.sonnetModelName;
+      }
+      if (!touchedFields.has("claude-code.opusModelName") && savedCC?.opusModelName) {
+        next["claude-code"].opusModelName = savedCC.opusModelName;
+      }
+      if (!touchedFields.has("claude-code.fableModelName") && savedCC?.fableModelName) {
+        next["claude-code"].fableModelName = savedCC.fableModelName;
+      }
+      if (!touchedFields.has("claude-code.haikuModelName") && savedCC?.haikuModelName) {
+        next["claude-code"].haikuModelName = savedCC.haikuModelName;
+      }
+    }
+  }
+
+  // 3. Claude Desktop
+  {
+    const groups = (catalog?.groups ?? []).filter((g) => g.models.some((m) => modelMatchesClient(m, "claude-desktop")));
+    if (groups.length > 0) {
+      const savedCD = saved?.["claude-desktop"];
+      const preferredGids = [next["claude-desktop"].groupId, savedCD?.groupId, catalog?.activeGroupId].filter(
+        (id): id is number => typeof id === "number" && id > 0,
+      );
+      const group = preferredGids.map((gid) => groups.find((g) => g.id === gid)).find(Boolean) ?? groups[0];
+      next["claude-desktop"].groupId = group.id;
+
+      const models = group.models.filter((m) => modelMatchesClient(m, "claude-desktop"));
+      const validIds = new Set(models.map((m) => m.id));
+      const pick = (...cands: Array<string | null | undefined>) =>
+        cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+
+      next["claude-desktop"].sonnetModelId =
+        pick(next["claude-desktop"].sonnetModelId, savedCD?.sonnetModelId) || (models[0]?.id ?? "");
+      next["claude-desktop"].opusModelId = pick(next["claude-desktop"].opusModelId, savedCD?.opusModelId);
+      next["claude-desktop"].fableModelId = pick(next["claude-desktop"].fableModelId, savedCD?.fableModelId);
+      next["claude-desktop"].haikuModelId = pick(next["claude-desktop"].haikuModelId, savedCD?.haikuModelId);
+      if (!touchedFields.has("claude-desktop.sonnetLabel") && savedCD?.sonnetLabel) {
+        next["claude-desktop"].sonnetLabel = savedCD.sonnetLabel;
+      }
+      if (!touchedFields.has("claude-desktop.opusLabel") && savedCD?.opusLabel) {
+        next["claude-desktop"].opusLabel = savedCD.opusLabel;
+      }
+      if (!touchedFields.has("claude-desktop.fableLabel") && savedCD?.fableLabel) {
+        next["claude-desktop"].fableLabel = savedCD.fableLabel;
+      }
+      if (!touchedFields.has("claude-desktop.haikuLabel") && savedCD?.haikuLabel) {
+        next["claude-desktop"].haikuLabel = savedCD.haikuLabel;
+      }
+    }
+  }
+
+  // 4. Antigravity
+  {
+    const wireProtocol = next.antigravity.wireProtocol;
+    const groups = (catalog?.groups ?? []).filter((g) =>
+      g.models.some((m) => modelMatchesClient(m, "antigravity", { wireProtocol })),
+    );
+    if (groups.length > 0) {
+      const savedAgy = saved?.antigravity;
+      const inspected = inspection?.tools?.antigravity?.config;
+      const preferredGids = [next.antigravity.groupId, savedAgy?.groupId, catalog?.activeGroupId].filter(
+        (id): id is number => typeof id === "number" && id > 0,
+      );
+      const group = preferredGids.map((gid) => groups.find((g) => g.id === gid)).find(Boolean) ?? groups[0];
+      next.antigravity.groupId = group.id;
+
+      const models = group.models.filter((m) => modelMatchesClient(m, "antigravity", { wireProtocol }));
+      const validIds = new Set(models.map((m) => m.id));
+      const pick = (...cands: Array<string | null | undefined>) =>
+        cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+
+      next.antigravity.modelId =
+        pick(next.antigravity.modelId, savedAgy?.modelId, inspected?.activeModel) || (models[0]?.id ?? "");
+
+      const rawSelected =
+        next.antigravity.selectedModels.length > 0
+          ? next.antigravity.selectedModels
+          : (savedAgy?.selectedModels ?? []);
+      const filteredSelected = rawSelected.filter((id) => validIds.has(id));
+      next.antigravity.selectedModels =
+        filteredSelected.length > 0
+          ? [...new Set([next.antigravity.modelId, ...filteredSelected].filter(Boolean))]
+          : models.slice(0, 6).map((m) => m.id);
+    }
+  }
+
   return next;
 }
 
@@ -114,7 +298,7 @@ export function App() {
   const [rechargeInitialTab, setRechargeInitialTab] = useState<RechargePanelTab>("recharge");
   const [rechargeTabTrigger, setRechargeTabTrigger] = useState(0);
   const rechargeInitialTabRef = useRef<RechargePanelTab>("recharge");
-  const claudeRouteTouchedRef = useRef(false);
+  const touchedFieldsRef = useRef<Set<string>>(new Set());
 
   const [maximized, setMaximized] = useState(false);
   const [auth, setAuth] = useState<AuthStatus>({
@@ -128,17 +312,17 @@ export function App() {
   const [catalog, setCatalog] = useState<CatalogData | null>(null);
   const [catalogError, setCatalogError] = useState("");
   const [inspection, setInspection] = useState<ToolsInspectionResult | null>(null);
+  const [claudeDesktopProxy, setClaudeDesktopProxy] = useState<ClaudeDesktopProxyStatus | null>(null);
   const [refreshingTools, setRefreshingTools] = useState(false);
 
-  const [installingTarget, setInstallingTarget] = useState<ClientId | null>(null);
+  const [installingTarget, setInstallingTarget] = useState<InstallerTarget | null>(null);
   const [installDrawer, setInstallDrawer] = useState<InstallDrawerState>(INITIAL_INSTALL_DRAWER);
-  const [drafts, setDrafts] = useState<ToolsDraftMap>(INITIAL_DRAFTS);
+  const [drafts, setDrafts] = useState<ToolSelectionsMap>(INITIAL_DRAFTS);
 
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : true,
   );
 
-  // Toast state with pause-on-hover/focus
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastIdRef = useRef(0);
   const toastPausedRef = useRef(false);
@@ -154,7 +338,7 @@ export function App() {
   }, []);
 
   const showToast = useCallback(
-    ({ heading, message, tone = "info", duration = 4_200 }: ToastInput) => {
+    ({ heading, message, tone = "info", duration = 4_500 }: ToastInput) => {
       const id = ++toastIdRef.current;
       setToasts((prev) => [...prev.slice(-3), { id, heading, message, tone }]);
       const schedule = (ms: number) => {
@@ -179,7 +363,6 @@ export function App() {
     };
   }, []);
 
-  // Listen to OS color-scheme changes
   useEffect(() => {
     const media = window.matchMedia("(prefers-color-scheme: dark)");
     const onChange = (event: MediaQueryListEvent) => setSystemDark(event.matches);
@@ -190,7 +373,6 @@ export function App() {
   const themePref: ThemePreference = settings?.theme ?? "dark";
   const resolvedDark = themePref === "dark" || (themePref === "system" && systemDark);
 
-  // Mirror resolved theme synchronously before paint alongside BlushTheme's ThemeSync
   useLayoutEffect(() => {
     document.documentElement.classList.toggle("dark", resolvedDark);
     document.documentElement.dataset.theme = resolvedDark ? "dark" : "light";
@@ -215,7 +397,6 @@ export function App() {
     void handleChangeTheme(resolvedDark ? "light" : "dark");
   }, [handleChangeTheme, resolvedDark]);
 
-  // Ref mirrors latest settings/inspection for catalog sync without stale closures
   const settingsRef = useRef<PublicSettings | null>(settings);
   settingsRef.current = settings;
 
@@ -223,6 +404,7 @@ export function App() {
     const res = await window.blushHub.inspectTools();
     if (res?.ok) {
       setInspection(res);
+      if (res.claudeDesktopProxy) setClaudeDesktopProxy(res.claudeDesktopProxy);
     }
   }, []);
 
@@ -235,7 +417,12 @@ export function App() {
           window.blushHub.getCatalog(),
         ]);
         const nextInspection = inspected?.ok ? inspected : null;
-        if (nextInspection) setInspection(nextInspection);
+        if (nextInspection) {
+          setInspection(nextInspection);
+          if (nextInspection.claudeDesktopProxy) {
+            setClaudeDesktopProxy(nextInspection.claudeDesktopProxy);
+          }
+        }
 
         let nextCatalog: CatalogData | null = null;
         if (catalogRes?.ok && catalogRes.catalog) {
@@ -252,7 +439,7 @@ export function App() {
             settingsRef.current,
             nextCatalog,
             nextInspection,
-            claudeRouteTouchedRef.current,
+            touchedFieldsRef.current,
           ),
         );
         if (showFeedback) {
@@ -265,15 +452,13 @@ export function App() {
     [showToast],
   );
 
-  // Sync drafts if settings arrive after catalog without overwriting unsaved user toggles
   useEffect(() => {
     if (!catalog) return;
     setDrafts((prev) =>
-      mergeDraftsFromCatalog(prev, settings, catalog, inspection, claudeRouteTouchedRef.current),
+      mergeDraftsFromCatalog(prev, settings, catalog, inspection, touchedFieldsRef.current),
     );
   }, [catalog, inspection, settings]);
 
-  // Bootstrap IPC & subscriptions
   const signedInRef = useRef(false);
 
   useEffect(() => {
@@ -286,6 +471,10 @@ export function App() {
     const unsubSettings = window.blushHub.onSettingsChange(({ settings: nextSettings, meta }) => {
       setSettings(nextSettings);
       setSettingsMeta(meta);
+    });
+
+    const unsubProxy = window.blushHub.onClaudeDesktopProxyChange((status) => {
+      setClaudeDesktopProxy(status);
     });
 
     const unsubAuth = window.blushHub.onAuthStatus((nextStatus) => {
@@ -302,13 +491,14 @@ export function App() {
         setCatalogError("");
         setBillingMounted(false);
         setActiveView("tools");
-        claudeRouteTouchedRef.current = false;
+        touchedFieldsRef.current.clear();
       }
     });
 
     const unsubProgress = window.blushHub.onInstallProgress((progress) => {
       if (!progress) return;
-      const specTitle = TOOL_SPECS.find((item) => item.id === progress.target)?.title || progress.target;
+      const specTitle =
+        TOOL_SPECS.find((item) => item.installTarget === progress.target)?.title || progress.target;
       setInstallDrawer((prev) => {
         const nextLines = [...prev.lines];
         if (progress.line) {
@@ -344,12 +534,14 @@ export function App() {
       window.blushHub.getSettings(),
       window.blushHub.getAuthStatus(),
       window.blushHub.getWindowState(),
-    ]).then(([settingsEnv, authStatus, winState]) => {
+      window.blushHub.getClaudeDesktopProxyStatus(),
+    ]).then(([settingsEnv, authStatus, winState, proxyStatus]) => {
       if (disposed) return;
       setSettings(settingsEnv.settings);
       setSettingsMeta(settingsEnv.meta);
       setAuth(authStatus);
       setMaximized(Boolean(winState?.maximized));
+      setClaudeDesktopProxy(proxyStatus);
       signedInRef.current = authStatus.state === "signed-in";
       if (authStatus.state === "signed-in") {
         void refreshCatalogAndTools(false);
@@ -360,15 +552,16 @@ export function App() {
       disposed = true;
       unsubWindow();
       unsubSettings();
+      unsubProxy();
       unsubAuth();
       unsubProgress();
     };
   }, [refreshCatalogAndTools]);
 
   const handleUpdateDraft = useCallback(
-    (clientId: ClientId, patch: Partial<ToolSelection> & { useAntigravityRoute?: boolean }) => {
-      if (clientId === "claude" && typeof patch.useAntigravityRoute === "boolean") {
-        claudeRouteTouchedRef.current = true;
+    <K extends ClientId>(clientId: K, patch: Partial<ToolSelectionsMap[K]>) => {
+      for (const key of Object.keys(patch)) {
+        touchedFieldsRef.current.add(`${clientId}.${key}`);
       }
       setDrafts((prev) => ({
         ...prev,
@@ -379,7 +572,7 @@ export function App() {
   );
 
   const handleTriggerInstall = useCallback(
-    async (target: ClientId, title: string) => {
+    async (target: InstallerTarget, title: string) => {
       if (installingTarget) {
         showToast({ message: "当前已有客户端下载任务正在进行，请稍候。", tone: "error" });
         return;
@@ -398,7 +591,10 @@ export function App() {
       try {
         const res = await window.blushHub.installTool(target);
         finishedOk = Boolean(res?.ok);
-        if (res?.inspection?.ok) setInspection(res.inspection);
+        if (res?.inspection?.ok) {
+          setInspection(res.inspection);
+          if (res.inspection.claudeDesktopProxy) setClaudeDesktopProxy(res.inspection.claudeDesktopProxy);
+        }
         if (res?.ok) {
           showToast({
             heading: res.openedStore
@@ -414,7 +610,7 @@ export function App() {
                 ? "在弹出的 Windows 安装窗口点击「安装」即可完成离线部署。"
                 : res.openedBrowser
                   ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
-                  : "桌面客户端安装状态已自动更新，现在可直接一键导入配置并启动客户端。",
+                  : "桌面客户端安装完成并已自动创建桌面快捷方式，现在可直接一键导入配置并启动客户端。",
             tone: "success",
           });
         } else {
@@ -441,19 +637,22 @@ export function App() {
   );
 
   const handleInstallLocalFile = useCallback(
-    async (target: ClientId, title: string) => {
+    async (target: InstallerTarget, title: string) => {
       if (installingTarget) return;
       setInstallingTarget(target);
       try {
         const res = await window.blushHub.installLocalToolFile(target);
-        if (res?.inspection?.ok) setInspection(res.inspection);
+        if (res?.inspection?.ok) {
+          setInspection(res.inspection);
+          if (res.inspection.claudeDesktopProxy) setClaudeDesktopProxy(res.inspection.claudeDesktopProxy);
+        }
         if (res?.canceled) return;
         if (res?.ok) {
           showToast({
             heading: res.openedAppInstaller ? "已打开 Windows 应用安装器" : `${title} 安装完成`,
             message: res.openedAppInstaller
               ? "在弹出的安装窗口点击「安装」即可完成离线部署。"
-              : "离线安装包已部署完成，现在可直接一键导入配置。",
+              : "离线安装包已部署完成并已自动创建桌面快捷方式，现在可直接一键导入配置。",
             tone: "success",
           });
         } else {
@@ -478,6 +677,27 @@ export function App() {
     await window.blushHub.cancelInstall();
     showToast({ message: "已发送终止安装指令。" });
   }, [showToast]);
+
+  const handleToggleClaudeDesktopProxy = useCallback(
+    async (action: "start" | "stop") => {
+      const res = await window.blushHub.toggleClaudeDesktopProxy(action);
+      if (res?.status) setClaudeDesktopProxy(res.status);
+      if (!res?.ok) {
+        showToast({
+          heading: action === "start" ? "启动本地路由失败" : "停止本地路由失败",
+          message: res?.error || "请先为 Claude 桌面端导入本地路由配置。",
+          tone: "error",
+        });
+        return;
+      }
+      await refreshToolsOnly();
+      showToast({
+        message: action === "start" ? "Claude 桌面端本地路由代理已启动。" : "Claude 桌面端本地路由代理已停止。",
+        tone: "success",
+      });
+    },
+    [refreshToolsOnly, showToast],
+  );
 
   const openRechargeTab = useCallback((tab: RechargePanelTab) => {
     setBillingMounted(true);
@@ -616,6 +836,7 @@ export function App() {
                     catalog={catalog}
                     catalogError={catalogError}
                     inspection={inspection}
+                    claudeDesktopProxy={claudeDesktopProxy}
                     refreshing={refreshingTools}
                     installingTarget={installingTarget}
                     installDrawer={installDrawer}
@@ -629,6 +850,7 @@ export function App() {
                     onHideInstallDrawer={() =>
                       setInstallDrawer((prev) => (installingTarget ? prev : { ...prev, visible: false }))
                     }
+                    onToggleClaudeDesktopProxy={(action) => void handleToggleClaudeDesktopProxy(action)}
                     onGotoRecharge={(tab) => openRechargeTab(tab)}
                     onShowToast={showToast}
                   />

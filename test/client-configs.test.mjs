@@ -1,25 +1,48 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileExists } from "../desktop/app-file.mjs";
 import {
-  buildAntigravityCliSettingsJson,
+  buildClaudeDesktopModelsResponse,
+  buildClaudeDesktopProxyRoutes,
+  createClaudeDesktopProxy,
+  isClaudeSafeModelId,
+  resolveClaudeDesktopUpstreamModel,
+} from "../desktop/claude-desktop-proxy.mjs";
+import {
+  BLUSHHUB_CLAUDE_DESKTOP_PROFILE_ID,
+  CODEX_MODEL_CATALOG_FILENAME,
+  buildAntigravityGatewayConfigJson,
   buildClaudeSettingsJson,
   buildCodexConfigToml,
+  buildCodexModelCatalogJson,
+  clearAntigravityGatewayConfigJson,
   createClientConfigManager,
+  hasCodexChatGptLogin,
+  resolveClaudeDesktopEffectiveMode,
 } from "../desktop/client-configs.mjs";
 
-test("buildCodexConfigToml updates BlushAPI routing while preserving user MCP & project sections", () => {
+// ============================================================================
+// 1. Codex: [model_providers.custom], dynamic requires_openai_auth, catalog
+// ============================================================================
+
+test("buildCodexConfigToml writes [model_providers.custom], cleans legacy tables, supports all slots, and preserves user tables", () => {
   const existing = [
-    'model_provider = "old"',
+    'model_provider = "blushapi"',
     'model = "gpt-4o"',
-    "personality = \"pragmatic\"",
+    'personality = "pragmatic"',
     "",
     "[model_providers.blushapi]",
     'base_url = "https://old.example/v1"',
+    "",
+    "[agents]",
+    'default_subagent_model = "old-subagent"',
+    "max_threads = 4",
+    "",
+    "[features]",
+    "shell_snapshot = true",
     "",
     "[mcp_servers.filesystem]",
     'command = "npx"',
@@ -34,194 +57,583 @@ test("buildCodexConfigToml updates BlushAPI routing while preserving user MCP & 
     origin: "https://blushapi.com",
     apiKey: "sk-codex-inline-bearer",
     modelId: "gpt-5.4",
+    reviewModelId: "gpt-5.4-mini",
+    reasoningEffort: "high",
+    planModeReasoningEffort: "xhigh",
+    subagentModelId: "gpt-5.4-codex",
+    hasChatGptLogin: true,
     groupHeader: { name: "X-Blush-Group-Id", value: "24" },
   });
 
-  assert.match(next, /model_provider = "blushapi"/);
+  assert.match(next, /model_provider = "custom"/);
   assert.match(next, /model = "gpt-5\.4"/);
+  assert.match(next, /review_model = "gpt-5\.4-mini"/);
+  assert.match(next, /model_reasoning_effort = "high"/);
+  assert.match(next, /plan_mode_reasoning_effort = "xhigh"/);
+  assert.match(next, new RegExp(`model_catalog_json = "${CODEX_MODEL_CATALOG_FILENAME}"`));
   assert.match(next, /personality = "pragmatic"/);
+  assert.match(next, /\[model_providers\.custom\]/);
   assert.match(next, /base_url = "https:\/\/blushapi\.com\/v1"/);
+  assert.match(next, /wire_api = "responses"/);
   assert.match(next, /experimental_bearer_token = "sk-codex-inline-bearer"/);
+  assert.match(next, /requires_openai_auth = true/);
   assert.match(next, /http_headers = \{ "X-Blush-Group-Id" = "24" \}/);
+  assert.match(next, /\[agents\]\ndefault_subagent_model = "gpt-5\.4-codex"\nmax_threads = 4/);
+  assert.match(next, /\[features\]/);
   assert.match(next, /\[mcp_servers\.filesystem\]/);
   assert.match(next, /\[projects\."C:\/work\/demo"\]/);
+  assert.ok(!next.includes("[model_providers.blushapi]"));
   assert.ok(!next.includes("https://old.example/v1"));
+
+  // Without ChatGPT login on disk, requires_openai_auth must be false
+  const noLoginToml = buildCodexConfigToml({
+    existingToml: existing,
+    origin: "https://blushapi.com",
+    apiKey: "sk-codex-inline-bearer",
+    modelId: "gpt-5.4",
+    hasChatGptLogin: false,
+  });
+  assert.match(noLoginToml, /requires_openai_auth = false/);
+  assert.ok(!noLoginToml.includes("default_subagent_model"));
+  assert.match(noLoginToml, /max_threads = 4/);
 });
 
-test("buildClaudeSettingsJson merges BlushAPI env vars without clobbering permissions or hooks", () => {
+test("buildCodexModelCatalogJson mirrors local models_cache.json and fills parser-safe defaults for custom models", () => {
+  const modelsCache = JSON.stringify({
+    models: [
+      {
+        slug: "gpt-5.4",
+        display_name: "GPT-5.4",
+        description: "Cached GPT-5.4",
+        shell_type: "unified_exec",
+        apply_patch_tool_type: "freeform",
+        context_window: 400000,
+        visibility: "hide",
+        base_instructions: "Cached instructions",
+        supports_reasoning_summaries: true,
+        supports_parallel_tool_calls: true,
+        supported_reasoning_levels: [{ effort: "high", description: "High" }],
+        default_reasoning_level: "high",
+      },
+    ],
+  });
+
+  const raw = buildCodexModelCatalogJson({
+    models: ["gpt-5.4", { id: "deepseek-v4", displayName: "DeepSeek V4" }, "gpt-5.4"],
+    existingModelsCacheRaw: modelsCache,
+    defaultReasoningLevel: "high",
+  });
+
+  const doc = JSON.parse(raw);
+  assert.equal(doc.models.length, 2);
+
+  // Mirrored entry keeps cached context_window/base_instructions and forces visibility="list"
+  const gpt = doc.models[0];
+  assert.equal(gpt.slug, "gpt-5.4");
+  assert.equal(gpt.visibility, "list");
+  assert.equal(gpt.context_window, 400000);
+  assert.equal(gpt.base_instructions, "Cached instructions");
+
+  // Unknown model uses parser-safe unified_exec + freeform + supported_reasoning_levels template
+  const custom = doc.models[1];
+  assert.equal(custom.slug, "deepseek-v4");
+  assert.equal(custom.display_name, "DeepSeek V4");
+  assert.equal(custom.shell_type, "unified_exec");
+  assert.equal(custom.apply_patch_tool_type, "freeform");
+  assert.equal(custom.supports_reasoning_summaries, true);
+  assert.equal(custom.supports_parallel_tool_calls, true);
+  assert.equal(custom.default_reasoning_level, "high");
+  assert.deepEqual(
+    custom.supported_reasoning_levels.map((l) => l.effort),
+    ["low", "medium", "high", "xhigh"],
+  );
+  assert.equal(hasCodexChatGptLogin('{"tokens":{"access_token":"abc"}}'), true);
+  assert.equal(hasCodexChatGptLogin('{"OPENAI_API_KEY":"sk-only"}'), false);
+});
+
+// ============================================================================
+// 2. Claude Code: full slots + conflict/residue cleanup + preserve user fields
+// ============================================================================
+
+test("buildClaudeSettingsJson writes all slots, preserves hooks/plugins/permissions/statusLine, and cleans stale env vars", () => {
   const existing = JSON.stringify({
     permissions: { allow: ["Read(*)"] },
-    hooks: { PreToolUse: [] },
+    hooks: { PreToolUse: [{ matcher: "Bash" }] },
+    enabledPlugins: { "superpowers@local": true },
+    statusLine: { type: "command", command: "echo ok" },
+    mcpServers: { docs: { command: "npx" } },
     env: {
       ANTHROPIC_API_KEY: "sk-conflict-old",
-      ANTHROPIC_CUSTOM_HEADERS: "X-Blush-Group-Id: 10",
+      ANTHROPIC_CUSTOM_HEADERS: "X-Old-Header: stale",
+      ANTHROPIC_DEFAULT_FABLE_MODEL: "claude-fable-old",
+      ANTHROPIC_DEFAULT_FABLE_MODEL_NAME: "Old Fable",
+      ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION: "Old Desc",
+      CLAUDE_CODE_SUBAGENT_MODEL: "old-subagent",
       MY_CUSTOM_FLAG: "1",
     },
   });
 
-  const dedicatedJson = buildClaudeSettingsJson({
+  // Case A: Full slots configured (including custom display names)
+  const fullJson = buildClaudeSettingsJson({
     existingJson: existing,
     origin: "https://blushapi.com",
     apiKey: "sk-dedicated-key",
     modelId: "claude-sonnet-4-6",
+    sonnetModelId: "claude-sonnet-4-6",
     opusModelId: "claude-opus-4-6",
+    fableModelId: "claude-fable-5-1",
     haikuModelId: "claude-haiku-4-5-20251001",
+    sonnetModelName: "My Custom Sonnet",
+    opusModelName: "My Custom Opus",
+    fableModelName: "My Custom Fable",
+    haikuModelName: "My Custom Haiku",
+    subagentModelId: "claude-haiku-4-5-20251001",
     groupHeader: null,
     useAntigravityRoute: true,
   });
 
-  const parsed = JSON.parse(dedicatedJson);
-  assert.equal(parsed.model, "claude-sonnet-4-6");
-  assert.deepEqual(parsed.permissions, { allow: ["Read(*)"] });
-  assert.equal(parsed.env.MY_CUSTOM_FLAG, "1");
-  assert.equal(parsed.env.ANTHROPIC_API_KEY, undefined);
-  assert.equal(parsed.env.ANTHROPIC_CUSTOM_HEADERS, undefined);
-  assert.equal(parsed.env.ANTHROPIC_BASE_URL, "https://blushapi.com/antigravity");
-  assert.equal(parsed.env.ANTHROPIC_AUTH_TOKEN, "sk-dedicated-key");
-  assert.equal(parsed.env.ANTHROPIC_MODEL, "claude-sonnet-4-6");
-  assert.equal(parsed.env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "BlushAPI · claude-sonnet-4-6");
-  assert.equal(parsed.env.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-opus-4-6");
-  assert.equal(parsed.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-haiku-4-5-20251001");
+  const full = JSON.parse(fullJson);
+  assert.equal(full.model, "claude-sonnet-4-6");
+  assert.deepEqual(full.permissions, { allow: ["Read(*)"] });
+  assert.deepEqual(full.hooks, { PreToolUse: [{ matcher: "Bash" }] });
+  assert.deepEqual(full.enabledPlugins, { "superpowers@local": true });
+  assert.deepEqual(full.statusLine, { type: "command", command: "echo ok" });
+  assert.deepEqual(full.mcpServers, { docs: { command: "npx" } });
+  assert.equal(full.env.MY_CUSTOM_FLAG, "1");
+  assert.equal(full.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(full.env.ANTHROPIC_CUSTOM_HEADERS, undefined);
+  assert.equal(full.env.ANTHROPIC_BASE_URL, "https://blushapi.com/antigravity");
+  assert.equal(full.env.ANTHROPIC_AUTH_TOKEN, "sk-dedicated-key");
+  assert.equal(full.env.ANTHROPIC_MODEL, "claude-sonnet-4-6");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_SONNET_MODEL, "claude-sonnet-4-6");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "My Custom Sonnet");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_OPUS_MODEL, "claude-opus-4-6");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME, "My Custom Opus");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_FABLE_MODEL, "claude-fable-5-1");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, "My Custom Fable");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_HAIKU_MODEL, "claude-haiku-4-5-20251001");
+  assert.equal(full.env.ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME, "My Custom Haiku");
+  assert.equal(full.env.ANTHROPIC_SMALL_FAST_MODEL, "claude-haiku-4-5-20251001");
+  assert.equal(full.env.CLAUDE_CODE_SUBAGENT_MODEL, "claude-haiku-4-5-20251001");
+
+  // Case B: Fable & Subagent omitted, custom names omitted -> default names & residual keys stripped
+  const strippedJson = buildClaudeSettingsJson({
+    existingJson: fullJson,
+    origin: "https://blushapi.com",
+    apiKey: "sk-dedicated-key",
+    modelId: "claude-sonnet-4-6",
+    fableModelId: "",
+    subagentModelId: "",
+    useAntigravityRoute: false,
+  });
+  const stripped = JSON.parse(strippedJson);
+  assert.equal(stripped.env.ANTHROPIC_BASE_URL, "https://blushapi.com");
+  assert.equal(stripped.env.ANTHROPIC_DEFAULT_SONNET_MODEL_NAME, "BlushAPI · claude-sonnet-4-6");
+  assert.equal(stripped.env.ANTHROPIC_DEFAULT_FABLE_MODEL, undefined);
+  assert.equal(stripped.env.ANTHROPIC_DEFAULT_FABLE_MODEL_NAME, undefined);
+  assert.equal(stripped.env.ANTHROPIC_DEFAULT_FABLE_MODEL_DESCRIPTION, undefined);
+  assert.equal(stripped.env.CLAUDE_CODE_SUBAGENT_MODEL, undefined);
 });
 
-test("buildAntigravityCliSettingsJson writes official customModelsConfig and retains unrelated custom models", () => {
-  const existing = JSON.stringify({
-    vimMode: true,
-    customModelsConfig: {
-      customModels: [
-        { modelName: "openai-compatible://http://localhost:11434/v1/models/qwen", label: "Local Qwen" },
-        { modelName: "gemini-api://https://blushapi.com/v1beta/models/old-gemini", label: "Old Blush" },
-      ],
+// ============================================================================
+// 3. Claude Desktop: Direct vs Proxy auto-adaptation + live SSE proxy test
+// ============================================================================
+
+test("Claude Desktop model validation, route mapping, and live loopback proxy (models + SSE messages)", async () => {
+  assert.equal(isClaudeSafeModelId("claude-sonnet-4-6"), true);
+  assert.equal(isClaudeSafeModelId("anthropic/claude-opus-4-6"), true);
+  assert.equal(isClaudeSafeModelId("claude-fable-5"), true);
+  assert.equal(isClaudeSafeModelId("claude-sonnet-4-6[1m]"), false);
+  assert.equal(isClaudeSafeModelId("deepseek-flash"), false);
+  assert.equal(isClaudeSafeModelId("claude-sonnet-"), false);
+
+  const autoDirect = resolveClaudeDesktopEffectiveMode({
+    mode: "auto",
+    sonnetModelId: "claude-sonnet-4-6",
+    opusModelId: "claude-opus-4-6",
+  });
+  assert.equal(autoDirect.ok, true);
+  assert.equal(autoDirect.effectiveMode, "direct");
+
+  const autoProxy = resolveClaudeDesktopEffectiveMode({
+    mode: "auto",
+    sonnetModelId: "deepseek-flash",
+    opusModelId: "claude-opus-4-6",
+  });
+  assert.equal(autoProxy.ok, true);
+  assert.equal(autoProxy.effectiveMode, "proxy");
+
+  const forcedDirectBad = resolveClaudeDesktopEffectiveMode({
+    mode: "direct",
+    sonnetModelId: "deepseek-flash",
+  });
+  assert.equal(forcedDirectBad.ok, false);
+
+  const routes = buildClaudeDesktopProxyRoutes({
+    sonnetModelId: "deepseek-flash",
+    opusModelId: "gpt-5.4",
+    fableModelId: "qwen3-max",
+    haikuModelId: "deepseek-chat",
+    groupName: "DeepSeek Group",
+  });
+  assert.deepEqual(
+    routes.map((r) => [r.routeId, r.upstreamModel, r.labelOverride]),
+    [
+      ["claude-sonnet-5", "deepseek-flash", "deepseek-flash"],
+      ["claude-opus-5", "gpt-5.4", "gpt-5.4"],
+      ["claude-fable-5", "qwen3-max", "qwen3-max"],
+      ["claude-haiku-5-5", "deepseek-chat", "deepseek-chat"],
+    ],
+  );
+
+  // Dated Claude Haiku subagent call falls back to haiku route
+  const subagentResolved = resolveClaudeDesktopUpstreamModel("claude-haiku-4-5-20251001", routes);
+  assert.equal(subagentResolved.ok, true);
+  assert.equal(subagentResolved.upstreamModel, "deepseek-chat");
+
+  const modelsList = buildClaudeDesktopModelsResponse(routes);
+  assert.equal(modelsList.data.length, 4);
+  assert.equal(modelsList.data[0].supports1m, true);
+  assert.match(modelsList.data[0].description, /deepseek-flash/);
+
+  // Live loopback HTTP proxy test with SSE stream passthrough
+  const sandbox = await mkdtemp(join(tmpdir(), "blushhub-cd-proxy-test-"));
+  let capturedUpstream = null;
+  const proxy = createClaudeDesktopProxy({
+    stateFilePath: join(sandbox, "proxy.json"),
+    fetcher: async (url, init) => {
+      capturedUpstream = {
+        url: String(url),
+        headers: init.headers,
+        body: JSON.parse(init.body),
+      };
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(encoder.encode('event: message_start\ndata: {"type":"message_start"}\n\n'));
+          controller.enqueue(encoder.encode('event: content_block_delta\ndata: {"delta":{"text":"hello"}}\n\n'));
+          controller.close();
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+      });
     },
   });
 
-  const next = buildAntigravityCliSettingsJson({
-    existingJson: existing,
-    origin: "https://blushapi.com",
-    modelId: "gemini-2.5-pro",
-    groupModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
-  });
+  try {
+    const started = await proxy.configureAndStart({
+      origin: "https://blushapi.com",
+      apiKey: "sk-upstream-blush",
+      groupHeader: { name: "X-Blush-Group-Id", value: "42" },
+      groupName: "DeepSeek Group",
+      routes,
+      preferredPort: 0,
+    });
+    assert.equal(started.ok, true);
+    assert.match(started.listenUrl, /^http:\/\/127\.0\.0\.1:\d+\/claude-desktop$/);
 
-  const doc = JSON.parse(next);
-  assert.equal(doc.vimMode, true);
-  assert.equal(doc.modelProvider, "gemini");
-  assert.equal(doc.model, "gemini-api://https://blushapi.com/v1beta/models/gemini-2.5-pro");
-  assert.equal(doc.customModelsConfig.customModels.length, 3);
-  assert.equal(doc.customModelsConfig.customModels[2].label, "Local Qwen");
+    // 1. Unauthorized request rejected with 401
+    const unauthRes = await fetch(`${started.listenUrl}/v1/models`);
+    assert.equal(unauthRes.status, 401);
+
+    // 2. Authorized GET /claude-desktop/v1/models
+    const modelsRes = await fetch(`${started.listenUrl}/v1/models`, {
+      headers: { Authorization: `Bearer ${started.gatewayToken}` },
+    });
+    assert.equal(modelsRes.status, 200);
+    const modelsBody = await modelsRes.json();
+    assert.equal(modelsBody.data[0].id, "claude-sonnet-5");
+    assert.equal(modelsBody.data[0].supports1m, true);
+
+    // 3. Authorized POST /claude-desktop/v1/messages rewrites model & streams SSE
+    const msgRes = await fetch(`${started.listenUrl}/v1/messages`, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${started.gatewayToken}`,
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+      },
+      body: JSON.stringify({
+        model: "claude-sonnet-5[1m]",
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+    });
+    assert.equal(msgRes.status, 200);
+    const sseText = await msgRes.text();
+    assert.match(sseText, /event: message_start/);
+    assert.match(sseText, /"text":"hello"/);
+
+    assert.equal(capturedUpstream.url, "https://blushapi.com/v1/messages");
+    assert.equal(capturedUpstream.body.model, "deepseek-flash");
+    assert.equal(capturedUpstream.headers.Authorization, "Bearer sk-upstream-blush");
+    assert.equal(capturedUpstream.headers["X-Blush-Group-Id"], "42");
+  } finally {
+    await proxy.close();
+    await rm(sandbox, { recursive: true, force: true });
+  }
 });
 
-test("createClientConfigManager imports, inspects, executes Antigravity MCP server, and restores exact backups", async () => {
-  const sandbox = await mkdtemp(join(tmpdir(), "blushhub-cfg-test-"));
+// ============================================================================
+// 4. Antigravity: Native Enterprise Gateway (genai vs openai + Gemini 4 variants)
+// ============================================================================
+
+test("buildAntigravityGatewayConfigJson writes native Enterprise Gateway, supports genai/openai, Gemini 4 effort variants, and clean restore", () => {
+  const existing = JSON.stringify({
+    plugins: { "chrome-devtools": { enabled: true } },
+    sidecars: { local: { port: 9000 } },
+    userSettings: { telemetry: false },
+  });
+
+  // 1. genai protocol with Gemini 4 Neon & Argon
+  const genaiRaw = buildAntigravityGatewayConfigJson({
+    existingJson: existing,
+    origin: "https://blushapi.com/v1beta/",
+    apiKey: "sk-agy-genai",
+    wireProtocol: "genai",
+    modelId: "gemini-4-neon",
+    selectedModels: ["gemini-4-neon", "gemini-4-argon", "gemini-2.5-pro"],
+    groupHeader: { name: "X-Blush-Group-Id", value: "36" },
+    generateEffortVariants: true,
+  });
+
+  const genai = JSON.parse(genaiRaw);
+  assert.deepEqual(genai.plugins, { "chrome-devtools": { enabled: true } });
+  assert.deepEqual(genai.sidecars, { local: { port: 9000 } });
+  assert.deepEqual(genai.userSettings, { telemetry: false });
+  assert.deepEqual(genai.gateway, {
+    enabled: true,
+    url: "https://blushapi.com",
+    apiKey: "sk-agy-genai",
+    wireProtocol: "genai",
+    customHeaders: {
+      "X-Blush-Group-Id": "36",
+      "x-goog-api-key": "sk-agy-genai",
+    },
+  });
+  assert.equal(genai.models.defaultModelId, "gemini-4-neon-medium");
+  const genaiIds = genai.models.list.map((m) => m.modelId);
+  assert.deepEqual(genaiIds, [
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-argon-low",
+    "gemini-4-argon-medium",
+    "gemini-4-argon-high",
+    "gemini-2.5-pro",
+  ]);
+  assert.equal(genai.models.list[0].supportsImages, true);
+  assert.equal(genai.models.list[0].maxTokens, 1_048_576);
+  assert.equal(genai.models.list[0].maxOutputTokens, 65_536);
+
+  // 2. openai protocol omits x-goog-api-key and omits supportsImages
+  const openaiRaw = buildAntigravityGatewayConfigJson({
+    existingJson: genaiRaw,
+    origin: "https://blushapi.com/v1",
+    apiKey: "sk-agy-openai",
+    wireProtocol: "openai",
+    modelId: "deepseek-v4",
+    selectedModels: ["deepseek-v4", "gemini-4-neon"],
+    generateEffortVariants: true,
+  });
+  const openai = JSON.parse(openaiRaw);
+  assert.equal(openai.gateway.wireProtocol, "openai");
+  assert.equal(openai.gateway.url, "https://blushapi.com");
+  assert.equal(openai.gateway.customHeaders, undefined);
+  assert.equal(openai.models.defaultModelId, "deepseek-v4");
+  const openaiIds = openai.models.list.map((m) => m.modelId);
+  // In openai protocol, gemini-4-neon only gets low/medium/high (no xhigh)
+  assert.deepEqual(openaiIds, [
+    "deepseek-v4",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+  ]);
+  for (const item of openai.models.list) {
+    assert.equal(Object.hasOwn(item, "supportsImages"), false);
+  }
+
+  // 3. Clear back to official Google Login preserves user fields
+  const cleared = JSON.parse(clearAntigravityGatewayConfigJson(openaiRaw));
+  assert.equal(cleared.gateway, undefined);
+  assert.equal(cleared.models, undefined);
+  assert.deepEqual(cleared.plugins, { "chrome-devtools": { enabled: true } });
+  assert.deepEqual(cleared.sidecars, { local: { port: 9000 } });
+  assert.deepEqual(cleared.userSettings, { telemetry: false });
+});
+
+// ============================================================================
+// 5. End-to-End createClientConfigManager across all 4 Harnesses + Restore
+// ============================================================================
+
+test("createClientConfigManager imports, inspects, and restores all 4 harnesses atomically", async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), "blushhub-4harness-test-"));
   const homeDir = join(sandbox, "home");
+  const localAppData = join(sandbox, "localappdata");
   const backupRoot = join(sandbox, "backups");
-  const envMap = new Map([["GEMINI_API_KEY", "old-gemini-key"]]);
+
+  const proxy = createClaudeDesktopProxy({
+    stateFilePath: join(sandbox, "cd-proxy.json"),
+  });
 
   try {
-    // Seed pre-existing Codex config.toml & auth.json (verifying auth.json desktop session is untouched)
+    // Seed Codex auth.json & config.toml (verifying auth.json is NEVER touched)
     await mkdir(join(homeDir, ".codex"), { recursive: true });
-    const originalCodexToml = "# user original codex\nmodel = \"o3\"\n";
-    const originalDesktopAuth = '{"tokens":{"access_token":"chatgpt-desktop-oauth"}}\n';
+    const originalCodexToml = '# user original codex\nmodel = "o3"\n';
+    const originalDesktopAuth = '{"auth_mode":"chatgpt","tokens":{"access_token":"chatgpt-desktop-oauth"}}\n';
     await writeFile(join(homeDir, ".codex", "config.toml"), originalCodexToml, "utf8");
     await writeFile(join(homeDir, ".codex", "auth.json"), originalDesktopAuth, "utf8");
 
+    // Seed Antigravity existing config.json
+    await mkdir(join(homeDir, ".gemini", "config"), { recursive: true });
+    await writeFile(
+      join(homeDir, ".gemini", "config", "config.json"),
+      JSON.stringify({ plugins: { myPlugin: true }, userSettings: { theme: "dark" } }, null, 2),
+      "utf8",
+    );
+
     const manager = createClientConfigManager({
       homeDir,
+      env: { LOCALAPPDATA: localAppData },
+      platform: "win32",
       backupRoot,
-      setUserEnv: async (k, v) => {
-        if (v) envMap.set(k, v);
-        else envMap.delete(k);
-      },
-      getUserEnv: async (k) => envMap.get(k) ?? null,
+      claudeDesktopProxy: proxy,
     });
 
-    // 1. Codex import & restore
+    // --- 1. Codex ---
     const codexImport = await manager.importConfig("codex", {
       origin: "https://blushapi.com",
       apiKey: "sk-codex-123456",
       groupId: 24,
       groupName: "Codex Team",
       modelId: "gpt-5.4",
+      reviewModelId: "gpt-5.4-mini",
+      reasoningEffort: "high",
+      catalogModels: ["gpt-5.4", "gpt-5.4-mini"],
     });
     assert.equal(codexImport.ok, true);
     assert.equal(codexImport.status.configured, true);
     assert.equal(codexImport.status.activeModel, "gpt-5.4");
-    assert.equal(codexImport.status.hasBackup, true);
+    assert.equal(codexImport.status.catalogModelCount, 2);
+    assert.equal(codexImport.status.hasChatGptLogin, true);
     assert.equal(await readFile(manager.paths.codex.authJson, "utf8"), originalDesktopAuth);
+    assert.equal(await fileExists(manager.paths.codex.modelCatalogJson), true);
 
-    const codexRestore = await manager.restoreConfig("codex", "https://blushapi.com");
-    assert.equal(codexRestore.ok, true);
+    await manager.restoreConfig("codex", "https://blushapi.com");
     assert.equal(await readFile(manager.paths.codex.configToml, "utf8"), originalCodexToml);
+    assert.equal(await fileExists(manager.paths.codex.modelCatalogJson), false);
     assert.equal(await readFile(manager.paths.codex.authJson, "utf8"), originalDesktopAuth);
 
-    // 2. Claude import & restore
-    const claudeImport = await manager.importConfig("claude", {
+    // --- 2. Claude Code ---
+    const ccImport = await manager.importConfig("claude-code", {
       origin: "https://blushapi.com",
       apiKey: "sk-claude-123456",
       groupId: 10,
       groupName: "Claude Official",
       modelId: "claude-sonnet-4-6",
-      groupHeader: { name: "X-Blush-Group-Id", value: "10" },
+      fableModelId: "claude-fable-5-1",
+      subagentModelId: "claude-haiku-4-5-20251001",
     });
-    assert.equal(claudeImport.ok, true);
-    assert.equal(claudeImport.status.configured, true);
-    assert.equal(claudeImport.status.activeModel, "claude-sonnet-4-6");
-    const claudeJson = JSON.parse(await readFile(manager.paths.claude.claudeJson, "utf8"));
+    assert.equal(ccImport.ok, true);
+    assert.equal(ccImport.status.configured, true);
+    assert.equal(ccImport.status.fableModel, "claude-fable-5-1");
+    assert.equal(ccImport.status.subagentModel, "claude-haiku-4-5-20251001");
+    const claudeJson = JSON.parse(await readFile(manager.paths.claudeCode.claudeJson, "utf8"));
     assert.equal(claudeJson.hasCompletedOnboarding, true);
 
-    await manager.restoreConfig("claude", "https://blushapi.com");
-    assert.equal(await fileExists(manager.paths.claude.settingsJson), false);
+    await manager.restoreConfig("claude-code", "https://blushapi.com");
+    assert.equal(await fileExists(manager.paths.claudeCode.settingsJson), false);
 
-    // 3. Antigravity import, live stdio MCP JSON-RPC handshake, & full cleanup restore
+    // --- 3. Claude Desktop (Direct -> Proxy -> Official Restore) ---
+    await mkdir(join(localAppData, "Claude"), { recursive: true });
+    await writeFile(
+      join(localAppData, "Claude", "claude_desktop_config.json"),
+      JSON.stringify({ deploymentMode: "1p", mcpServers: { keep: { command: "node" } } }),
+      "utf8",
+    );
+
+    const cdDirect = await manager.importConfig("claude-desktop", {
+      origin: "https://blushapi.com",
+      apiKey: "sk-cd-direct",
+      groupId: 10,
+      groupName: "Claude Direct",
+      sonnetModelId: "claude-sonnet-4-6",
+      opusModelId: "claude-opus-4-6",
+      claudeDesktopMode: "auto",
+    });
+    assert.equal(cdDirect.ok, true);
+    assert.equal(cdDirect.effectiveMode, "direct");
+    assert.equal(cdDirect.status.configured, true);
+    assert.equal(cdDirect.status.mode, "direct");
+
+    const normalCfg = JSON.parse(await readFile(manager.paths.claudeDesktop.normalConfigJson, "utf8"));
+    assert.equal(normalCfg.deploymentMode, "3p");
+    assert.deepEqual(normalCfg.mcpServers, { keep: { command: "node" } });
+
+    const metaCfg = JSON.parse(await readFile(manager.paths.claudeDesktop.metaJson, "utf8"));
+    assert.equal(metaCfg.appliedId, BLUSHHUB_CLAUDE_DESKTOP_PROFILE_ID);
+
+    // Switch to non-Claude model with custom labelOverride -> automatically switches to proxy mode
+    const cdProxy = await manager.importConfig("claude-desktop", {
+      origin: "https://blushapi.com",
+      apiKey: "sk-cd-proxy",
+      groupId: 50,
+      groupName: "DeepSeek",
+      sonnetModelId: "deepseek-flash",
+      sonnetLabel: "DeepSeek V4.1 Flash",
+      haikuModelId: "deepseek-chat",
+      claudeDesktopMode: "auto",
+    });
+    assert.equal(cdProxy.ok, true);
+    assert.equal(cdProxy.effectiveMode, "proxy");
+    assert.equal(cdProxy.status.mode, "proxy");
+    assert.equal(proxy.getPublicStatus().running, true);
+
+    const proxyProfile = JSON.parse(await readFile(manager.paths.claudeDesktop.profileJson, "utf8"));
+    assert.equal(proxyProfile.modelDiscoveryEnabled, true);
+    assert.equal(proxyProfile.inferenceModels[0].name, "claude-sonnet-5");
+    assert.equal(proxyProfile.inferenceModels[0].labelOverride, "DeepSeek V4.1 Flash");
+
+    // Restore / switch back to official 1p even after multiple imports!
+    const cdRestore = await manager.restoreConfig("claude-desktop", "https://blushapi.com");
+    assert.equal(cdRestore.ok, true);
+    assert.equal(cdRestore.status.configured, false);
+    assert.equal(proxy.getPublicStatus().running, false);
+    const restoredNormal = JSON.parse(await readFile(manager.paths.claudeDesktop.normalConfigJson, "utf8"));
+    assert.equal(restoredNormal.deploymentMode, "1p");
+    const restoredMeta = JSON.parse(await readFile(manager.paths.claudeDesktop.metaJson, "utf8"));
+    assert.equal(restoredMeta.appliedId, undefined);
+    const restoredProfile = JSON.parse(await readFile(manager.paths.claudeDesktop.profileJson, "utf8"));
+    assert.equal(restoredProfile.inferenceGatewayApiKey, undefined);
+
+    // --- 4. Antigravity ---
     const agyImport = await manager.importConfig("antigravity", {
       origin: "https://blushapi.com",
       apiKey: "sk-agy-123456",
       groupId: 36,
       groupName: "Gemini Pro",
-      modelId: "gemini-2.5-pro",
-      groupModels: ["gemini-2.5-pro", "gemini-2.5-flash"],
-      nodeExecutable: process.execPath,
+      wireProtocol: "genai",
+      modelId: "gemini-4-neon",
+      selectedModels: ["gemini-4-neon", "gemini-2.5-pro"],
     });
     assert.equal(agyImport.ok, true);
     assert.equal(agyImport.status.configured, true);
-    assert.equal(agyImport.status.pluginInstalled, true);
-    assert.equal(envMap.get("GEMINI_API_KEY"), "sk-agy-123456");
+    assert.equal(agyImport.status.wireProtocol, "genai");
+    assert.equal(agyImport.status.activeModel, "gemini-4-neon-medium");
 
-    // Verify generated zero-dep MCP server responds to JSON-RPC initialize & tools/list
-    const mcpReply = await new Promise((resolve, reject) => {
-      const child = spawn(process.execPath, [manager.paths.antigravity.mcpServerMjs], {
-        stdio: ["pipe", "pipe", "pipe"],
-      });
-      const lines = [];
-      let buf = "";
-      child.stdout.on("data", (chunk) => {
-        buf += chunk.toString("utf8");
-        const parts = buf.split("\n");
-        buf = parts.pop() ?? "";
-        for (const line of parts) {
-          if (line.trim()) lines.push(JSON.parse(line));
-        }
-        if (lines.length >= 2) {
-          child.kill();
-          resolve(lines);
-        }
-      });
-      child.on("error", reject);
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
-    });
-
-    assert.equal(mcpReply[0].result.serverInfo.name, "blushapi-bridge");
-    assert.deepEqual(
-      mcpReply[1].result.tools.map((t) => t.name),
-      ["blushapi_list_models", "blushapi_chat"],
-    );
-
-    // Restore Antigravity: removes newly created plugin folder and restores previous GEMINI_API_KEY
     const agyRestore = await manager.restoreConfig("antigravity", "https://blushapi.com");
     assert.equal(agyRestore.ok, true);
-    assert.equal(await fileExists(manager.paths.antigravity.pluginDir), false);
-    assert.equal(envMap.get("GEMINI_API_KEY"), "old-gemini-key");
+    assert.equal(agyRestore.status.configured, false);
+    const restoredAgyDoc = JSON.parse(await readFile(manager.paths.antigravity.configJson, "utf8"));
+    assert.equal(restoredAgyDoc.gateway, undefined);
+    assert.equal(restoredAgyDoc.models, undefined);
+    assert.deepEqual(restoredAgyDoc.plugins, { myPlugin: true });
+    assert.deepEqual(restoredAgyDoc.userSettings, { theme: "dark" });
   } finally {
+    await proxy.close();
     await rm(sandbox, { recursive: true, force: true });
   }
 });

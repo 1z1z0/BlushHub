@@ -376,18 +376,29 @@
   background: var(--danger);
 }
 
-/* Form grids inside tool cards */
+/* Form stacks inside tool cards: single-column vertical flow with breathing room */
 .selectGrid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
   width: 100%;
 }
 
 .fieldCol {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 8px;
+  min-width: 0;
+}
+
+.slotGroup {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border-radius: var(--r-button);
+  border: 1px solid var(--line);
+  background: var(--canvas);
   min-width: 0;
 }
 
@@ -444,10 +455,10 @@
 }
 
 .detailsBody {
-  padding: 4px 14px 14px;
+  padding: 12px 14px 16px;
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 16px;
 }
 
 .switchRow {
@@ -456,6 +467,70 @@
   gap: 10px;
   font-size: var(--font-size-1);
   color: var(--secondary);
+}
+
+/* Multi-model chip selector for Codex catalog & Antigravity model list */
+.modelChipHeader {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.modelChipGrid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.modelChip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: 99px;
+  border: 1px solid var(--line);
+  background: var(--surface);
+  color: var(--secondary);
+  font-size: var(--font-size-1);
+  line-height: 1.35;
+  cursor: pointer;
+  user-select: none;
+}
+
+.modelChip:hover {
+  background: var(--hover);
+  color: var(--ink);
+}
+
+.modelChip[data-selected="true"] {
+  border-color: var(--accent);
+  background: var(--selected);
+  color: var(--ink);
+  font-weight: 500;
+}
+
+.modelChip[data-locked="true"] {
+  cursor: default;
+}
+
+.proxyControlBar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: var(--r-button);
+  border: 1px solid var(--line);
+  background: var(--surface);
+}
+
+.hintNote {
+  font-size: var(--font-size-1);
+  color: var(--muted);
+  line-height: 1.5;
 }
 
 /* Inline status banners */
@@ -746,8 +821,5 @@
   }
   .sidebarFooter {
     display: none;
-  }
-  .selectGrid {
-    grid-template-columns: 1fr;
   }
 }

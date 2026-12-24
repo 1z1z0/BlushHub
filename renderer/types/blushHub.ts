@@ -1,6 +1,10 @@
-export type ClientId = "codex" | "claude" | "antigravity";
+export type ClientId = "codex" | "claude-code" | "claude-desktop" | "antigravity";
+export type InstallerTarget = "codex" | "claude" | "antigravity";
 export type ThemePreference = "dark" | "light" | "system";
 export type ActiveView = "tools" | "recharge" | "settings";
+export type CodexReasoningEffort = "" | "low" | "medium" | "high" | "xhigh";
+export type ClaudeDesktopMode = "auto" | "direct" | "proxy";
+export type AntigravityWireProtocol = "genai" | "openai";
 
 export interface UserSubscription {
   id: number;
@@ -50,11 +54,57 @@ export interface AuthStatus {
   canReopenBrowser?: boolean;
 }
 
-export interface ToolSelection {
+export interface CodexSelection {
   groupId: number | null;
   modelId: string;
-  opusModelId?: string;
-  haikuModelId?: string;
+  reviewModelId: string;
+  reasoningEffort: CodexReasoningEffort;
+  planModeReasoningEffort: CodexReasoningEffort;
+  subagentModelId: string;
+  catalogModels: string[];
+}
+
+export interface ClaudeCodeSelection {
+  groupId: number | null;
+  modelId: string;
+  sonnetModelId: string;
+  opusModelId: string;
+  fableModelId: string;
+  haikuModelId: string;
+  sonnetModelName: string;
+  opusModelName: string;
+  fableModelName: string;
+  haikuModelName: string;
+  subagentModelId: string;
+  useAntigravityRoute: boolean;
+}
+
+export interface ClaudeDesktopSelection {
+  groupId: number | null;
+  mode: ClaudeDesktopMode;
+  sonnetModelId: string;
+  opusModelId: string;
+  fableModelId: string;
+  haikuModelId: string;
+  sonnetLabel: string;
+  opusLabel: string;
+  fableLabel: string;
+  haikuLabel: string;
+}
+
+export interface AntigravitySelection {
+  groupId: number | null;
+  wireProtocol: AntigravityWireProtocol;
+  modelId: string;
+  selectedModels: string[];
+  generateEffortVariants: boolean;
+}
+
+export interface ToolSelectionsMap {
+  codex: CodexSelection;
+  "claude-code": ClaudeCodeSelection;
+  "claude-desktop": ClaudeDesktopSelection;
+  antigravity: AntigravitySelection;
 }
 
 export interface PublicSettings {
@@ -65,12 +115,12 @@ export interface PublicSettings {
   hasCustomApiKey: boolean;
   customApiKeyMasked: string;
   claudeUseAntigravityRoute: boolean;
-  toolSelections: Record<ClientId, ToolSelection>;
+  toolSelections: ToolSelectionsMap;
 }
 
 export interface SettingsMeta {
   effectiveAuthOrigin: string;
-  authOriginSource?: "default" | "user" | "env";
+  authOriginSource?: "default" | "user" | "setting" | "env";
   version?: string;
 }
 
@@ -98,23 +148,71 @@ export interface CatalogData {
   capabilities?: AuthCapabilities | null;
 }
 
+export interface ClaudeDesktopProxyRouteSummary {
+  routeId: string;
+  role: string;
+  upstreamModel: string;
+  labelOverride: string;
+  supports1m: boolean;
+}
+
+export interface ClaudeDesktopProxyStatus {
+  running: boolean;
+  enabled: boolean;
+  configured: boolean;
+  port: number | null;
+  listenUrl: string | null;
+  upstreamOrigin: string | null;
+  groupName: string | null;
+  routes: ClaudeDesktopProxyRouteSummary[];
+  lastError: string | null;
+}
+
 export interface ToolConfigStatus {
   configured: boolean;
-  activeModel?: string;
+  activeModel?: string | null;
   hasBackup?: boolean;
   backupAt?: string | null;
+  configPath?: string;
+  // Codex extras
+  reviewModel?: string | null;
+  reasoningEffort?: string | null;
+  planModeReasoningEffort?: string | null;
+  subagentModel?: string | null;
+  catalogModelCount?: number;
+  hasChatGptLogin?: boolean;
+  // Claude Code extras
+  sonnetModel?: string | null;
+  opusModel?: string | null;
+  fableModel?: string | null;
+  haikuModel?: string | null;
+  sonnetModelName?: string | null;
+  opusModelName?: string | null;
+  fableModelName?: string | null;
+  haikuModelName?: string | null;
+  usingAntigravityRoute?: boolean;
+  // Claude Desktop extras
+  mode?: "direct" | "proxy" | null;
+  deploymentMode?: string | null;
+  gatewayBaseUrl?: string | null;
+  modelCount?: number;
+  proxy?: ClaudeDesktopProxyStatus | null;
+  // Antigravity extras
+  wireProtocol?: AntigravityWireProtocol | null;
 }
 
 export interface BundledInstallerInfo {
   available: boolean;
-  version?: string;
-  fileName?: string;
+  version?: string | null;
+  fileName?: string | null;
 }
 
 export interface DetectedToolInfo {
   installed: boolean;
-  version?: string;
-  path?: string;
+  installKind?: "msix" | "win32" | null;
+  version?: string | null;
+  executablePath?: string | null;
+  aumid?: string | null;
   bundled?: BundledInstallerInfo;
   config?: ToolConfigStatus;
 }
@@ -123,15 +221,18 @@ export interface ToolsInspectionResult {
   ok: boolean;
   error?: string;
   runtime?: {
-    nodePath?: string;
-    nodeVersion?: string;
+    platform?: string;
+    nodeInstalled?: boolean;
+    nodePath?: string | null;
+    geoId?: number;
   };
   tools?: Record<ClientId, DetectedToolInfo>;
+  claudeDesktopProxy?: ClaudeDesktopProxyStatus;
 }
 
 export interface InstallProgressEvent {
-  target: ClientId;
-  phase?: "resolving" | "downloading" | "verifying" | "installing" | "done" | "error";
+  target: InstallerTarget;
+  phase?: "resolving" | "downloading" | "verifying" | "installing" | "completed" | "failed" | "canceled" | "done" | "error";
   percent?: number;
   line?: string;
 }
@@ -150,23 +251,51 @@ export interface ImportToolConfigPayload {
   clientId: ClientId;
   groupId: number;
   modelId: string;
+  // Codex
+  reviewModelId?: string;
+  reasoningEffort?: CodexReasoningEffort;
+  planModeReasoningEffort?: CodexReasoningEffort;
+  subagentModelId?: string;
+  catalogModels?: string[];
+  // Claude Code / Desktop
+  sonnetModelId?: string;
   opusModelId?: string;
+  fableModelId?: string;
   haikuModelId?: string;
+  sonnetModelName?: string;
+  opusModelName?: string;
+  fableModelName?: string;
+  haikuModelName?: string;
+  sonnetLabel?: string;
+  opusLabel?: string;
+  fableLabel?: string;
+  haikuLabel?: string;
   useAntigravityRoute?: boolean;
+  claudeDesktopMode?: ClaudeDesktopMode;
+  // Antigravity
+  wireProtocol?: AntigravityWireProtocol;
+  selectedModels?: string[];
+  generateEffortVariants?: boolean;
 }
 
 export interface ImportToolConfigResult {
   ok: boolean;
   error?: string;
-  keyMode?: "dedicated_key" | "custom_key" | "desktop_composite";
+  keyMode?: "dedicated_key" | "custom_key" | "desktop_composite_fallback";
   keyName?: string;
+  effectiveMode?: "direct" | "proxy";
+  requiresRestart?: boolean;
+  restartHint?: string;
   filesWritten?: string[];
+  configStatus?: ToolConfigStatus;
 }
 
 export interface RestoreToolConfigResult {
   ok: boolean;
   error?: string;
   restoredFrom?: string;
+  switchedToOfficial?: boolean;
+  status?: ToolConfigStatus;
 }
 
 export interface RechargeMethodRaw {
@@ -280,14 +409,20 @@ export interface BlushHubBridge {
   getCatalog: () => Promise<{ ok: boolean; catalog?: CatalogData; error?: string; code?: string }>;
 
   inspectTools: () => Promise<ToolsInspectionResult>;
-  installTool: (target: ClientId) => Promise<InstallToolResult>;
-  installLocalToolFile: (target: ClientId) => Promise<InstallToolResult>;
+  installTool: (target: InstallerTarget | ClientId) => Promise<InstallToolResult>;
+  installLocalToolFile: (target: InstallerTarget | ClientId) => Promise<InstallToolResult>;
   cancelInstall: () => Promise<BasicActionResult>;
   importToolConfig: (payload: ImportToolConfigPayload) => Promise<ImportToolConfigResult>;
   restoreToolConfig: (clientId: ClientId) => Promise<RestoreToolConfigResult>;
-  launchTool: (target: ClientId) => Promise<BasicActionResult>;
-  openOfficialDocs: (target: ClientId) => Promise<BasicActionResult>;
+  launchTool: (target: InstallerTarget | ClientId) => Promise<BasicActionResult>;
+  openOfficialDocs: (target: InstallerTarget | ClientId) => Promise<BasicActionResult>;
   onInstallProgress: (handler: (progress: InstallProgressEvent) => void) => () => void;
+
+  getClaudeDesktopProxyStatus: () => Promise<ClaudeDesktopProxyStatus>;
+  toggleClaudeDesktopProxy: (
+    action: "start" | "stop",
+  ) => Promise<{ ok: boolean; error?: string; status?: ClaudeDesktopProxyStatus }>;
+  onClaudeDesktopProxyChange: (handler: (status: ClaudeDesktopProxyStatus) => void) => () => void;
 
   getRechargeInfo: () => Promise<{
     ok: boolean;
@@ -338,56 +473,111 @@ declare global {
 
 export interface ToolSpec {
   id: ClientId;
+  installTarget: InstallerTarget;
   brand: "openai" | "anthropic" | "google";
   title: string;
   description: string;
   configLabel: string;
+  restoreLabel: string;
 }
 
-export const CLIENT_PROTOCOLS: Record<ClientId, readonly string[]> = {
+export const CLIENT_PROTOCOLS: Record<ClientId | "antigravity:openai", readonly string[]> = {
   codex: ["openai_responses", "openai_chat_completions"],
-  claude: ["anthropic_messages"],
+  "claude-code": ["anthropic_messages"],
+  "claude-desktop": ["anthropic_messages"],
   antigravity: ["gemini_generate_content"],
+  "antigravity:openai": ["openai_chat_completions"],
 };
 
 export const TOOL_SPECS: readonly ToolSpec[] = [
   {
     id: "codex",
+    installTarget: "codex",
     brand: "openai",
-    title: "OpenAI Codex 桌面客户端",
+    title: "OpenAI Codex（Desktop & CLI）",
     description:
-      "OpenAI 官方图形化桌面端应用，一键写入 ~/.codex/config.toml 专属服务商令牌，不破坏原有桌面登录会话与 MCP 插件。",
-    configLabel: "~/.codex/config.toml",
+      "写入 ~/.codex/config.toml（[model_providers.custom]）与自定义模型目录 blushhub-model-catalog.json，无损保留官方 ChatGPT 登录与 MCP 配置。",
+    configLabel: "~/.codex/config.toml · blushhub-model-catalog.json",
+    restoreLabel: "还原备份",
   },
   {
-    id: "claude",
+    id: "claude-code",
+    installTarget: "claude",
     brand: "anthropic",
-    title: "Claude 桌面客户端（内置 Claude Code）",
+    title: "Claude Code（CLI / IDE / 桌面端内置 Code）",
     description:
-      "Anthropic 官方图形化桌面客户端（侧边栏内置 Code 编程界面），一键内置下载安装包并无损接入 BlushAPI 模型。",
+      "独立配置主模型、Sonnet / Opus / Fable / Haiku 档位及子 Agent 模型，自动清理冲突环境变量，完整保留 hooks、plugins 与 permissions。",
     configLabel: "~/.claude/settings.json",
+    restoreLabel: "还原备份",
+  },
+  {
+    id: "claude-desktop",
+    installTarget: "claude",
+    brand: "anthropic",
+    title: "Claude 桌面端（Chat & Code · 3p 网关）",
+    description:
+      "支持直连模式（claude-* 模型免后台常驻）与内置本机轻量路由代理（可运行 deepseek-flash 等任意非 Claude 模型并完整透传 SSE 流）。",
+    configLabel: "%LOCALAPPDATA%\\Claude-3p\\configLibrary",
+    restoreLabel: "切回官方 (1p)",
   },
   {
     id: "antigravity",
+    installTarget: "antigravity",
     brand: "google",
-    title: "Google Antigravity（反重力桌面版）",
+    title: "Google Antigravity（Desktop & agy CLI）",
     description:
-      "Google 反重力官方桌面端，一键内置直链下载安装包，并自动向桌面端注入零依赖 BlushAPI 中转桥接插件。",
-    configLabel: "~/.gemini/config/plugins/blushapi",
+      "直接写入 ~/.gemini/config/config.json 原生 Enterprise Gateway，支持 Gemini 原生（genai）与 OpenAI 兼容双协议及 Gemini 4 思考档位变体。",
+    configLabel: "~/.gemini/config/config.json",
+    restoreLabel: "切回官方登录",
   },
 ];
 
-export function modelMatchesClient(model: CatalogModel | undefined, clientId: ClientId): boolean {
-  const required = CLIENT_PROTOCOLS[clientId];
+export function isClaudeSafeModelId(model: string): boolean {
+  const normalized = String(model || "").trim().toLowerCase();
+  if (!normalized || normalized.includes("[1m]")) return false;
+  let tail: string | null = null;
+  if (normalized.startsWith("anthropic/claude-")) {
+    tail = normalized.slice("anthropic/claude-".length);
+  } else if (normalized.startsWith("claude-")) {
+    tail = normalized.slice("claude-".length);
+  }
+  if (!tail) return false;
+  return ["sonnet-", "opus-", "haiku-", "fable-"].some(
+    (prefix) => tail!.startsWith(prefix) && tail!.length > prefix.length,
+  );
+}
+
+export function modelMatchesClient(
+  model: CatalogModel | undefined,
+  clientId: ClientId,
+  options?: { wireProtocol?: AntigravityWireProtocol },
+): boolean {
+  const wireProtocol = options?.wireProtocol === "openai" ? "openai" : "genai";
+  const key = clientId === "antigravity" && wireProtocol === "openai" ? "antigravity:openai" : clientId;
+  const required = CLIENT_PROTOCOLS[key];
   if (!required || !model?.id) return false;
   if (Array.isArray(model.protocols) && model.protocols.length > 0) {
     return required.some((proto) => model.protocols.includes(proto));
   }
   const lower = model.id.toLowerCase();
-  if (clientId === "claude") {
-    return lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku");
+  if (clientId === "claude-code") {
+    return (
+      lower.includes("claude") ||
+      lower.includes("sonnet") ||
+      lower.includes("opus") ||
+      lower.includes("haiku") ||
+      lower.includes("fable")
+    );
   }
-  if (clientId === "antigravity") return lower.includes("gemini");
+  if (clientId === "claude-desktop") {
+    return (
+      !lower.startsWith("gpt-image") &&
+      !lower.startsWith("nano-banana") &&
+      !lower.startsWith("sora") &&
+      !lower.startsWith("veo")
+    );
+  }
+  if (clientId === "antigravity" && wireProtocol !== "openai") return lower.includes("gemini");
   return (
     !lower.startsWith("gpt-image") &&
     !lower.startsWith("nano-banana") &&

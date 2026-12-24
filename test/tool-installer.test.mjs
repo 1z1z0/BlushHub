@@ -6,11 +6,15 @@ import { join } from "node:path";
 import test from "node:test";
 import { validateSettingsPatch } from "../desktop/settings.mjs";
 import {
+  buildDesktopShortcutEnv,
+  buildDesktopShortcutSpec,
+  createDesktopShortcut,
   createToolInstaller,
   findBundledInstaller,
   inferInstallerType,
   resolveRemoteManifestEntry,
   validateMirrorDownloadUrl,
+  validateShortcutSpec,
   verifyFileSha256,
 } from "../desktop/tool-installer.mjs";
 
@@ -188,4 +192,74 @@ test("mirror SHA-256 mismatch aborts tampered mirror binary and settings validat
   } finally {
     await rm(emptyDir, { recursive: true, force: true });
   }
+});
+
+test("Windows desktop shortcut spec, validation, env packing, and safe PowerShell execution cover all 3 clients", async () => {
+  const fakeEnv = { LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local" };
+
+  // 1. Claude Desktop (.exe)
+  const claudeSpec = buildDesktopShortcutSpec(
+    "claude-desktop",
+    { executablePath: "C:\\Users\\Alice\\AppData\\Local\\AnthropicClaude\\claude.exe" },
+    { env: fakeEnv },
+  );
+  assert.equal(claudeSpec.fileName, "Claude.lnk");
+  assert.equal(claudeSpec.targetPath, "C:\\Users\\Alice\\AppData\\Local\\AnthropicClaude\\claude.exe");
+  assert.equal(claudeSpec.arguments, "");
+  assert.equal(validateShortcutSpec(claudeSpec).ok, true);
+
+  // 2. Google Antigravity (.exe fallback default)
+  const agySpec = buildDesktopShortcutSpec("antigravity", null, { env: fakeEnv });
+  assert.equal(agySpec.fileName, "Antigravity.lnk");
+  assert.match(agySpec.targetPath, /Programs[\\/]Antigravity[\\/]Antigravity\.exe$/);
+  assert.equal(validateShortcutSpec(agySpec).ok, true);
+
+  // 3. OpenAI Codex (MSIX shell:AppsFolder)
+  const codexMsixSpec = buildDesktopShortcutSpec(
+    "codex",
+    { aumid: "OpenAI.Codex_12345abcde!App" },
+    { env: fakeEnv },
+  );
+  assert.equal(codexMsixSpec.fileName, "Codex.lnk");
+  assert.equal(codexMsixSpec.targetPath, "explorer.exe");
+  assert.equal(codexMsixSpec.arguments, "shell:AppsFolder\\OpenAI.Codex_12345abcde!App");
+  assert.equal(validateShortcutSpec(codexMsixSpec).ok, true);
+
+  // 4. Security validation rejects injection attempts / control chars / path traversal
+  assert.equal(
+    validateShortcutSpec({ ...claudeSpec, fileName: "..\\evil.lnk" }).ok,
+    false,
+  );
+  assert.equal(
+    validateShortcutSpec({ ...claudeSpec, targetPath: "C:\\foo.exe\nStart-Process calc" }).ok,
+    false,
+  );
+  assert.equal(
+    validateShortcutSpec({ ...codexMsixSpec, arguments: "shell:AppsFolder\\App; calc.exe" }).ok,
+    false,
+  );
+
+  // 5. Env-var parameter passing never interpolates target paths into PowerShell script
+  const envMap = buildDesktopShortcutEnv(codexMsixSpec, "C:\\Users\\Alice\\Desktop");
+  assert.equal(envMap.__BLUSHHUB_LNK_NAME, "Codex.lnk");
+  assert.equal(envMap.__BLUSHHUB_LNK_TARGET, "explorer.exe");
+  assert.equal(envMap.__BLUSHHUB_LNK_ARGS, "shell:AppsFolder\\OpenAI.Codex_12345abcde!App");
+
+  let invoked = null;
+  const created = await createDesktopShortcut("codex", {
+    platform: "win32",
+    env: fakeEnv,
+    desktopDir: "C:\\Users\\Alice\\Desktop",
+    detectedTool: { aumid: "OpenAI.Codex_12345abcde!App" },
+    runCommand: async (command, args, opts) => {
+      invoked = { command, args, env: opts.env };
+      return { ok: true, code: 0, stdout: "C:\\Users\\Alice\\Desktop\\Codex.lnk", stderr: "" };
+    },
+  });
+  assert.equal(created.ok, true);
+  assert.equal(created.shortcutPath, "C:\\Users\\Alice\\Desktop\\Codex.lnk");
+  assert.equal(invoked.command, "powershell.exe");
+  // Static PowerShell script must NOT contain interpolated target values
+  assert.equal(invoked.args.join(" ").includes("OpenAI.Codex_12345abcde"), false);
+  assert.equal(invoked.env.__BLUSHHUB_LNK_ARGS, "shell:AppsFolder\\OpenAI.Codex_12345abcde!App");
 });

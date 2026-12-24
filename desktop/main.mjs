@@ -13,7 +13,8 @@ import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
-import { createClientConfigManager } from "./client-configs.mjs";
+import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
+import { createClientConfigManager, normalizeClientId } from "./client-configs.mjs";
 import { createPaymentWindowController } from "./payment-window.mjs";
 import { createRechargeClient } from "./recharge.mjs";
 import { createSettingsStore, resolveEffectiveAuthOrigin } from "./settings.mjs";
@@ -21,10 +22,12 @@ import { createWebLoginWindowController } from "./web-login-window.mjs";
 import {
   createToolInstaller,
   detectRuntimeAndTools,
-  getUserEnvVar,
+  normalizeInstallerTarget,
   OFFICIAL_DOWNLOAD_URLS,
-  setUserEnvVar,
 } from "./tool-installer.mjs";
+
+const VALID_CLIENT_IDS = new Set(["codex", "claude", "claude-code", "claude-desktop", "antigravity"]);
+const VALID_INSTALL_TARGETS = new Set(["codex", "claude", "claude-code", "claude-desktop", "antigravity"]);
 
 const APP_PAGE = "blushhub://app/index.html";
 const ALLOWED_CONSOLE_PATHS = new Set(["/", "/keys", "/usage", "/redeem", "/purchase", "/models"]);
@@ -161,10 +164,22 @@ async function startBlushHub() {
   let closing = false;
   let cachedCatalog = null;
 
+  const claudeDesktopProxy = createClaudeDesktopProxy({
+    stateFilePath: join(userData, "claude-desktop-proxy.json"),
+    fetcher: (url, init) => net.fetch(url, init),
+    onStateChange(proxyStatus) {
+      if (!closing && !window.isDestroyed()) {
+        window.webContents.send("blushhub:claude-desktop-proxy-change", proxyStatus);
+      }
+    },
+  });
+  if (process.env.BLUSHHUB_SMOKE_TEST !== "1") {
+    void claudeDesktopProxy.restoreAutoStart().catch(() => {});
+  }
+
   const configManager = createClientConfigManager({
     backupRoot: join(userData, "config-backups"),
-    setUserEnv: setUserEnvVar,
-    getUserEnv: getUserEnvVar,
+    claudeDesktopProxy,
   });
 
   const installer = createToolInstaller({
@@ -322,10 +337,11 @@ async function startBlushHub() {
   // Tool inspection, installation, config import/restore & launch IPC
   async function inspectAllTools() {
     const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
-    const [detected, codexCfg, claudeCfg, agyCfg] = await Promise.all([
+    const [detected, codexCfg, claudeCodeCfg, claudeDesktopCfg, agyCfg] = await Promise.all([
       detectRuntimeAndTools(),
       configManager.inspectToolConfig("codex", expectedOrigin),
-      configManager.inspectToolConfig("claude", expectedOrigin),
+      configManager.inspectToolConfig("claude-code", expectedOrigin),
+      configManager.inspectToolConfig("claude-desktop", expectedOrigin),
       configManager.inspectToolConfig("antigravity", expectedOrigin),
     ]);
     return {
@@ -333,27 +349,43 @@ async function startBlushHub() {
       runtime: detected.runtime,
       tools: {
         codex: { ...detected.tools.codex, config: codexCfg },
-        claude: { ...detected.tools.claude, config: claudeCfg },
+        "claude-code": { ...detected.tools.claude, config: claudeCodeCfg },
+        "claude-desktop": { ...detected.tools.claude, config: claudeDesktopCfg },
         antigravity: { ...detected.tools.antigravity, config: agyCfg },
       },
+      claudeDesktopProxy: claudeDesktopProxy.getPublicStatus(),
     };
   }
 
   handleTrusted("blushhub:inspect-tools", inspectAllTools);
 
-  handleTrusted("blushhub:install-tool", async (target) => {
-    if (!["codex", "claude", "antigravity"].includes(target)) {
+  handleTrusted("blushhub:claude-desktop-proxy-status", () => claudeDesktopProxy.getPublicStatus());
+
+  handleTrusted("blushhub:claude-desktop-proxy-toggle", async (action) => {
+    if (action === "stop") {
+      return await claudeDesktopProxy.stop({ disablePersistence: true });
+    }
+    if (action === "start") {
+      return await claudeDesktopProxy.start({ allowPortFallback: false });
+    }
+    return { ok: false, error: "不支持的本地路由操作。" };
+  });
+
+  handleTrusted("blushhub:install-tool", async (rawTarget) => {
+    if (!VALID_INSTALL_TARGETS.has(rawTarget)) {
       return { ok: false, error: "不支持的客户端安装目标。" };
     }
+    const target = normalizeInstallerTarget(rawTarget);
     const res = await installer.install(target);
     const snapshot = await inspectAllTools();
     return { ...res, inspection: snapshot };
   });
 
-  handleTrusted("blushhub:install-local-file", async (target) => {
-    if (!["codex", "claude", "antigravity"].includes(target)) {
+  handleTrusted("blushhub:install-local-file", async (rawTarget) => {
+    if (!VALID_INSTALL_TARGETS.has(rawTarget)) {
       return { ok: false, error: "不支持的客户端安装目标。" };
     }
+    const target = normalizeInstallerTarget(rawTarget);
     const picked = await dialog.showOpenDialog(window, {
       title: "选择桌面客户端离线安装包 (.exe / .msix)",
       properties: ["openFile"],
@@ -374,13 +406,21 @@ async function startBlushHub() {
   handleTrusted("blushhub:import-tool-config", async (payload) => {
     const gateway = auth.getGateway();
     if (!gateway) return { ok: false, error: "请先登录 BlushAPI 账号后再一键导入。" };
-    const clientId = payload?.clientId;
-    if (!["codex", "claude", "antigravity"].includes(clientId)) {
+    const rawClientId = payload?.clientId;
+    if (!VALID_CLIENT_IDS.has(rawClientId)) {
       return { ok: false, error: "不支持的客户端类型。" };
     }
+    const clientId = normalizeClientId(rawClientId);
     const groupId = Number(payload?.groupId);
-    const modelId = typeof payload?.modelId === "string" ? payload.modelId.trim() : "";
-    if (!Number.isSafeInteger(groupId) || groupId <= 0 || !modelId) {
+    const wireProtocol = payload?.wireProtocol === "openai" ? "openai" : "genai";
+    const primaryModelId =
+      typeof payload?.modelId === "string" && payload.modelId.trim()
+        ? payload.modelId.trim()
+        : typeof payload?.sonnetModelId === "string"
+          ? payload.sonnetModelId.trim()
+          : "";
+
+    if (!Number.isSafeInteger(groupId) || groupId <= 0 || !primaryModelId) {
       return { ok: false, error: "请先选择要导入的分组和模型。" };
     }
 
@@ -392,10 +432,27 @@ async function startBlushHub() {
     if (!group) {
       return { ok: false, error: "所选分组不存在或当前账号无权访问，请刷新模型目录。" };
     }
-    const targetModel = group.models.find((m) => m.id === modelId);
-    if (!targetModel || !modelMatchesClient(targetModel, clientId)) {
-      return { ok: false, error: "所选模型不支持当前客户端的通信协议，请重新选择。" };
+
+    const compatibleModelMap = new Map(
+      group.models
+        .filter((m) => modelMatchesClient(m, clientId, { wireProtocol }))
+        .map((m) => [m.id, m]),
+    );
+    if (!compatibleModelMap.has(primaryModelId)) {
+      return { ok: false, error: "所选主模型不支持当前客户端的通信协议，请重新选择。" };
     }
+
+    const filterCompatible = (id) => {
+      const clean = typeof id === "string" ? id.trim() : "";
+      return clean && compatibleModelMap.has(clean) ? clean : "";
+    };
+    const filterCompatibleList = (arr) =>
+      Array.isArray(arr)
+        ? arr
+            .map((item) => (typeof item === "string" ? item.trim() : ""))
+            .filter((id) => id && compatibleModelMap.has(id))
+            .map((id) => compatibleModelMap.get(id))
+        : [];
 
     const currentSettings = settingsStore.get();
     const cred = await resolveClientCredential(gateway, {
@@ -409,69 +466,161 @@ async function startBlushHub() {
       return cred;
     }
 
-    const detected = await detectRuntimeAndTools();
-    const compatibleGroupModels = group.models
-      .filter((m) => modelMatchesClient(m, clientId))
-      .map((m) => m.id);
+    const sonnetModelId = filterCompatible(payload?.sonnetModelId);
+    const opusModelId = filterCompatible(payload?.opusModelId);
+    const fableModelId = filterCompatible(payload?.fableModelId);
+    const haikuModelId = filterCompatible(payload?.haikuModelId);
+    const cleanLabel = (v) => (typeof v === "string" ? v.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 160) : "");
+    const sonnetModelName = cleanLabel(payload?.sonnetModelName);
+    const opusModelName = cleanLabel(payload?.opusModelName);
+    const fableModelName = cleanLabel(payload?.fableModelName);
+    const haikuModelName = cleanLabel(payload?.haikuModelName);
+    const sonnetLabel = cleanLabel(payload?.sonnetLabel);
+    const opusLabel = cleanLabel(payload?.opusLabel);
+    const fableLabel = cleanLabel(payload?.fableLabel);
+    const haikuLabel = cleanLabel(payload?.haikuLabel);
+    const subagentModelId = filterCompatible(payload?.subagentModelId);
+    const reviewModelId = filterCompatible(payload?.reviewModelId);
+    const reasoningEffort = typeof payload?.reasoningEffort === "string" ? payload.reasoningEffort.trim() : "";
+    const planModeReasoningEffort =
+      typeof payload?.planModeReasoningEffort === "string" ? payload.planModeReasoningEffort.trim() : "";
+    const claudeDesktopMode =
+      payload?.claudeDesktopMode === "direct" || payload?.claudeDesktopMode === "proxy"
+        ? payload.claudeDesktopMode
+        : "auto";
+    const generateEffortVariants = payload?.generateEffortVariants !== false;
 
-    const opusModelId = typeof payload?.opusModelId === "string" ? payload.opusModelId.trim() : "";
-    const haikuModelId = typeof payload?.haikuModelId === "string" ? payload.haikuModelId.trim() : "";
+    const catalogModelItems = filterCompatibleList(payload?.catalogModels);
+    const selectedModelItems = filterCompatibleList(payload?.selectedModels);
 
     const imported = await configManager.importConfig(clientId, {
       origin: gateway.origin,
       apiKey: cred.apiKey,
       groupId,
       groupName: group.name,
-      modelId,
+      modelId: primaryModelId,
+      reviewModelId,
+      reasoningEffort,
+      planModeReasoningEffort,
+      subagentModelId,
+      catalogModels: catalogModelItems.length > 0 ? catalogModelItems : [compatibleModelMap.get(primaryModelId)],
+      sonnetModelId: sonnetModelId || primaryModelId,
       opusModelId,
+      fableModelId,
       haikuModelId,
-      groupModels: compatibleGroupModels,
+      sonnetModelName,
+      opusModelName,
+      fableModelName,
+      haikuModelName,
+      sonnetLabel,
+      opusLabel,
+      fableLabel,
+      haikuLabel,
+      useAntigravityRoute: clientId === "claude-code" && Boolean(payload?.useAntigravityRoute),
+      claudeDesktopMode,
+      wireProtocol,
+      selectedModels: selectedModelItems.length > 0 ? selectedModelItems : [compatibleModelMap.get(primaryModelId)],
+      generateEffortVariants,
       groupHeader: cred.groupHeader,
-      useAntigravityRoute: clientId === "claude" && Boolean(payload?.useAntigravityRoute),
-      nodeExecutable: detected.runtime.nodePath || "",
-      electronNodeExecutable: process.execPath,
     });
     if (!imported.ok) return imported;
 
-    // Persist user's group & model preference for this client.
-    await settingsStore.update({
-      ...(clientId === "claude" && typeof payload?.useAntigravityRoute === "boolean"
-        ? { claudeUseAntigravityRoute: payload.useAntigravityRoute }
-        : {}),
-      toolSelections: {
-        [clientId]: {
-          groupId,
-          modelId,
-          ...(clientId === "claude" ? { opusModelId, haikuModelId } : {}),
+    // Persist user's group & model slot preferences for this harness.
+    if (clientId === "codex") {
+      await settingsStore.update({
+        toolSelections: {
+          codex: {
+            groupId,
+            modelId: primaryModelId,
+            reviewModelId,
+            reasoningEffort,
+            planModeReasoningEffort,
+            subagentModelId,
+            catalogModels: catalogModelItems.map((m) => m.id),
+          },
         },
-      },
-    });
+      });
+    } else if (clientId === "claude-code") {
+      await settingsStore.update({
+        claudeUseAntigravityRoute: Boolean(payload?.useAntigravityRoute),
+        toolSelections: {
+          "claude-code": {
+            groupId,
+            modelId: primaryModelId,
+            sonnetModelId,
+            opusModelId,
+            fableModelId,
+            haikuModelId,
+            sonnetModelName,
+            opusModelName,
+            fableModelName,
+            haikuModelName,
+            subagentModelId,
+            useAntigravityRoute: Boolean(payload?.useAntigravityRoute),
+          },
+        },
+      });
+    } else if (clientId === "claude-desktop") {
+      await settingsStore.update({
+        toolSelections: {
+          "claude-desktop": {
+            groupId,
+            mode: claudeDesktopMode,
+            sonnetModelId: sonnetModelId || primaryModelId,
+            opusModelId,
+            fableModelId,
+            haikuModelId,
+            sonnetLabel,
+            opusLabel,
+            fableLabel,
+            haikuLabel,
+          },
+        },
+      });
+    } else if (clientId === "antigravity") {
+      await settingsStore.update({
+        toolSelections: {
+          antigravity: {
+            groupId,
+            wireProtocol,
+            modelId: primaryModelId,
+            selectedModels: selectedModelItems.map((m) => m.id),
+            generateEffortVariants,
+          },
+        },
+      });
+    }
 
     return {
       ok: true,
       keyMode: cred.mode,
       keyName: cred.keyName,
+      effectiveMode: imported.effectiveMode,
+      requiresRestart: Boolean(imported.requiresRestart),
+      restartHint: imported.restartHint || "",
       filesWritten: imported.filesWritten,
       configStatus: imported.status,
     };
   });
 
-  handleTrusted("blushhub:restore-tool-config", async (clientId) => {
-    if (!["codex", "claude", "antigravity"].includes(clientId)) {
+  handleTrusted("blushhub:restore-tool-config", async (rawClientId) => {
+    if (!VALID_CLIENT_IDS.has(rawClientId)) {
       return { ok: false, error: "不支持的客户端类型。" };
     }
+    const clientId = normalizeClientId(rawClientId);
     const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
     return await configManager.restoreConfig(clientId, expectedOrigin);
   });
 
-  handleTrusted("blushhub:launch-tool", async (target) => {
-    if (!["codex", "claude", "antigravity"].includes(target)) {
+  handleTrusted("blushhub:launch-tool", async (rawTarget) => {
+    if (!VALID_INSTALL_TARGETS.has(rawTarget)) {
       return { ok: false, error: "不支持的启动目标。" };
     }
-    return await installer.launchTool(target);
+    return await installer.launchTool(normalizeInstallerTarget(rawTarget));
   });
 
-  handleTrusted("blushhub:open-official-docs", async (target) => {
+  handleTrusted("blushhub:open-official-docs", async (rawTarget) => {
+    const target = normalizeInstallerTarget(rawTarget);
     const url = OFFICIAL_DOWNLOAD_URLS[target];
     if (!url) return { ok: false, error: "未知的链接目标。" };
     await shell.openExternal(url);
@@ -538,6 +687,7 @@ async function startBlushHub() {
     installer.cancelActiveInstall();
     paymentWindow.close();
     auth.close();
+    void claudeDesktopProxy.close().catch(() => {});
   });
   window.on("closed", () => app.quit());
 

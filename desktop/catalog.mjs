@@ -13,12 +13,17 @@ const REQUEST_TIMEOUT_MS = 12_000;
 export const CLIENT_PROTOCOL_REQUIREMENTS = Object.freeze({
   codex: Object.freeze(["openai_responses", "openai_chat_completions"]),
   claude: Object.freeze(["anthropic_messages"]),
+  "claude-code": Object.freeze(["anthropic_messages"]),
+  "claude-desktop": Object.freeze(["anthropic_messages"]),
   antigravity: Object.freeze(["gemini_generate_content"]),
+  "antigravity:openai": Object.freeze(["openai_chat_completions"]),
 });
 
 const CLIENT_KEY_PREFIXES = Object.freeze({
   codex: "BlushHub · Codex",
   claude: "BlushHub · Claude Code",
+  "claude-code": "BlushHub · Claude Code",
+  "claude-desktop": "BlushHub · Claude Desktop",
   antigravity: "BlushHub · Antigravity",
 });
 
@@ -55,15 +60,35 @@ function normalizeModelItem(item, fallbackProtocols = []) {
   return { id, displayName, protocols };
 }
 
-export function modelMatchesClient(model, clientId) {
-  const required = CLIENT_PROTOCOL_REQUIREMENTS[clientId];
+export function modelMatchesClient(model, clientId, options = {}) {
+  const wireProtocol = options?.wireProtocol === "openai" ? "openai" : "genai";
+  const lookupKey = clientId === "antigravity" && wireProtocol === "openai" ? "antigravity:openai" : clientId;
+  const required = CLIENT_PROTOCOL_REQUIREMENTS[lookupKey];
   if (!required || !model?.id) return false;
   if (Array.isArray(model.protocols) && model.protocols.length > 0) {
     return required.some((proto) => model.protocols.includes(proto));
   }
   const lower = model.id.toLowerCase();
-  if (clientId === "claude") return lower.includes("claude") || lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku");
-  if (clientId === "antigravity") return lower.includes("gemini");
+  if (clientId === "claude" || clientId === "claude-code") {
+    return (
+      lower.includes("claude") ||
+      lower.includes("sonnet") ||
+      lower.includes("opus") ||
+      lower.includes("haiku") ||
+      lower.includes("fable")
+    );
+  }
+  if (clientId === "claude-desktop") {
+    return (
+      !lower.startsWith("gpt-image") &&
+      !lower.startsWith("nano-banana") &&
+      !lower.startsWith("sora") &&
+      !lower.startsWith("veo")
+    );
+  }
+  if (clientId === "antigravity" && wireProtocol !== "openai") {
+    return lower.includes("gemini");
+  }
   return !lower.startsWith("gpt-image") && !lower.startsWith("nano-banana") && !lower.startsWith("sora") && !lower.startsWith("veo");
 }
 
@@ -450,13 +475,15 @@ export async function resolveClientCredential(
     "Content-Type": "application/json",
   };
 
+  const backendClient = client === "claude-code" || client === "claude-desktop" ? "claude" : client;
+
   let clientKeyRes;
   let clientKeyBody = null;
   try {
     clientKeyRes = await fetcher(new URL("/api/v1/desktop/client-keys", origin), {
       method: "POST",
       headers: authHeaders,
-      body: JSON.stringify({ client, group_id: groupId }),
+      body: JSON.stringify({ client: backendClient, group_id: groupId }),
       cache: "no-store",
       redirect: "error",
       credentials: "omit",

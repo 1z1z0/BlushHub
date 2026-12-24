@@ -57,6 +57,40 @@ const CLIENT_LABELS = Object.freeze({
   antigravity: "Google Antigravity 桌面客户端",
 });
 
+export const DESKTOP_SHORTCUT_NAMES = Object.freeze({
+  codex: "Codex.lnk",
+  claude: "Claude.lnk",
+  antigravity: "Antigravity.lnk",
+});
+
+export function normalizeInstallerTarget(target) {
+  if (target === "claude-code" || target === "claude-desktop") return "claude";
+  return target;
+}
+
+const SHORTCUT_NAME_RE = /^[A-Za-z0-9 _.-]{1,64}\.lnk$/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const APPS_FOLDER_ARG_RE = /^shell:AppsFolder\\[A-Za-z0-9._!-]+$/;
+
+const CREATE_SHORTCUT_PS_SCRIPT = `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$desktopDir = $env:__BLUSHHUB_LNK_DIR
+if (-not $desktopDir) { $desktopDir = [Environment]::GetFolderPath('Desktop') }
+if (-not $desktopDir) { throw 'Desktop directory could not be resolved' }
+if (-not (Test-Path -LiteralPath $desktopDir)) { New-Item -ItemType Directory -Path $desktopDir -Force | Out-Null }
+$lnkPath = Join-Path $desktopDir $env:__BLUSHHUB_LNK_NAME
+$wsh = New-Object -ComObject WScript.Shell
+$sc = $wsh.CreateShortcut($lnkPath)
+$sc.TargetPath = $env:__BLUSHHUB_LNK_TARGET
+if ($env:__BLUSHHUB_LNK_ARGS) { $sc.Arguments = $env:__BLUSHHUB_LNK_ARGS }
+if ($env:__BLUSHHUB_LNK_WORKDIR) { $sc.WorkingDirectory = $env:__BLUSHHUB_LNK_WORKDIR }
+if ($env:__BLUSHHUB_LNK_DESC) { $sc.Description = $env:__BLUSHHUB_LNK_DESC }
+if ($env:__BLUSHHUB_LNK_ICON) { $sc.IconLocation = $env:__BLUSHHUB_LNK_ICON }
+$sc.Save()
+Write-Output $lnkPath
+`;
+
 const BUNDLED_FILE_PATTERNS = Object.freeze({
   codex: /^(?:openai\.codex|codex|chatgpt).*\.(?:msixbundle|msix|appxbundle|appx|exe)$/i,
   claude: /^claude.*\.(?:exe|msixbundle|msix)$/i,
@@ -653,6 +687,208 @@ export async function resolveWingetInstallerMetadata(wingetPath, packageId) {
 }
 
 /**
+ * buildDesktopShortcutSpec derives the Windows `.lnk` target, arguments, and
+ * metadata for a given installed desktop client without interpolating strings
+ * into any shell command.
+ */
+export function buildDesktopShortcutSpec(
+  rawTarget,
+  detectedTool = null,
+  { homeDir = homedir(), env = process.env } = {},
+) {
+  const target = normalizeInstallerTarget(rawTarget);
+  const fileName = DESKTOP_SHORTCUT_NAMES[target];
+  if (!fileName) return null;
+
+  const localAppData = env.LOCALAPPDATA || join(homeDir, "AppData", "Local");
+  const description = CLIENT_LABELS[target] || target;
+  const detectedExe = typeof detectedTool?.executablePath === "string" ? detectedTool.executablePath.trim() : "";
+  const detectedAumid = typeof detectedTool?.aumid === "string" ? detectedTool.aumid.trim() : "";
+
+  if (target === "codex") {
+    if (detectedAumid) {
+      return {
+        target,
+        fileName,
+        targetPath: "explorer.exe",
+        arguments: `shell:AppsFolder\\${detectedAumid}`,
+        workingDirectory: "",
+        description,
+        iconLocation: "",
+      };
+    }
+    if (detectedExe) {
+      return {
+        target,
+        fileName,
+        targetPath: detectedExe,
+        arguments: "",
+        workingDirectory: dirname(detectedExe),
+        description,
+        iconLocation: `${detectedExe},0`,
+      };
+    }
+    return null;
+  }
+
+  if (target === "claude") {
+    if (detectedExe) {
+      return {
+        target,
+        fileName,
+        targetPath: detectedExe,
+        arguments: "",
+        workingDirectory: dirname(detectedExe),
+        description,
+        iconLocation: `${detectedExe},0`,
+      };
+    }
+    if (detectedAumid) {
+      return {
+        target,
+        fileName,
+        targetPath: "explorer.exe",
+        arguments: `shell:AppsFolder\\${detectedAumid}`,
+        workingDirectory: "",
+        description,
+        iconLocation: "",
+      };
+    }
+    const defaultExe = join(localAppData, "AnthropicClaude", "claude.exe");
+    return {
+      target,
+      fileName,
+      targetPath: defaultExe,
+      arguments: "",
+      workingDirectory: dirname(defaultExe),
+      description,
+      iconLocation: `${defaultExe},0`,
+    };
+  }
+
+  if (target === "antigravity") {
+    const exePath = detectedExe || join(localAppData, "Programs", "Antigravity", "Antigravity.exe");
+    return {
+      target,
+      fileName,
+      targetPath: exePath,
+      arguments: "",
+      workingDirectory: dirname(exePath),
+      description,
+      iconLocation: `${exePath},0`,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * validateShortcutSpec rejects control characters, path traversal in shortcut
+ * names, and malformed `shell:AppsFolder` arguments before passing values via
+ * environment variables to PowerShell `WScript.Shell`.
+ */
+export function validateShortcutSpec(spec) {
+  if (!spec || typeof spec !== "object") {
+    return { ok: false, error: "桌面快捷方式参数为空。" };
+  }
+  if (typeof spec.fileName !== "string" || !SHORTCUT_NAME_RE.test(spec.fileName) || spec.fileName.includes("..")) {
+    return { ok: false, error: "桌面快捷方式文件名无效。" };
+  }
+  if (typeof spec.targetPath !== "string" || !spec.targetPath.trim() || spec.targetPath.length > 512 || CONTROL_CHAR_RE.test(spec.targetPath)) {
+    return { ok: false, error: "桌面快捷方式目标路径无效。" };
+  }
+  const fields = ["arguments", "workingDirectory", "description", "iconLocation"];
+  for (const field of fields) {
+    const val = spec[field];
+    if (val === undefined || val === null || val === "") continue;
+    if (typeof val !== "string" || val.length > 512 || CONTROL_CHAR_RE.test(val)) {
+      return { ok: false, error: `桌面快捷方式参数 ${field} 包含非法字符。` };
+    }
+  }
+  if (spec.targetPath.toLowerCase() === "explorer.exe" && !APPS_FOLDER_ARG_RE.test(spec.arguments || "")) {
+    return { ok: false, error: "MSIX 桌面快捷方式的 AppsFolder 参数格式无效。" };
+  }
+  return { ok: true };
+}
+
+/**
+ * buildDesktopShortcutEnv packs a validated shortcut spec into safe
+ * `__BLUSHHUB_LNK_*` environment variables for PowerShell execution.
+ */
+export function buildDesktopShortcutEnv(spec, desktopDir = "") {
+  const checked = validateShortcutSpec(spec);
+  if (!checked.ok) {
+    throw new Error(checked.error);
+  }
+  if (desktopDir && (typeof desktopDir !== "string" || CONTROL_CHAR_RE.test(desktopDir))) {
+    throw new Error("桌面目录路径包含非法字符。");
+  }
+  return {
+    __BLUSHHUB_LNK_DIR: desktopDir || "",
+    __BLUSHHUB_LNK_NAME: spec.fileName,
+    __BLUSHHUB_LNK_TARGET: spec.targetPath,
+    __BLUSHHUB_LNK_ARGS: spec.arguments || "",
+    __BLUSHHUB_LNK_WORKDIR: spec.workingDirectory || "",
+    __BLUSHHUB_LNK_DESC: spec.description || "",
+    __BLUSHHUB_LNK_ICON: spec.iconLocation || "",
+  };
+}
+
+/**
+ * createDesktopShortcut creates or updates the Windows Desktop `.lnk` shortcut
+ * for `target` using environment-variable parameter passing to `WScript.Shell`.
+ */
+export async function createDesktopShortcut(
+  rawTarget,
+  {
+    homeDir = homedir(),
+    env = process.env,
+    desktopDir = "",
+    detectedTool = null,
+    runCommand = runCommandCapture,
+    platform = process.platform,
+  } = {},
+) {
+  if (platform !== "win32") {
+    return { ok: true, skipped: true };
+  }
+  const target = normalizeInstallerTarget(rawTarget);
+  const toolInfo =
+    detectedTool ??
+    (await detectRuntimeAndTools({ homeDir, env }).then((r) => r.tools?.[target] ?? null).catch(() => null));
+
+  const spec = buildDesktopShortcutSpec(target, toolInfo, { homeDir, env });
+  if (!spec) {
+    return { ok: false, error: "未能定位已安装客户端路径，暂未创建桌面快捷方式。" };
+  }
+
+  let envVars;
+  try {
+    envVars = buildDesktopShortcutEnv(spec, desktopDir);
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : "桌面快捷方式参数校验失败。" };
+  }
+
+  const res = await runCommand(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-Command", CREATE_SHORTCUT_PS_SCRIPT],
+    {
+      env: { ...env, ...envVars },
+      timeoutMs: 10_000,
+    },
+  );
+  if (!res.ok) {
+    return { ok: false, error: res.stderr || "创建桌面快捷方式失败。" };
+  }
+  return {
+    ok: true,
+    shortcutPath: res.stdout || join(desktopDir || join(homeDir, "Desktop"), spec.fileName),
+    targetPath: spec.targetPath,
+    arguments: spec.arguments,
+  };
+}
+
+/**
  * createToolInstaller coordinates 3-tier desktop client installation (local
  * bundled offline packages -> domestic mirror `installers.json` -> official
  * upstream via Electron `net.fetch` with system-proxy support) plus manual
@@ -669,6 +905,21 @@ export function createToolInstaller({
 
   function emit(target, phase, line, extra = {}) {
     onProgress({ target, phase, line, timestamp: Date.now(), ...extra });
+  }
+
+  async function tryCreateDesktopShortcut(target) {
+    if (process.platform !== "win32") return;
+    try {
+      const res = await createDesktopShortcut(target);
+      if (res.ok && !res.skipped) {
+        emit(target, "installing", `已自动创建/更新桌面快捷方式：${res.shortcutPath}`, { percent: 100 });
+      } else if (!res.ok) {
+        emit(target, "installing", `桌面快捷方式未创建（不影响客户端使用）：${res.error}`, { percent: 100 });
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "未知错误";
+      emit(target, "installing", `桌面快捷方式未创建（不影响客户端使用）：${reason}`, { percent: 100 });
+    }
   }
 
   async function downloadFileWithProgress(
@@ -863,6 +1114,7 @@ Write-Output "MSIX 桌面包部署完成。"
         },
       );
       if (appxRes.ok) {
+        await tryCreateDesktopShortcut(target);
         emit(target, "completed", `${label}${version ? ` (v${version})` : ""} 安装完成！`, { percent: 100 });
         return { ok: true };
       }
@@ -888,6 +1140,7 @@ Write-Output "MSIX 桌面包部署完成。"
       return firstRes;
     }
 
+    await tryCreateDesktopShortcut(target);
     emit(target, "completed", `${label}${version ? ` (v${version})` : ""} 安装完成！`, { percent: 100 });
     return { ok: true };
   }
@@ -905,7 +1158,8 @@ Write-Output "MSIX 桌面包部署完成。"
     return [...new Set(urls.filter(Boolean))];
   }
 
-  async function installFromLocalFile(target, filePath) {
+  async function installFromLocalFile(rawTarget, filePath) {
+    const target = normalizeInstallerTarget(rawTarget);
     if (activeTask) {
       return { ok: false, error: `当前正在下载或安装 ${activeTask.target}，请等待完成后再试。` };
     }
@@ -932,7 +1186,8 @@ Write-Output "MSIX 桌面包部署完成。"
     }
   }
 
-  async function install(target) {
+  async function install(rawTarget) {
+    const target = normalizeInstallerTarget(rawTarget);
     if (activeTask) {
       return { ok: false, error: `当前正在下载或安装 ${activeTask.target}，请等待完成后再试。` };
     }
@@ -1030,6 +1285,7 @@ Write-Output "MSIX 桌面包部署完成。"
             "--accept-source-agreements",
           ]);
           if (storeInstall.ok) {
+            await tryCreateDesktopShortcut("codex");
             emit("codex", "completed", "OpenAI Codex 桌面客户端安装完成！", { percent: 100 });
             return { ok: true };
           }
@@ -1099,7 +1355,8 @@ Write-Output "MSIX 桌面包部署完成。"
     }
   }
 
-  async function launchTool(target) {
+  async function launchTool(rawTarget) {
+    const target = normalizeInstallerTarget(rawTarget);
     const detected = await detectRuntimeAndTools({ installerDirs: installerDirs ?? getDefaultBundledInstallerDirs() });
     const isWin = process.platform === "win32";
     const info = detected.tools[target];

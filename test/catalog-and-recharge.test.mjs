@@ -86,9 +86,22 @@ test("loadFullCatalog merges permitted groups, marketplace models, and exclusive
 
   const [codexGrp, claudeGrp, geminiGrp] = res.catalog.groups;
   assert.equal(modelMatchesClient(codexGrp.models[0], "codex"), true);
-  assert.equal(modelMatchesClient(codexGrp.models[0], "claude"), false);
-  assert.equal(modelMatchesClient(claudeGrp.models[0], "claude"), true);
-  assert.equal(modelMatchesClient(geminiGrp.models[0], "antigravity"), true);
+  assert.equal(modelMatchesClient(codexGrp.models[0], "claude-code"), false);
+  assert.equal(modelMatchesClient(codexGrp.models[0], "claude-desktop"), false);
+  assert.equal(modelMatchesClient(claudeGrp.models[0], "claude-code"), true);
+  assert.equal(modelMatchesClient(claudeGrp.models[0], "claude-desktop"), true);
+  assert.equal(modelMatchesClient(geminiGrp.models[0], "antigravity", { wireProtocol: "genai" }), true);
+  assert.equal(modelMatchesClient(geminiGrp.models[0], "antigravity", { wireProtocol: "openai" }), false);
+  assert.equal(
+    modelMatchesClient({ id: "deepseek-flash", protocols: ["anthropic_messages"] }, "claude-desktop"),
+    true,
+  );
+  assert.equal(
+    modelMatchesClient({ id: "deepseek-v4", protocols: ["openai_chat_completions"] }, "antigravity", {
+      wireProtocol: "openai",
+    }),
+    true,
+  );
 });
 
 test("resolveClientCredential prefers custom key, uses /desktop/client-keys, and falls back on 404", async () => {
@@ -160,12 +173,20 @@ test("createSettingsStore masks customApiKey across getPublic while preserving r
     const updated = await store.update({
       theme: "light",
       customApiKey: "sk-super-secret-value-9876",
+      toolSelections: {
+        claude: { groupId: 10, modelId: "claude-sonnet-4-6", opusModelId: "claude-opus-4-6" },
+        "claude-desktop": { groupId: 50, mode: "proxy", sonnetModelId: "deepseek-flash" },
+        antigravity: { groupId: 36, wireProtocol: "openai", modelId: "deepseek-v4", selectedModels: ["deepseek-v4"] },
+      },
     });
     assert.equal(updated.ok, true);
     assert.equal(updated.settings.hasCustomApiKey, true);
     assert.equal(updated.settings.customApiKey, "");
     assert.equal(updated.settings.customApiKeyMasked, "sk-sup••••9876");
     assert.equal(store.get().customApiKey, "sk-super-secret-value-9876");
+    assert.equal(updated.settings.toolSelections["claude-code"].modelId, "claude-sonnet-4-6");
+    assert.equal(updated.settings.toolSelections["claude-desktop"].mode, "proxy");
+    assert.equal(updated.settings.toolSelections.antigravity.wireProtocol, "openai");
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
