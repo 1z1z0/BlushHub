@@ -49,6 +49,10 @@ contextBridge.exposeInMainWorld("blushHub", {
   toggleClaudeDesktopProxy: (action) => ipcRenderer.invoke("blushhub:claude-desktop-proxy-toggle", action),
   onClaudeDesktopProxyChange: (handler) => subscribe("blushhub:claude-desktop-proxy-change", handler),
 
+  // GPT account top-up helpers (official session page & local pre-check)
+  openChatGptSessionPage: () => ipcRenderer.invoke("blushhub:open-chatgpt-session"),
+  inspectChatGptSession: (payload) => ipcRenderer.invoke("blushhub:inspect-chatgpt-session", payload),
+
   // Built-in balance recharge, QR / isolated payment window & redeem codes
   getRechargeInfo: () => ipcRenderer.invoke("blushhub:recharge-info"),
   createRechargeOrder: (payload) => ipcRenderer.invoke("blushhub:recharge-create-order", payload),

@@ -7,11 +7,12 @@
  * installations, writes & restores CLI/IDE configs, and manages built-in
  * balance recharge and redeem-code flows.
  */
-import { app, BrowserWindow, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
 import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
+import { CHATGPT_SESSION_URL, parseChatGptSessionJson } from "./chatgpt-session.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
 import { createClientConfigManager, normalizeClientId } from "./client-configs.mjs";
@@ -625,6 +626,22 @@ async function startBlushHub() {
     if (!url) return { ok: false, error: "未知的链接目标。" };
     await shell.openExternal(url);
     return { ok: true };
+  });
+
+  // GPT Account Top-up Local Session Pre-check IPC
+  handleTrusted("blushhub:open-chatgpt-session", async () => {
+    await shell.openExternal(CHATGPT_SESSION_URL);
+    return { ok: true };
+  });
+
+  handleTrusted("blushhub:inspect-chatgpt-session", async (payload) => {
+    const fromClipboard = Boolean(payload?.fromClipboard);
+    const rawText = fromClipboard
+      ? clipboard.readText()
+      : typeof payload?.rawText === "string"
+        ? payload.rawText
+        : "";
+    return parseChatGptSessionJson(rawText);
   });
 
   // Recharge & Redeem IPC

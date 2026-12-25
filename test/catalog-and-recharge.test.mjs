@@ -357,6 +357,7 @@ test("IPC channel parity, BlushNext UI assets, and strict CSP/security complianc
     "types/blushHub.ts",
     "components/AuthStage.tsx",
     "components/ToolsView.tsx",
+    "components/GptTopupView.tsx",
     "components/BillingView.tsx",
     "components/SettingsView.tsx",
     "components/ToastRegion.tsx",

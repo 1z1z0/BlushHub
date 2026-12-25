@@ -1,7 +1,7 @@
 export type ClientId = "codex" | "claude-code" | "claude-desktop" | "antigravity";
 export type InstallerTarget = "codex" | "claude" | "antigravity";
 export type ThemePreference = "dark" | "light" | "system";
-export type ActiveView = "tools" | "recharge" | "settings";
+export type ActiveView = "tools" | "gpt-topup" | "recharge" | "settings";
 export type CodexReasoningEffort = "" | "low" | "medium" | "high" | "xhigh";
 export type ClaudeDesktopMode = "auto" | "direct" | "proxy";
 export type AntigravityWireProtocol = "genai" | "openai";
@@ -382,6 +382,27 @@ export interface PaginatedResult<T> {
   pageSize?: number;
 }
 
+export interface ChatGptSessionInspection {
+  email: string | null;
+  name: string | null;
+  userId: string | null;
+  planType: "free" | "plus" | "pro" | "team" | "enterprise" | "unknown";
+  activeUntil: string | null;
+  expiresAt: string | null;
+  tokenPreview: string;
+  eligibleForPlus: boolean;
+  eligibleForPro: boolean;
+  normalizedJson: string;
+}
+
+export interface InspectChatGptSessionResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  email?: string | null;
+  session?: ChatGptSessionInspection;
+}
+
 export interface BasicActionResult {
   ok: boolean;
   error?: string;
@@ -423,6 +444,12 @@ export interface BlushHubBridge {
     action: "start" | "stop",
   ) => Promise<{ ok: boolean; error?: string; status?: ClaudeDesktopProxyStatus }>;
   onClaudeDesktopProxyChange: (handler: (status: ClaudeDesktopProxyStatus) => void) => () => void;
+
+  openChatGptSessionPage: () => Promise<BasicActionResult>;
+  inspectChatGptSession: (payload: {
+    fromClipboard?: boolean;
+    rawText?: string;
+  }) => Promise<InspectChatGptSessionResult>;
 
   getRechargeInfo: () => Promise<{
     ok: boolean;

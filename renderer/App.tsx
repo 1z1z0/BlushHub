@@ -5,6 +5,7 @@ import {
   Minus,
   Moon,
   Settings as SettingsIcon,
+  Sparkles,
   Square,
   Sun,
   Terminal,
@@ -14,6 +15,7 @@ import { BlushTheme, Brand, IconAction } from "./ui/Blush";
 import type { RechargePanelTab } from "./ui/RechargePanel";
 import { AuthStage } from "./components/AuthStage";
 import { BillingView } from "./components/BillingView";
+import { GptTopupView } from "./components/GptTopupView";
 import { SettingsView } from "./components/SettingsView";
 import { ToastRegion, type ToastItem } from "./components/ToastRegion";
 import {
@@ -779,6 +781,15 @@ export function App() {
                 <button
                   type="button"
                   className={s.navItem}
+                  aria-current={activeView === "gpt-topup" ? "page" : undefined}
+                  onClick={() => setActiveView("gpt-topup")}
+                >
+                  <Sparkles size={15} />
+                  <span>GPT 账号代充</span>
+                </button>
+                <button
+                  type="button"
+                  className={s.navItem}
                   aria-current={activeView === "recharge" ? "page" : undefined}
                   onClick={() => {
                     setBillingMounted(true);
@@ -851,6 +862,13 @@ export function App() {
                       setInstallDrawer((prev) => (installingTarget ? prev : { ...prev, visible: false }))
                     }
                     onToggleClaudeDesktopProxy={(action) => void handleToggleClaudeDesktopProxy(action)}
+                    onGotoRecharge={(tab) => openRechargeTab(tab)}
+                    onShowToast={showToast}
+                  />
+                )}
+                {activeView === "gpt-topup" && (
+                  <GptTopupView
+                    user={auth.user ?? null}
                     onGotoRecharge={(tab) => openRechargeTab(tab)}
                     onShowToast={showToast}
                   />
