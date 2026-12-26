@@ -868,8 +868,6 @@ export function App() {
                 )}
                 {activeView === "gpt-topup" && (
                   <GptTopupView
-                    user={auth.user ?? null}
-                    onGotoRecharge={(tab) => openRechargeTab(tab)}
                     onShowToast={showToast}
                   />
                 )}

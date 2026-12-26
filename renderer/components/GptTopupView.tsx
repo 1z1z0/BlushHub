@@ -1,13 +1,13 @@
-import { useMemo, useState } from "react";
-import { Button, SegmentedControl, TextField } from "@radix-ui/themes";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Button, TextField } from "@radix-ui/themes";
 import {
   CheckCircle2,
+  ClipboardCopy,
   ClipboardPaste,
   ExternalLink,
   KeyRound,
-  Mail,
   RefreshCw,
-  ShieldCheck,
+  ShoppingBag,
   Sparkles,
   Trash2,
   TriangleAlert,
@@ -15,72 +15,72 @@ import {
 import openaiIconUrl from "../ui/brand-icons/openai.svg";
 import {
   formatDateTime,
-  formatUsdBalance,
   type ChatGptSessionInspection,
+  type GptTopupConfig,
+  type GptTopupOrderRecord,
   type ToastInput,
-  type UserProfile,
 } from "../types/blushHub";
-import type { RechargePanelTab } from "../ui/RechargePanel";
 import s from "../App.module.css";
 
-type GptPlanId = "plus_1m" | "pro_1m" | "team_1m";
-type PaymentMode = "qrcode" | "balance" | "cdk";
-
-interface GptPlanSpec {
-  id: GptPlanId;
-  title: string;
-  officialTag: string;
-  priceDisplay: string;
-  unitDisplay: string;
-  badgeText: string;
-  credentialMode: "session" | "email";
-  features: readonly string[];
-}
-
-const GPT_PLANS: readonly GptPlanSpec[] = [
-  {
-    id: "plus_1m",
-    title: "ChatGPT Plus 直充",
-    officialTag: "官方 $20/月档",
-    priceDisplay: "Plus 月卡",
-    unitDisplay: "原号免密直充 · 30 天",
-    badgeText: "热门首选",
-    credentialMode: "session",
-    features: [
-      "免账号密码，完整保留原号聊天记录与自定义指令",
-      "解锁 GPT-5 / o3 高阶推理模型及 Codex 桌面端配额",
-      "要求待充账号当前为 Free 未订阅状态（不可叠加续期）",
-    ],
-  },
-  {
-    id: "pro_1m",
-    title: "ChatGPT Pro 直充",
-    officialTag: "官方 $200/月档",
-    priceDisplay: "Pro 月卡",
-    unitDisplay: "旗舰重度算力 · 30 天",
-    badgeText: "无限推理",
-    credentialMode: "session",
-    features: [
-      "解锁 Pro 专属最高推理强度、Deep Research 与高并发上限",
-      "Codex 桌面与云端编程智能体超大额度支持",
-      "原号免密直充，临时会话凭证履约后立即销毁",
-    ],
-  },
-  {
-    id: "team_1m",
-    title: "ChatGPT Team 席位",
-    officialTag: "官方工作区直邀",
-    priceDisplay: "Team 月卡",
-    unitDisplay: "仅需邮箱 · 免 Session",
-    badgeText: "零绑卡风控",
-    credentialMode: "email",
-    features: [
-      "仅需填写 ChatGPT 注册邮箱，自动发送官方入团邀请函",
-      "个人主账号零支付绑卡风控，随时可在左上角切换空间",
-      "独立工作区对话隔离，默认不参与官方模型训练",
-    ],
-  },
-];
+const FALLBACK_CONFIG: GptTopupConfig = {
+  schemaVersion: 1,
+  providerName: "UpGPTs 24h 免密自动直充",
+  buyUrl: "https://www.qfcc99.com/shop/jackma",
+  redeemUrl: "https://upgpts.com/recharge/",
+  supportUrl: "https://upgpts.com/consult/",
+  notice:
+    "支持微信支付与支付宝自动发卡；先在下方完成待充账号免密预检，购卡后填入卡密即可一键唤起自动充值台开通（全程约 1~3 分钟）。",
+  plans: [
+    {
+      id: "plus_1m",
+      title: "ChatGPT Plus 直充",
+      officialTag: "官方 $20/月标准档",
+      priceLabel: "¥165",
+      unitLabel: "/ 月 · 全地区通用直充",
+      badgeText: "主推爆款",
+      targetTier: "plus",
+      buyUrl: "https://www.qfcc99.com/shop/jackma",
+      redeemUrl: "https://upgpts.com/recharge/",
+      features: [
+        "美区官方标准渠道免密直充，不限新老 Free 账号，保留全部历史对话",
+        "解锁 GPT-5 / o3 高阶推理模型及 Codex 桌面端完整配额",
+        "支持微信 / 支付宝扫码自动发卡，24 小时全自动 1~3 分钟到账",
+      ],
+    },
+    {
+      id: "pro_100_1m",
+      title: "ChatGPT Pro 100",
+      officialTag: "官方 $100 档 · 5x 配额",
+      priceLabel: "¥790",
+      unitLabel: "/ 月 · 高频研发算力",
+      badgeText: "5 倍额度",
+      targetTier: "pro",
+      buyUrl: "https://upgpts.com/services/chatgpt/pro",
+      redeemUrl: "https://upgpts.com/recharge/",
+      features: [
+        "约为 Plus 套餐 5 倍的高阶模型与 Codex 编程智能体调用配额",
+        "支持 Free 账号或已到期账号原号免密升级",
+        "自动核销开通，临时 Session 凭证用完即焚",
+      ],
+    },
+    {
+      id: "pro_200_1m",
+      title: "ChatGPT Pro 200",
+      officialTag: "官方 $200/月满血档",
+      priceLabel: "¥1490",
+      unitLabel: "/ 月 · 旗舰无限推理",
+      badgeText: "10 倍满血",
+      targetTier: "pro",
+      buyUrl: "https://upgpts.com/services/chatgpt/pro",
+      redeemUrl: "https://upgpts.com/recharge/",
+      features: [
+        "解锁 Pro 最高推理强度、Deep Research 与 Codex 超高并发配额",
+        "面向重度全栈开发与高算力科研场景的满血个人订阅",
+        "原号免密直充，支持随时在本页核验官方到账状态",
+      ],
+    },
+  ],
+};
 
 const PLAN_TYPE_LABELS: Record<ChatGptSessionInspection["planType"], string> = {
   free: "Free（免费版）",
@@ -91,17 +91,15 @@ const PLAN_TYPE_LABELS: Record<ChatGptSessionInspection["planType"], string> = {
   unknown: "已登录账号",
 };
 
-const EMAIL_CHECK_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-
 interface GptTopupViewProps {
-  user: UserProfile | null;
-  onGotoRecharge: (tab: RechargePanelTab) => void;
   onShowToast: (toast: ToastInput) => void;
 }
 
-export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupViewProps) {
-  const [selectedPlanId, setSelectedPlanId] = useState<GptPlanId>("plus_1m");
-  const [paymentMode, setPaymentMode] = useState<PaymentMode>("qrcode");
+export function GptTopupView({ onShowToast }: GptTopupViewProps) {
+  const [config, setConfig] = useState<GptTopupConfig>(FALLBACK_CONFIG);
+  const [orders, setOrders] = useState<GptTopupOrderRecord[]>([]);
+  const [selectedPlanId, setSelectedPlanId] = useState<string>("plus_1m");
+  const [loadingConfig, setLoadingConfig] = useState(false);
 
   const [sessionInfo, setSessionInfo] = useState<ChatGptSessionInspection | null>(null);
   const [sessionError, setSessionError] = useState("");
@@ -109,51 +107,67 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
   const [manualSessionText, setManualSessionText] = useState("");
   const [inspectingSession, setInspectingSession] = useState(false);
 
-  const [teamEmail, setTeamEmail] = useState(user?.email ?? "");
   const [cdkCode, setCdkCode] = useState("");
-  const [submitNotice, setSubmitNotice] = useState("");
+  const [openingBuy, setOpeningBuy] = useState(false);
+  const [startingRedeem, setStartingRedeem] = useState(false);
+  const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
+
+  const loadTopupState = useCallback(
+    async (refresh = false) => {
+      if (refresh) setLoadingConfig(true);
+      try {
+        const res = await window.blushHub.getGptTopupState({ refresh });
+        if (res?.ok) {
+          if (res.config) {
+            setConfig(res.config);
+            setSelectedPlanId((prev) =>
+              res.config!.plans.some((p) => p.id === prev) ? prev : (res.config!.plans[0]?.id ?? "plus_1m"),
+            );
+          }
+          if (Array.isArray(res.orders)) {
+            setOrders(res.orders);
+          }
+          if (refresh) {
+            onShowToast({ message: "代充套餐与通道配置已同步。", duration: 2_200 });
+          }
+        }
+      } finally {
+        if (refresh) setLoadingConfig(false);
+      }
+    },
+    [onShowToast],
+  );
+
+  useEffect(() => {
+    void loadTopupState(false);
+  }, [loadTopupState]);
 
   const activePlan = useMemo(
-    () => GPT_PLANS.find((item) => item.id === selectedPlanId) ?? GPT_PLANS[0],
-    [selectedPlanId],
+    () => config.plans.find((item) => item.id === selectedPlanId) ?? config.plans[0] ?? FALLBACK_CONFIG.plans[0],
+    [config.plans, selectedPlanId],
   );
 
   const eligibility = useMemo(() => {
-    if (activePlan.credentialMode === "email") {
-      const cleanEmail = teamEmail.trim();
-      if (!cleanEmail) {
-        return { ready: false, warning: "", summary: "请输入接收官方 Team 邀请邮件的 ChatGPT 账号邮箱。" };
-      }
-      if (!EMAIL_CHECK_RE.test(cleanEmail)) {
-        return { ready: false, warning: "邮箱格式不正确，请核对后重新输入。", summary: "" };
-      }
-      return {
-        ready: true,
-        warning: "",
-        summary: `将向 ${cleanEmail} 发送官方 ChatGPT Team 工作区邀请邮件。`,
-      };
-    }
-
     if (!sessionInfo) {
       return {
         ready: false,
         warning: sessionError,
-        summary: "尚未识别待充 ChatGPT 账号，请先打开官方会话页并点击「从剪贴板一键识别」。",
+        summary: "请先完成待充账号免密预检，系统将自动核查账号是否处于可充值的未订阅状态。",
       };
     }
 
-    if (selectedPlanId === "plus_1m" && !sessionInfo.eligibleForPlus) {
+    if (activePlan.targetTier === "plus" && !sessionInfo.eligibleForPlus) {
       return {
         ready: false,
-        warning: `检测到该账号（${sessionInfo.email || "当前账号"}）正处于 ${PLAN_TYPE_LABELS[sessionInfo.planType]} 有效期内，OpenAI 官方不支持未到期叠加续费 Plus，请等订阅到期后再充或改选 Team / Pro。`,
+        warning: `检测到账号（${sessionInfo.email || "当前账号"}）正处于 ${PLAN_TYPE_LABELS[sessionInfo.planType]} 有效期内，OpenAI 官方不支持未到期叠加购买 Plus，请等当前订阅过期后再购卡，或改选升级 Pro。`,
         summary: "",
       };
     }
 
-    if (selectedPlanId === "pro_1m" && !sessionInfo.eligibleForPro) {
+    if (activePlan.targetTier === "pro" && !sessionInfo.eligibleForPro) {
       return {
         ready: false,
-        warning: `检测到该账号（${sessionInfo.email || "当前账号"}）已是活跃 Pro 订阅状态，无需重复充值。`,
+        warning: `检测到账号（${sessionInfo.email || "当前账号"}）已是活跃 Pro 订阅状态，无需重复充值。`,
         summary: "",
       };
     }
@@ -161,9 +175,9 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
     return {
       ready: true,
       warning: "",
-      summary: `已通过充值资格预检：${sessionInfo.email || sessionInfo.userId || "已识别账号"}（当前状态：${PLAN_TYPE_LABELS[sessionInfo.planType]}）`,
+      summary: `已就绪：${sessionInfo.email || sessionInfo.userId || "已识别账号"}（当前 ${PLAN_TYPE_LABELS[sessionInfo.planType]}，可安全充值 ${activePlan.title}）`,
     };
-  }, [activePlan.credentialMode, selectedPlanId, sessionError, sessionInfo, teamEmail]);
+  }, [activePlan.targetTier, activePlan.title, sessionError, sessionInfo]);
 
   async function handleOpenSessionPage() {
     const res = await window.blushHub.openChatGptSessionPage();
@@ -179,7 +193,6 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
 
   async function handleReadFromClipboard() {
     setInspectingSession(true);
-    setSubmitNotice("");
     try {
       const res = await window.blushHub.inspectChatGptSession({ fromClipboard: true });
       if (!res?.ok || !res.session) {
@@ -196,8 +209,8 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
       setSessionError("");
       setManualSessionText(res.session.normalizedJson);
       onShowToast({
-        heading: "ChatGPT 账号识别成功",
-        message: `已识别账号 ${res.session.email || res.session.userId || ""}（${PLAN_TYPE_LABELS[res.session.planType]}）。`,
+        heading: "ChatGPT 账号预检通过",
+        message: `已识别 ${res.session.email || res.session.userId || ""}（${PLAN_TYPE_LABELS[res.session.planType]}）。`,
         tone: "success",
       });
     } finally {
@@ -207,7 +220,6 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
 
   async function handleParseManualText() {
     setInspectingSession(true);
-    setSubmitNotice("");
     try {
       const res = await window.blushHub.inspectChatGptSession({ rawText: manualSessionText });
       if (!res?.ok || !res.session) {
@@ -225,7 +237,7 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
       setShowManualEditor(false);
       onShowToast({
         heading: "Session 校验通过",
-        message: `已识别账号 ${res.session.email || res.session.userId || ""}。`,
+        message: `已识别 ${res.session.email || res.session.userId || ""}。`,
         tone: "success",
       });
     } finally {
@@ -233,42 +245,164 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
     }
   }
 
-  function handleClearSession() {
-    setSessionInfo(null);
-    setSessionError("");
-    setManualSessionText("");
-    setSubmitNotice("");
+  async function handleCopyText(text: string, label: string) {
+    if (!text.trim()) {
+      onShowToast({ message: `当前没有可复制的${label}。`, tone: "error" });
+      return;
+    }
+    const res = await window.blushHub.writeClipboardText(text);
+    if (!res?.ok) {
+      onShowToast({ message: res?.error || "写入剪贴板失败。", tone: "error" });
+      return;
+    }
+    onShowToast({ message: `已复制${label}到剪贴板，可直接在激活窗口按 Ctrl+V 粘贴。`, tone: "success", duration: 2_600 });
   }
 
-  function handleSubmitOrder() {
-    if (!eligibility.ready) {
+  async function handlePasteCdkFromClipboard() {
+    const res = await window.blushHub.readClipboardText();
+    const raw = (res?.text || "").trim();
+    if (!raw) {
+      onShowToast({ message: "剪贴板为空，请先复制购买到的代充卡密。", tone: "error" });
+      return;
+    }
+    if (raw.startsWith("{") && raw.includes("accessToken")) {
       onShowToast({
-        heading: "请先完成待充账号核验",
-        message: eligibility.warning || eligibility.summary || "请先校验待充 ChatGPT 账号。",
+        heading: "剪贴板中是 Session JSON",
+        message: "请将购买到的卡密兑换码（如 16 位字母数字码）粘贴到卡密输入框。",
         tone: "error",
       });
       return;
     }
-    if (paymentMode === "cdk" && !cdkCode.trim()) {
+    setCdkCode(raw.slice(0, 128));
+    onShowToast({ message: "已从剪贴板填入卡密。", duration: 2_000 });
+  }
+
+  async function handleOpenBuyWindow(external = false) {
+    if (sessionInfo && !eligibility.ready) {
       onShowToast({
-        heading: "请输入代充卡密",
-        message: "选择卡密核销模式时，请填写有效的代充专属 CDK 兑换码。",
+        heading: "当前待充账号存在订阅冲突",
+        message: eligibility.warning || "请先更换为已到期的 Free 账号后再购卡，避免卡密无法核销。",
+        tone: "error",
+      });
+      return;
+    }
+    setOpeningBuy(true);
+    try {
+      const res = await window.blushHub.openGptTopupBuy({
+        planId: activePlan.id,
+        external,
+      });
+      if (!res?.ok) {
+        onShowToast({ heading: "无法打开购卡页", message: res?.error || "请稍后重试。", tone: "error" });
+        return;
+      }
+      onShowToast({
+        heading: external ? "已在浏览器打开购卡页" : "已打开内置微信 / 支付宝购卡窗口",
+        message: "付款成功后复制自动发放的卡密（CDK），回到本页第 3 步填入即可一键激活开通。",
+      });
+    } finally {
+      setOpeningBuy(false);
+    }
+  }
+
+  async function handleStartActivation(external = false) {
+    const cleanCdk = cdkCode.trim();
+    if (!cleanCdk && !sessionInfo) {
+      onShowToast({
+        heading: "请先识别待充账号或填入卡密",
+        message: "建议先完成第 2 步账号预检并填入购买到的卡密，以便自动复制凭证并记录订单。",
+        tone: "error",
+      });
+      return;
+    }
+    if (sessionInfo && !eligibility.ready) {
+      onShowToast({
+        heading: "账号订阅冲突拦截",
+        message: eligibility.warning,
         tone: "error",
       });
       return;
     }
 
-    const targetAccount =
-      activePlan.credentialMode === "email"
-        ? teamEmail.trim()
-        : sessionInfo?.email || sessionInfo?.userId || "当前已识别账号";
+    setStartingRedeem(true);
+    try {
+      // Pre-copy CDK first if available (Step 1 of activation portal asks for CDK!), else pre-copy Session JSON
+      if (cleanCdk) {
+        await window.blushHub.writeClipboardText(cleanCdk);
+      } else if (sessionInfo?.normalizedJson) {
+        await window.blushHub.writeClipboardText(sessionInfo.normalizedJson);
+      }
 
-    const msg = `账号预检已通过（${targetAccount} · ${activePlan.title}）。上游自动履约接口配置上线后即可在此直接拉起自动代充。`;
-    setSubmitNotice(msg);
-    onShowToast({
-      heading: "代充履约通道准备接入中",
-      message: msg,
-    });
+      const res = await window.blushHub.startGptTopupRedeem({
+        planId: activePlan.id,
+        cdk: cleanCdk,
+        rawSessionJson: sessionInfo?.normalizedJson || "",
+        external,
+        recordOrder: Boolean(cleanCdk || sessionInfo),
+      });
+
+      if (!res?.ok) {
+        onShowToast({ heading: "启动充值激活台未完成", message: res?.error || "请重试。", tone: "error" });
+        return;
+      }
+      if (Array.isArray(res.orders)) setOrders(res.orders);
+
+      onShowToast({
+        heading: external ? "已在浏览器打开自动充值激活台" : "已唤起内置自动充值激活台",
+        message: cleanCdk
+          ? "已自动帮您复制「卡密」到剪贴板：在窗口第 1 步按 Ctrl+V 验证卡密后，点下方「复制 Session 凭证」粘贴到第 2 步即可自动开通！"
+          : "在激活窗口依次粘贴您的卡密与 Session 凭证即可在 1~3 分钟内全自动完成升级。",
+        tone: "success",
+        duration: 6_500,
+      });
+    } finally {
+      setStartingRedeem(false);
+    }
+  }
+
+  async function handleVerifyOrder(orderId: string) {
+    setVerifyingOrderId(orderId);
+    try {
+      const res = await window.blushHub.updateGptTopupOrder({
+        orderId,
+        action: "verify_session",
+      });
+      if (Array.isArray(res?.orders)) setOrders(res.orders);
+      if (!res?.ok) {
+        onShowToast({
+          heading: res?.notYetActive ? "官方订阅状态同步中" : "无法从剪贴板核验",
+          message:
+            res?.error ||
+            "请先在浏览器刷新 chatgpt.com/api/auth/session 并全选复制后，再点击核验到账。",
+          tone: res?.notYetActive ? "info" : "error",
+        });
+        return;
+      }
+      // Wipe temporary session from renderer memory once verified upgraded!
+      setSessionInfo(null);
+      setManualSessionText("");
+      setCdkCode("");
+      onShowToast({
+        heading: `已核验到账（${(res.verifiedPlan || "PLUS").toUpperCase()} 生效中）`,
+        message: "恭喜！您的 ChatGPT 官方订阅已激活生效，本机内存中的临时会话凭证已自动清除。",
+        tone: "success",
+      });
+    } finally {
+      setVerifyingOrderId(null);
+    }
+  }
+
+  async function handleOrderAction(orderId: string, action: "complete" | "delete") {
+    const res = await window.blushHub.updateGptTopupOrder({ orderId, action });
+    if (res?.ok && Array.isArray(res.orders)) {
+      setOrders(res.orders);
+      if (action === "complete") {
+        setSessionInfo(null);
+        setManualSessionText("");
+        setCdkCode("");
+        onShowToast({ message: "已标记订单完成并清理本机临时会话凭证。", tone: "success" });
+      }
+    }
   }
 
   return (
@@ -278,26 +412,33 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
         <div>
           <h1 className={s.pageTitle}>GPT 账号代充</h1>
           <p className={s.pageSubtitle}>
-            免账号密码自助升级 ChatGPT 官方订阅，内置账号资格预检防误充，临时会话凭证履约后自动销毁。
+            24 小时免账号密码自助升级 ChatGPT Plus / Pro，支持微信与支付宝自动发卡、本地防误充预检及内置一键核销。
           </p>
         </div>
         <div className={s.rowControls}>
           <span className={s.statusChip}>
             <span className={s.statusDot} data-tone="ok" />
-            <span>账户余额 {formatUsdBalance(user?.balance)}</span>
+            <span>{config.providerName}</span>
           </span>
-          <Button type="button" variant="soft" color="gray" onClick={() => onGotoRecharge("recharge")}>
-            充值账户余额
+          <Button
+            type="button"
+            variant="soft"
+            color="gray"
+            disabled={loadingConfig}
+            onClick={() => void loadTopupState(true)}
+          >
+            <RefreshCw size={14} />
+            刷新通道
           </Button>
         </div>
       </div>
 
       {/* Section 1: Plan Tier Selection */}
       <div className={s.sectionBlock}>
-        <h2 className={s.sectionHeading}>1. 选择代充方案</h2>
+        <h2 className={s.sectionHeading}>1. 选择代充套餐</h2>
         <div className={s.planGrid} role="radiogroup" aria-label="GPT 代充套餐">
-          {GPT_PLANS.map((plan) => {
-            const selected = plan.id === selectedPlanId;
+          {config.plans.map((plan) => {
+            const selected = plan.id === activePlan.id;
             return (
               <button
                 key={plan.id}
@@ -306,10 +447,7 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
                 aria-checked={selected}
                 className={s.planCard}
                 data-selected={selected ? "true" : "false"}
-                onClick={() => {
-                  setSelectedPlanId(plan.id);
-                  setSubmitNotice("");
-                }}
+                onClick={() => setSelectedPlanId(plan.id)}
               >
                 <div className={s.planCardTop}>
                   <span className={s.planCardBrand}>
@@ -326,11 +464,11 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
                 </div>
 
                 <div className={s.planPriceLine}>
-                  <span className={s.planPriceMain}>{plan.priceDisplay}</span>
-                  <span className={s.planPriceSub}>{plan.officialTag}</span>
+                  <span className={s.planPriceMain}>{plan.priceLabel}</span>
+                  <span className={s.planPriceSub}>{plan.unitLabel}</span>
                 </div>
 
-                <span className={s.rowDesc}>{plan.unitDisplay}</span>
+                {plan.officialTag && <span className={s.rowDesc}>{plan.officialTag}</span>}
 
                 <ul className={s.planFeatureList}>
                   {plan.features.map((feat) => (
@@ -346,233 +484,80 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
         </div>
       </div>
 
-      {/* Section 2: Target ChatGPT Account Verification */}
+      {/* Section 2: Target ChatGPT Account Pre-check */}
       <div className={s.sectionBlock}>
-        <h2 className={s.sectionHeading}>
-          {activePlan.credentialMode === "email"
-            ? "2. 填写接收邀请的 ChatGPT 邮箱"
-            : "2. 识别待充 ChatGPT 账号（免密码预检）"}
-        </h2>
-
-        {activePlan.credentialMode === "email" ? (
-          <div className={s.group}>
-            <div className={s.groupRow}>
-              <div className={s.rowCopy}>
-                <div className={s.rowTitleLine}>
-                  <Mail size={15} />
-                  <span className={s.rowTitle}>ChatGPT 账号注册邮箱</span>
-                </div>
-                <span className={s.rowDesc}>
-                  无需提供密码或 Session JSON，系统将直接向该邮箱发送官方 ChatGPT Team 工作区加入邀请。
-                </span>
+        <h2 className={s.sectionHeading}>2. 待充 ChatGPT 账号免密预检（推荐购卡前先核验）</h2>
+        <div className={s.group}>
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <div className={s.rowTitleLine}>
+                <span className={s.stepBadge}>1</span>
+                <span className={s.rowTitle}>打开官方会话页并一键识别账号状态</span>
               </div>
-              <div className={s.rowControls}>
-                <TextField.Root
-                  className={s.inputFixed}
-                  type="email"
-                  placeholder="name@example.com"
-                  aria-label="ChatGPT 账号注册邮箱"
-                  value={teamEmail}
-                  onChange={(event) => {
-                    setTeamEmail(event.target.value);
-                    setSubmitNotice("");
-                  }}
-                />
-              </div>
-            </div>
-            <div className={s.groupRow}>
               <span className={s.rowDesc}>
-                {eligibility.warning || eligibility.summary}
+                点击打开 <code className={s.codeBadge}>chatgpt.com/api/auth/session</code>，全选复制（Ctrl+A → Ctrl+C）后点「从剪贴板一键识别」。
               </span>
             </div>
+            <div className={s.rowControls}>
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                onClick={() => void handleOpenSessionPage()}
+              >
+                <ExternalLink size={14} />
+                打开 ChatGPT 会话页
+              </Button>
+              <Button
+                type="button"
+                disabled={inspectingSession}
+                onClick={() => void handleReadFromClipboard()}
+              >
+                {inspectingSession ? <RefreshCw size={14} /> : <ClipboardPaste size={14} />}
+                从剪贴板一键识别
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                color="gray"
+                onClick={() => setShowManualEditor((v) => !v)}
+              >
+                {showManualEditor ? "收起手动输入" : "手动粘贴 JSON"}
+              </Button>
+            </div>
           </div>
-        ) : (
-          <div className={s.group}>
-            {/* Step 1 & Step 2 Action Row */}
-            <div className={s.groupRow}>
-              <div className={s.rowCopy}>
-                <div className={s.rowTitleLine}>
-                  <span className={s.stepBadge}>1</span>
-                  <span className={s.rowTitle}>获取官方临时会话并一键识别</span>
-                </div>
-                <span className={s.rowDesc}>
-                  点击右侧打开 <code className={s.codeBadge}>chatgpt.com/api/auth/session</code>，全选复制（Ctrl+A → Ctrl+C）后点「从剪贴板一键识别」。
-                </span>
-              </div>
+
+          {showManualEditor && (
+            <div className={`${s.groupRow} ${s.groupRowStack}`}>
+              <label className={s.fieldLabel} htmlFor="manualChatGptSessionInput">
+                粘贴 https://chatgpt.com/api/auth/session 页面完整 JSON 内容：
+              </label>
+              <textarea
+                id="manualChatGptSessionInput"
+                className={s.sessionTextarea}
+                placeholder='{"user":{"id":"user-...","email":"you@example.com"},"expires":"...","accessToken":"eyJ..."}'
+                value={manualSessionText}
+                onChange={(event) => setManualSessionText(event.target.value)}
+              />
               <div className={s.rowControls}>
                 <Button
                   type="button"
                   variant="soft"
-                  color="gray"
-                  onClick={() => void handleOpenSessionPage()}
+                  disabled={inspectingSession || !manualSessionText.trim()}
+                  onClick={() => void handleParseManualText()}
                 >
-                  <ExternalLink size={14} />
-                  打开 ChatGPT 会话页
+                  校验粘贴内容
                 </Button>
-                <Button
-                  type="button"
-                  disabled={inspectingSession}
-                  onClick={() => void handleReadFromClipboard()}
-                >
-                  {inspectingSession ? <RefreshCw size={14} /> : <ClipboardPaste size={14} />}
-                  从剪贴板一键识别
-                </Button>
-                <Button
-                  type="button"
-                  variant="ghost"
-                  color="gray"
-                  onClick={() => setShowManualEditor((v) => !v)}
-                >
-                  {showManualEditor ? "收起手动粘贴" : "手动粘贴 JSON"}
-                </Button>
-              </div>
-            </div>
-
-            {/* Optional Manual Textarea */}
-            {showManualEditor && (
-              <div className={`${s.groupRow} ${s.groupRowStack}`}>
-                <label className={s.fieldLabel} htmlFor="manualChatGptSessionInput">
-                  粘贴 https://chatgpt.com/api/auth/session 页面完整 JSON 内容：
-                </label>
-                <textarea
-                  id="manualChatGptSessionInput"
-                  className={s.sessionTextarea}
-                  placeholder='{"user":{"id":"user-...","email":"you@example.com"},"expires":"...","accessToken":"eyJ..."}'
-                  value={manualSessionText}
-                  onChange={(event) => setManualSessionText(event.target.value)}
-                />
-                <div className={s.rowControls}>
-                  <Button
-                    type="button"
-                    variant="soft"
-                    disabled={inspectingSession || !manualSessionText.trim()}
-                    onClick={() => void handleParseManualText()}
-                  >
-                    校验粘贴内容
-                  </Button>
-                  {manualSessionText && (
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      color="gray"
-                      onClick={() => setManualSessionText("")}
-                    >
-                      清空输入框
-                    </Button>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* Account Pre-check Status Row */}
-            <div className={s.groupRow}>
-              <div className={s.rowCopy}>
-                <div className={s.rowTitleLine}>
-                  <span className={s.stepBadge}>2</span>
-                  <span className={s.rowTitle}>本地资格预检结果</span>
-                  {sessionInfo ? (
-                    <span className={s.statusChip}>
-                      <span
-                        className={s.statusDot}
-                        data-tone={eligibility.ready ? "ok" : "warn"}
-                      />
-                      <span>{eligibility.ready ? "可正常代充" : "存在订阅冲突"}</span>
-                    </span>
-                  ) : (
-                    <span className={s.statusChip}>
-                      <span className={s.statusDot} />
-                      <span>待识别</span>
-                    </span>
-                  )}
-                </div>
-
-                {sessionInfo ? (
-                  <span className={s.rowDesc}>
-                    账号：<strong>{sessionInfo.email || sessionInfo.userId || "已授权用户"}</strong>
-                    {sessionInfo.name ? `（${sessionInfo.name}）` : ""}
-                    {" · "}当前状态：<strong>{PLAN_TYPE_LABELS[sessionInfo.planType]}</strong>
-                    {sessionInfo.expiresAt ? ` · 凭证有效至 ${formatDateTime(sessionInfo.expiresAt)}` : ""}
-                    {" · "}令牌摘要：<code className={s.codeBadge}>{sessionInfo.tokenPreview}</code>
-                  </span>
-                ) : (
-                  <span className={s.rowDesc}>
-                    {sessionError || "所有预检均在本机内存完成，在您点击提交订单前不会向服务器发送任何会话数据。"}
-                  </span>
-                )}
-
-                {eligibility.warning && sessionInfo && (
-                  <span className={s.rowDesc}>
-                    <TriangleAlert size={13} /> {eligibility.warning}
-                  </span>
-                )}
-              </div>
-
-              {sessionInfo && (
-                <div className={s.rowControls}>
+                {manualSessionText && (
                   <Button
                     type="button"
                     variant="ghost"
                     color="gray"
-                    onClick={handleClearSession}
+                    onClick={() => setManualSessionText("")}
                   >
-                    <Trash2 size={14} />
-                    清除凭证
+                    清空输入框
                   </Button>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* Section 3: Payment Mode & Submit */}
-      <div className={s.sectionBlock}>
-        <h2 className={s.sectionHeading}>3. 结算方式与提交代充</h2>
-        <div className={s.group}>
-          <div className={s.groupRow}>
-            <div className={s.rowCopy}>
-              <span className={s.rowTitle}>选择支付或核销方式</span>
-              <span className={s.rowDesc}>
-                支持微信 / 支付宝扫码直付、使用当前 BlushAPI 账户余额抵扣，或输入代充专属卡密（CDK）直接核销。
-              </span>
-            </div>
-            <SegmentedControl.Root
-              aria-label="代充结算方式"
-              radius="full"
-              value={paymentMode}
-              onValueChange={(val) => {
-                if (val === "qrcode" || val === "balance" || val === "cdk") {
-                  setPaymentMode(val);
-                  setSubmitNotice("");
-                }
-              }}
-            >
-              <SegmentedControl.Item value="qrcode">扫码支付</SegmentedControl.Item>
-              <SegmentedControl.Item value="balance">余额抵扣</SegmentedControl.Item>
-              <SegmentedControl.Item value="cdk">卡密核销</SegmentedControl.Item>
-            </SegmentedControl.Root>
-          </div>
-
-          {paymentMode === "cdk" && (
-            <div className={s.groupRow}>
-              <div className={s.rowCopy}>
-                <div className={s.rowTitleLine}>
-                  <KeyRound size={15} />
-                  <span className={s.rowTitle}>代充专属卡密（CDK）</span>
-                </div>
-                <span className={s.rowDesc}>输入购买或获赠的 GPT 代充卡密，核销成功后将自动提交升级任务。</span>
-              </div>
-              <div className={s.rowControls}>
-                <TextField.Root
-                  className={s.inputFixed}
-                  placeholder="BLUSH-GPT-XXXX-XXXX"
-                  aria-label="代充专属卡密"
-                  value={cdkCode}
-                  onChange={(event) => {
-                    setCdkCode(event.target.value);
-                    setSubmitNotice("");
-                  }}
-                />
+                )}
               </div>
             </div>
           )}
@@ -580,20 +565,191 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
           <div className={s.groupRow}>
             <div className={s.rowCopy}>
               <div className={s.rowTitleLine}>
-                <ShieldCheck size={15} />
-                <span className={s.rowTitle}>已选：{activePlan.title}</span>
-                <span className={s.statusChip}>{activePlan.officialTag}</span>
+                <span className={s.stepBadge}>2</span>
+                <span className={s.rowTitle}>本地资格预检结果</span>
+                {sessionInfo ? (
+                  <span className={s.statusChip}>
+                    <span
+                      className={s.statusDot}
+                      data-tone={eligibility.ready ? "ok" : "warn"}
+                    />
+                    <span>{eligibility.ready ? "符合充值条件" : "订阅未到期拦截"}</span>
+                  </span>
+                ) : (
+                  <span className={s.statusChip}>
+                    <span className={s.statusDot} />
+                    <span>待识别</span>
+                  </span>
+                )}
+              </div>
+
+              {sessionInfo ? (
+                <span className={s.rowDesc}>
+                  待充账号：<strong>{sessionInfo.email || sessionInfo.userId || "已授权用户"}</strong>
+                  {sessionInfo.name ? `（${sessionInfo.name}）` : ""}
+                  {" · "}当前状态：<strong>{PLAN_TYPE_LABELS[sessionInfo.planType]}</strong>
+                  {sessionInfo.expiresAt ? ` · 会话有效至 ${formatDateTime(sessionInfo.expiresAt)}` : ""}
+                  {" · "}令牌摘要：<code className={s.codeBadge}>{sessionInfo.tokenPreview}</code>
+                </span>
+              ) : (
+                <span className={s.rowDesc}>
+                  {sessionError || "本机内存级解析，提前拦截已开通 Plus 未到期等冲突情况，避免买完卡密无法核销。"}
+                </span>
+              )}
+
+              {eligibility.warning && sessionInfo && (
+                <span className={s.rowDesc}>
+                  <TriangleAlert size={13} /> {eligibility.warning}
+                </span>
+              )}
+            </div>
+
+            {sessionInfo && (
+              <div className={s.rowControls}>
+                <Button
+                  type="button"
+                  variant="soft"
+                  color="gray"
+                  onClick={() => void handleCopyText(sessionInfo.normalizedJson, "Session JSON 凭证")}
+                >
+                  <ClipboardCopy size={14} />
+                  复制 Session 凭证
+                </Button>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  color="gray"
+                  onClick={() => {
+                    setSessionInfo(null);
+                    setSessionError("");
+                    setManualSessionText("");
+                  }}
+                >
+                  <Trash2 size={14} />
+                  清除
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Section 3: Live Purchase & Automated Activation */}
+      <div className={s.sectionBlock}>
+        <h2 className={s.sectionHeading}>3. 微信 / 支付宝购卡与一键自动充值开通</h2>
+        <div className={s.group}>
+          {/* Row A: Buy CDK */}
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <div className={s.rowTitleLine}>
+                <span className={s.stepBadge}>A</span>
+                <span className={s.rowTitle}>
+                  购买「{activePlan.title}」代充卡密（{activePlan.priceLabel}）
+                </span>
               </div>
               <span className={s.rowDesc}>
-                {eligibility.ready
-                  ? eligibility.summary
-                  : "完成上方第 2 步待充账号校验后即可发起自动代充。"}
+                还没有卡密？点击右侧直接在客户端内置收银窗使用微信支付或支付宝购卡，付款后即刻自动发码。
               </span>
             </div>
             <div className={s.rowControls}>
-              <Button type="button" onClick={handleSubmitOrder}>
+              <Button
+                type="button"
+                variant="soft"
+                disabled={openingBuy}
+                onClick={() => void handleOpenBuyWindow(false)}
+              >
+                <ShoppingBag size={14} />
+                内置窗口购卡（微信 / 支付宝）
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                color="gray"
+                disabled={openingBuy}
+                onClick={() => void handleOpenBuyWindow(true)}
+              >
+                <ExternalLink size={14} />
+                浏览器购卡
+              </Button>
+            </div>
+          </div>
+
+          {/* Row B: Enter CDK & Launch Built-in Auto-Activation Window */}
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <div className={s.rowTitleLine}>
+                <span className={s.stepBadge}>B</span>
+                <span className={s.rowTitle}>填入卡密并唤起 24h 自动充值激活台</span>
+              </div>
+              <span className={s.rowDesc}>
+                填入购买到的卡密后点击「开始自动充值开通」，系统将自动帮您复制卡密并弹出内置激活台，粘贴卡密与已识别的 Session 即可在 1~3 分钟内自动升级到账。
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              <TextField.Root
+                className={s.inputFixed}
+                placeholder="输入或粘贴代充卡密（CDK）"
+                aria-label="代充卡密"
+                value={cdkCode}
+                onChange={(event) => setCdkCode(event.target.value)}
+              />
+              <Button
+                type="button"
+                variant="ghost"
+                color="gray"
+                onClick={() => void handlePasteCdkFromClipboard()}
+              >
+                <KeyRound size={14} />
+                粘贴卡密
+              </Button>
+              <Button
+                type="button"
+                disabled={startingRedeem}
+                onClick={() => void handleStartActivation(false)}
+              >
                 <Sparkles size={14} />
-                {paymentMode === "cdk" ? "核销卡密并开始代充" : "立即发起代充"}
+                开始自动充值开通
+              </Button>
+            </div>
+          </div>
+
+          {/* Helper Quick-Copy Toolbar for Smooth Paste Inside Built-in Activation Window */}
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowDesc}>
+                激活窗口快捷粘贴助手：在弹出的激活窗口第 1 步粘贴「卡密」，第 2 步粘贴「Session 凭证」，全程无需输入密码。
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                disabled={!cdkCode.trim()}
+                onClick={() => void handleCopyText(cdkCode.trim(), "代充卡密")}
+              >
+                <ClipboardCopy size={13} />
+                ① 复制卡密
+              </Button>
+              <Button
+                type="button"
+                variant="soft"
+                color="gray"
+                disabled={!sessionInfo?.normalizedJson}
+                onClick={() => void handleCopyText(sessionInfo?.normalizedJson || "", "Session JSON 凭证")}
+              >
+                <ClipboardCopy size={13} />
+                ② 复制 Session 凭证
+              </Button>
+              <Button
+                type="button"
+                variant="ghost"
+                color="gray"
+                disabled={startingRedeem}
+                onClick={() => void handleStartActivation(true)}
+              >
+                <ExternalLink size={13} />
+                浏览器打开激活台
               </Button>
             </div>
           </div>
@@ -602,26 +758,84 @@ export function GptTopupView({ user, onGotoRecharge, onShowToast }: GptTopupView
           <details className={s.detailsBox}>
             <summary className={s.detailsSummary}>
               <CheckCircle2 size={13} />
-              <span>安全机制与代充须知（点击展开）</span>
+              <span>安全机制与售后质保说明（点击展开）</span>
             </summary>
             <div className={s.detailsBody}>
+              <span className={s.hintNote}>{config.notice}</span>
               <span className={s.hintNote}>
-                1. <strong>全程免密码</strong>：个人号直充仅使用 <code className={s.codeBadge}>api/auth/session</code> 短期会话拉起官方结算页，平台不接触、不存储您的账号密码；充值完成后您随时可在 ChatGPT 设置中退出其他设备会话使临时凭证立即失效。
+                1. <strong>零密码接触 & 凭证即焚</strong>：本机历史记录仅保存脱敏卡密摘要与邮箱，绝不将您的 <code className={s.codeBadge}>accessToken</code> 写入磁盘；核验到账后内存中的临时凭证也会自动清空。
               </span>
               <span className={s.hintNote}>
-                2. <strong>订阅期不可叠加</strong>：OpenAI 官方限制已处于 Plus 订阅期内的账号无法叠加购买第二个月 Plus，请确认当前套餐已到期恢复为 Free 后再提交。
-              </span>
-              <span className={s.hintNote}>
-                3. <strong>失败自动退回</strong>：若因官方收银台风控或账号状态异常导致未能完成升级，订单金额或卡密额度将原路退回，不会扣费。
+                2. <strong>到账核验方式</strong>：激活台提示开通成功后，回到浏览器刷新 <code className={s.codeBadge}>chatgpt.com/api/auth/session</code> 全选复制，点击下方记录栏的「核验官方到账」即可确认 Plus / Pro 已正式生效。
               </span>
             </div>
           </details>
         </div>
       </div>
 
-      {submitNotice && (
-        <div className={s.banner} role="status">
-          <span>{submitNotice}</span>
+      {/* Section 4: Local Top-Up Order Records & Official Upgrade Verification */}
+      {orders.length > 0 && (
+        <div className={s.sectionBlock}>
+          <h2 className={s.sectionHeading}>最近代充记录与到账核验</h2>
+          <div className={s.group}>
+            {orders.map((order) => {
+              const isCompleted = order.status === "completed";
+              const isVerifying = verifyingOrderId === order.id;
+              return (
+                <div key={order.id} className={s.groupRow}>
+                  <div className={s.rowCopy}>
+                    <div className={s.rowTitleLine}>
+                      <span className={s.rowTitle}>{order.planTitle}</span>
+                      <span className={s.statusChip}>
+                        <span
+                          className={s.statusDot}
+                          data-tone={isCompleted ? "ok" : "warn"}
+                        />
+                        <span>{isCompleted ? "已到账生效" : "充值激活中"}</span>
+                      </span>
+                      <span className={s.codeBadge}>{order.cdkMasked}</span>
+                    </div>
+                    <span className={s.rowDesc}>
+                      {order.email ? `账号：${order.email} · ` : ""}
+                      金额：{order.priceLabel} · 创建于 {formatDateTime(order.createdAt)}
+                      {order.completedAt ? ` · 完成于 ${formatDateTime(order.completedAt)}` : ""}
+                    </span>
+                  </div>
+                  <div className={s.rowControls}>
+                    {!isCompleted && (
+                      <>
+                        <Button
+                          type="button"
+                          variant="soft"
+                          disabled={isVerifying}
+                          onClick={() => void handleVerifyOrder(order.id)}
+                        >
+                          <RefreshCw size={13} />
+                          核验官方到账
+                        </Button>
+                        <Button
+                          type="button"
+                          variant="ghost"
+                          color="gray"
+                          onClick={() => void handleOrderAction(order.id, "complete")}
+                        >
+                          标记完成
+                        </Button>
+                      </>
+                    )}
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      color="gray"
+                      onClick={() => void handleOrderAction(order.id, "delete")}
+                    >
+                      <Trash2 size={13} />
+                    </Button>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
         </div>
       )}
     </section>

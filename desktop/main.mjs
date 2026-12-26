@@ -16,6 +16,7 @@ import { CHATGPT_SESSION_URL, parseChatGptSessionJson } from "./chatgpt-session.
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
 import { createClientConfigManager, normalizeClientId } from "./client-configs.mjs";
+import { createGptTopupController } from "./gpt-topup.mjs";
 import { createPaymentWindowController } from "./payment-window.mjs";
 import { createRechargeClient } from "./recharge.mjs";
 import { createSettingsStore, resolveEffectiveAuthOrigin } from "./settings.mjs";
@@ -237,6 +238,15 @@ async function startBlushHub() {
     createBrowserWindow: (opts) => new BrowserWindow(opts),
     getParentWindow: () => window,
     getPaymentTarget: (orderId) => recharge.getOrderPaymentTarget(orderId),
+  });
+
+  const gptTopup = createGptTopupController({
+    ordersFilePath: join(userData, "gpt-topup-orders.json"),
+    createBrowserWindow: (opts) => new BrowserWindow(opts),
+    getParentWindow: () => window,
+    openExternal: (url) => shell.openExternal(url),
+    fetcher: (url, init) => net.fetch(url, init),
+    getGatewayOrigin: () => auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
   });
 
   settingsStore.onChange(() => {
@@ -628,7 +638,7 @@ async function startBlushHub() {
     return { ok: true };
   });
 
-  // GPT Account Top-up Local Session Pre-check IPC
+  // GPT Account Top-up Local Session Pre-check & Upstream Fulfillment IPC
   handleTrusted("blushhub:open-chatgpt-session", async () => {
     await shell.openExternal(CHATGPT_SESSION_URL);
     return { ok: true };
@@ -643,6 +653,48 @@ async function startBlushHub() {
         : "";
     return parseChatGptSessionJson(rawText);
   });
+
+  handleTrusted("blushhub:read-clipboard-text", () => ({
+    ok: true,
+    text: clipboard.readText().slice(0, 131_072),
+  }));
+
+  handleTrusted("blushhub:write-clipboard-text", (text) => {
+    if (typeof text !== "string" || text.length > 131_072) {
+      return { ok: false, error: "复制内容格式或长度无效。" };
+    }
+    clipboard.writeText(text);
+    return { ok: true };
+  });
+
+  handleTrusted("blushhub:gpt-topup-state", (payload) =>
+    gptTopup.getState({ refresh: Boolean(payload?.refresh) }),
+  );
+
+  handleTrusted("blushhub:gpt-topup-open-buy", (payload) =>
+    gptTopup.openBuy({
+      planId: typeof payload?.planId === "string" ? payload.planId : "",
+      external: Boolean(payload?.external),
+    }),
+  );
+
+  handleTrusted("blushhub:gpt-topup-start-redeem", (payload) =>
+    gptTopup.startRedeem({
+      planId: typeof payload?.planId === "string" ? payload.planId : "",
+      cdk: typeof payload?.cdk === "string" ? payload.cdk : "",
+      rawSessionJson: typeof payload?.rawSessionJson === "string" ? payload.rawSessionJson : "",
+      external: Boolean(payload?.external),
+      recordOrder: payload?.recordOrder !== false,
+    }),
+  );
+
+  handleTrusted("blushhub:gpt-topup-update-order", (payload) =>
+    gptTopup.updateOrder({
+      orderId: typeof payload?.orderId === "string" ? payload.orderId : "",
+      action: typeof payload?.action === "string" ? payload.action : "",
+      clipboardText: payload?.action === "verify_session" ? clipboard.readText() : "",
+    }),
+  );
 
   // Recharge & Redeem IPC
   handleTrusted("blushhub:recharge-info", () => recharge.getInfo());
@@ -703,6 +755,7 @@ async function startBlushHub() {
     closing = true;
     installer.cancelActiveInstall();
     paymentWindow.close();
+    gptTopup.close();
     auth.close();
     void claudeDesktopProxy.close().catch(() => {});
   });

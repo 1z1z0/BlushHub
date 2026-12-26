@@ -403,6 +403,42 @@ export interface InspectChatGptSessionResult {
   session?: ChatGptSessionInspection;
 }
 
+export interface GptTopupPlan {
+  id: string;
+  title: string;
+  officialTag: string;
+  priceLabel: string;
+  unitLabel: string;
+  badgeText: string;
+  targetTier: "plus" | "pro";
+  buyUrl: string;
+  redeemUrl: string;
+  features: readonly string[];
+}
+
+export interface GptTopupConfig {
+  schemaVersion: number;
+  providerName: string;
+  buyUrl: string;
+  redeemUrl: string;
+  supportUrl: string;
+  notice: string;
+  plans: readonly GptTopupPlan[];
+}
+
+export interface GptTopupOrderRecord {
+  id: string;
+  planId: string;
+  planTitle: string;
+  priceLabel: string;
+  targetTier: "plus" | "pro";
+  email: string | null;
+  cdkMasked: string;
+  status: "activating" | "completed";
+  createdAt: string;
+  completedAt: string | null;
+}
+
 export interface BasicActionResult {
   ok: boolean;
   error?: string;
@@ -450,6 +486,42 @@ export interface BlushHubBridge {
     fromClipboard?: boolean;
     rawText?: string;
   }) => Promise<InspectChatGptSessionResult>;
+  readClipboardText: () => Promise<{ ok: boolean; text?: string; error?: string }>;
+  writeClipboardText: (text: string) => Promise<BasicActionResult>;
+  getGptTopupState: (payload?: { refresh?: boolean }) => Promise<{
+    ok: boolean;
+    config?: GptTopupConfig;
+    orders?: GptTopupOrderRecord[];
+    error?: string;
+  }>;
+  openGptTopupBuy: (payload?: {
+    planId?: string;
+    external?: boolean;
+  }) => Promise<{ ok: boolean; openedExternal?: boolean; url?: string; error?: string }>;
+  startGptTopupRedeem: (payload: {
+    planId: string;
+    cdk?: string;
+    rawSessionJson?: string;
+    external?: boolean;
+    recordOrder?: boolean;
+  }) => Promise<{
+    ok: boolean;
+    openedExternal?: boolean;
+    order?: GptTopupOrderRecord | null;
+    orders?: GptTopupOrderRecord[];
+    error?: string;
+  }>;
+  updateGptTopupOrder: (payload: {
+    orderId: string;
+    action: "complete" | "delete" | "verify_session";
+  }) => Promise<{
+    ok: boolean;
+    notYetActive?: boolean;
+    verifiedPlan?: string;
+    order?: GptTopupOrderRecord;
+    orders?: GptTopupOrderRecord[];
+    error?: string;
+  }>;
 
   getRechargeInfo: () => Promise<{
     ok: boolean;

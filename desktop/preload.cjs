@@ -49,9 +49,15 @@ contextBridge.exposeInMainWorld("blushHub", {
   toggleClaudeDesktopProxy: (action) => ipcRenderer.invoke("blushhub:claude-desktop-proxy-toggle", action),
   onClaudeDesktopProxyChange: (handler) => subscribe("blushhub:claude-desktop-proxy-change", handler),
 
-  // GPT account top-up helpers (official session page & local pre-check)
+  // GPT account top-up helpers (official session pre-check & built-in upstream checkout/activation)
   openChatGptSessionPage: () => ipcRenderer.invoke("blushhub:open-chatgpt-session"),
   inspectChatGptSession: (payload) => ipcRenderer.invoke("blushhub:inspect-chatgpt-session", payload),
+  readClipboardText: () => ipcRenderer.invoke("blushhub:read-clipboard-text"),
+  writeClipboardText: (text) => ipcRenderer.invoke("blushhub:write-clipboard-text", text),
+  getGptTopupState: (payload) => ipcRenderer.invoke("blushhub:gpt-topup-state", payload),
+  openGptTopupBuy: (payload) => ipcRenderer.invoke("blushhub:gpt-topup-open-buy", payload),
+  startGptTopupRedeem: (payload) => ipcRenderer.invoke("blushhub:gpt-topup-start-redeem", payload),
+  updateGptTopupOrder: (payload) => ipcRenderer.invoke("blushhub:gpt-topup-update-order", payload),
 
   // Built-in balance recharge, QR / isolated payment window & redeem codes
   getRechargeInfo: () => ipcRenderer.invoke("blushhub:recharge-info"),

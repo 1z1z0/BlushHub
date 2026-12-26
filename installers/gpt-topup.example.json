@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "_comment": "可选远程热更配置：将本文件放到服务器 /opt/sub2api/web/gpt-topup.json（即 https://blushapi.com/gpt-topup.json），即可在不重发客户端的情况下随时切换代充上游发卡站、核销台网址与各档位售价。",
+  "providerName": "UpGPTs 24h 免密自动直充",
+  "buyUrl": "https://www.qfcc99.com/shop/jackma",
+  "redeemUrl": "https://upgpts.com/recharge/",
+  "supportUrl": "https://upgpts.com/consult/",
+  "notice": "支持微信支付与支付宝自动发卡；先在下方完成待充账号免密预检，购卡后填入卡密即可一键唤起自动充值台开通（全程约 1~3 分钟）。",
+  "plans": [
+    {
+      "id": "plus_1m",
+      "title": "ChatGPT Plus 直充",
+      "officialTag": "官方 $20/月标准档",
+      "priceLabel": "¥165",
+      "unitLabel": "/ 月 · 全地区通用直充",
+      "badgeText": "主推爆款",
+      "targetTier": "plus",
+      "buyUrl": "https://www.qfcc99.com/shop/jackma",
+      "redeemUrl": "https://upgpts.com/recharge/",
+      "features": [
+        "美区官方标准渠道免密直充，不限新老 Free 账号，保留全部历史对话",
+        "解锁 GPT-5 / o3 高阶推理模型及 Codex 桌面端完整配额",
+        "支持微信 / 支付宝扫码自动发卡，24 小时全自动 1~3 分钟到账"
+      ]
+    },
+    {
+      "id": "pro_100_1m",
+      "title": "ChatGPT Pro 100",
+      "officialTag": "官方 $100 档 · 5x 配额",
+      "priceLabel": "¥790",
+      "unitLabel": "/ 月 · 高频研发算力",
+      "badgeText": "5 倍额度",
+      "targetTier": "pro",
+      "buyUrl": "https://upgpts.com/services/chatgpt/pro",
+      "redeemUrl": "https://upgpts.com/recharge/",
+      "features": [
+        "约为 Plus 套餐 5 倍的高阶模型与 Codex 编程智能体调用配额",
+        "支持 Free 账号或已到期账号原号免密升级",
+        "自动核销开通，临时 Session 凭证用完即焚"
+      ]
+    },
+    {
+      "id": "pro_200_1m",
+      "title": "ChatGPT Pro 200",
+      "officialTag": "官方 $200/月满血档",
+      "priceLabel": "¥1490",
+      "unitLabel": "/ 月 · 旗舰无限推理",
+      "badgeText": "10 倍满血",
+      "targetTier": "pro",
+      "buyUrl": "https://upgpts.com/services/chatgpt/pro",
+      "redeemUrl": "https://upgpts.com/recharge/",
+      "features": [
+        "解锁 Pro 最高推理强度、Deep Research 与 Codex 超高并发配额",
+        "面向重度全栈开发与高算力科研场景的满血个人订阅",
+        "原号免密直充，支持随时在本页核验官方到账状态"
+      ]
+    }
+  ]
+}
