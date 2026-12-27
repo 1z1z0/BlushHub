@@ -11,7 +11,6 @@ installers/*.msix
 installers/*.msixbundle
 installers/*.appx
 installers/*.appxbundle
-installers/installers.json
 installers/codex/
 installers/claude/
 installers/antigravity/

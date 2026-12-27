@@ -18,7 +18,7 @@
 import { createHash } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createReadStream, createWriteStream } from "node:fs";
-import { mkdir, readdir, readFile, rm, stat } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
@@ -27,8 +27,17 @@ import { fileExists } from "./app-file.mjs";
 
 const PROBE_TIMEOUT_MS = 10_000;
 const MANIFEST_TIMEOUT_MS = 6_500;
+const HEAD_PROBE_TIMEOUT_MS = 5_000;
+const PARALLEL_MIN_BYTES = 8 * 1024 * 1024;
+const DEFAULT_PARALLEL_CHUNKS = 6;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
+
+export const PUBLIC_CDN_MANIFEST_URLS = Object.freeze([
+  "https://fastly.jsdelivr.net/gh/1z1z0/BlushHub@main/installers/installers.json",
+  "https://testingcf.jsdelivr.net/gh/1z1z0/BlushHub@main/installers/installers.json",
+  "https://quantil.jsdelivr.net/gh/1z1z0/BlushHub@main/installers/installers.json",
+]);
 
 export const OFFICIAL_DOWNLOAD_URLS = Object.freeze({
   codex: "https://openai.com/codex/",
@@ -318,6 +327,47 @@ export async function findBundledInstaller(target, searchDirs = getDefaultBundle
   return null;
 }
 
+function parseManifestTargetEntry(data, target, manifestSourceLabel) {
+  const container =
+    data?.data?.packages && typeof data.data.packages === "object"
+      ? data.data.packages
+      : data?.packages && typeof data.packages === "object"
+        ? data.packages
+        : data;
+  const entry = container?.[target];
+  if (!entry || typeof entry !== "object") return null;
+
+  const safeUrl = validateMirrorDownloadUrl(entry.url);
+  if (!safeUrl) return null;
+
+  const rawSha = typeof entry.sha256 === "string" ? entry.sha256.trim() : "";
+  const hasValidSha = SHA256_HEX_RE.test(rawSha);
+
+  // Security invariant: any non-official mirror host MUST carry a 64-hex SHA-256 digest.
+  if (!hasValidSha && !isTrustedInstallerUrl(safeUrl)) {
+    return null;
+  }
+
+  return {
+    url: safeUrl,
+    sha256: hasValidSha ? rawSha.toLowerCase() : null,
+    version: typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : null,
+    installerType: inferInstallerType(safeUrl, entry.installerType),
+    manifestUrl: manifestSourceLabel,
+  };
+}
+
+export async function readBuiltinManifestEntry(target) {
+  try {
+    const builtinPath = fileURLToPath(new URL("./default-installers.json", import.meta.url));
+    const raw = await readFile(builtinPath, "utf8");
+    const parsed = JSON.parse(raw);
+    return parseManifestTargetEntry(parsed, target, "builtin://default-installers.json");
+  } catch {
+    return null;
+  }
+}
+
 /**
  * resolveRemoteManifestEntry queries configured domestic mirror `installers.json`
  * URLs and returns a validated package descriptor with mandatory official SHA-256.
@@ -346,33 +396,8 @@ export async function resolveRemoteManifestEntry(
       const contentType = (res.headers?.get?.("content-type") || "").toLowerCase();
       if (contentType.includes("text/html")) continue;
       const data = await res.json();
-      const container =
-        data?.data?.packages && typeof data.data.packages === "object"
-          ? data.data.packages
-          : data?.packages && typeof data.packages === "object"
-            ? data.packages
-            : data;
-      const entry = container?.[target];
-      if (!entry || typeof entry !== "object") continue;
-
-      const safeUrl = validateMirrorDownloadUrl(entry.url);
-      if (!safeUrl) continue;
-
-      const rawSha = typeof entry.sha256 === "string" ? entry.sha256.trim() : "";
-      const hasValidSha = SHA256_HEX_RE.test(rawSha);
-
-      // Security invariant: any non-official mirror host MUST carry a 64-hex SHA-256 digest.
-      if (!hasValidSha && !isTrustedInstallerUrl(safeUrl)) {
-        continue;
-      }
-
-      return {
-        url: safeUrl,
-        sha256: hasValidSha ? rawSha.toLowerCase() : null,
-        version: typeof entry.version === "string" && entry.version.trim() ? entry.version.trim() : null,
-        installerType: inferInstallerType(safeUrl, entry.installerType),
-        manifestUrl: safeManifestUrl,
-      };
+      const parsedEntry = parseManifestTargetEntry(data, target, safeManifestUrl);
+      if (parsedEntry) return parsedEntry;
     } catch {
       if (signal?.aborted) throw new Error("已取消下载。");
       // Otherwise proceed to next candidate manifest URL or Tier-3 fallback.
@@ -904,6 +929,10 @@ export function createToolInstaller({
   fetcher = globalThis.fetch,
   getMirrorConfig = () => ({ origin: "https://blushapi.com", manifestUrl: "" }),
   installerDirs,
+  enablePublicCdnManifest = false,
+  enableBuiltinManifest = false,
+  parallelChunks = DEFAULT_PARALLEL_CHUNKS,
+  parallelMinBytes = PARALLEL_MIN_BYTES,
 } = {}) {
   let activeTask = null;
 
@@ -943,6 +972,159 @@ export function createToolInstaller({
       throw new Error("安装包直链不在官方可信域名白名单内。");
     }
 
+    function validateFinalDownloadUrl(candidateUrl) {
+      if (allowMirrorWithSha256) {
+        if (!validateMirrorDownloadUrl(candidateUrl)) {
+          throw new Error("镜像重定向目标地址不满足 HTTPS 安全规范。");
+        }
+        if ((!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) && !isTrustedInstallerUrl(candidateUrl)) {
+          throw new Error("镜像重定向目标不在官方白名单内且缺少 SHA-256 校验值。");
+        }
+      } else if (!isTrustedInstallerUrl(candidateUrl)) {
+        throw new Error("安装包重定向目标域名不在官方可信白名单内。");
+      }
+    }
+
+    // Attempt multi-connection Range download for large packages when server advertises Accept-Ranges: bytes
+    let completedParallel = false;
+    let finalDownloadedBytes = 0;
+    let finalTotalBytes = 0;
+
+    if (parallelChunks > 1) {
+      let headTimer = null;
+      const headCtrl = new AbortController();
+      const onAbortHead = () => headCtrl.abort();
+      signal?.addEventListener("abort", onAbortHead, { once: true });
+      try {
+        headTimer = setTimeout(() => headCtrl.abort(), HEAD_PROBE_TIMEOUT_MS);
+        headTimer.unref?.();
+        const headRes = await fetcher(url, {
+          method: "HEAD",
+          redirect: "follow",
+          signal: headCtrl.signal,
+        });
+        const headType = (headRes?.headers?.get?.("content-type") || "").toLowerCase();
+        const acceptRanges = (headRes?.headers?.get?.("accept-ranges") || "").toLowerCase();
+        const headLength = Number(headRes?.headers?.get?.("content-length")) || 0;
+        if (
+          headRes?.ok &&
+          !headType.includes("text/html") &&
+          acceptRanges.includes("bytes") &&
+          headLength >= parallelMinBytes
+        ) {
+          const resolvedUrl = headRes.url || url;
+          validateFinalDownloadUrl(resolvedUrl);
+
+          const chunkCount = Math.min(parallelChunks, Math.max(2, Math.floor(headLength / (2 * 1024 * 1024))));
+          const chunkSize = Math.ceil(headLength / chunkCount);
+          const fh = await open(destFile, "w");
+          await fh.truncate(headLength);
+
+          let downloadedBytes = 0;
+          let lastEmitAt = 0;
+          const startedAt = Date.now();
+
+          try {
+            await Promise.all(
+              Array.from({ length: chunkCount }, async (_, idx) => {
+                const start = idx * chunkSize;
+                const end = Math.min(headLength - 1, (idx + 1) * chunkSize - 1);
+                if (start > end) return;
+                let pos = start;
+
+                for (let attempt = 0; attempt < 3 && pos <= end; attempt += 1) {
+                  if (signal?.aborted) throw new Error("已取消下载。");
+                  try {
+                    const partRes = await fetcher(resolvedUrl, {
+                      method: "GET",
+                      headers: { Range: `bytes=${pos}-${end}` },
+                      redirect: "follow",
+                      signal,
+                    });
+                    if (partRes.status !== 206 || !partRes.body) {
+                      void partRes.body?.cancel?.().catch(() => {});
+                      throw new Error(`HTTP ${partRes.status} does not honor Range`);
+                    }
+                    validateFinalDownloadUrl(partRes.url || resolvedUrl);
+                    const partReader = partRes.body.getReader();
+                    while (true) {
+                      const { done, value } = await partReader.read();
+                      if (done) break;
+                      if (!value?.byteLength) continue;
+                      const writeLen = Math.min(value.byteLength, end - pos + 1);
+                      if (writeLen <= 0) break;
+                      await fh.write(value, 0, writeLen, pos);
+                      pos += writeLen;
+                      downloadedBytes += writeLen;
+
+                      const now = Date.now();
+                      if (now - lastEmitAt >= 220) {
+                        lastEmitAt = now;
+                        const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
+                        const speedMBps = downloadedBytes / (1024 * 1024) / elapsedSec;
+                        const percent = Math.min(99, Math.round((downloadedBytes / headLength) * 100));
+                        const dlMB = (downloadedBytes / (1024 * 1024)).toFixed(1);
+                        const totMB = `${(headLength / (1024 * 1024)).toFixed(1)} MB`;
+                        emit(
+                          target,
+                          "downloading",
+                          `正在从${sourceLabel}多线程加速下载（${chunkCount} 通道）：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`,
+                          {
+                            percent,
+                            downloadedBytes,
+                            totalBytes: headLength,
+                            speedMBps: Number(speedMBps.toFixed(2)),
+                          },
+                        );
+                      }
+                    }
+                    if (pos <= end) throw new Error("Incomplete Range chunk");
+                    break;
+                  } catch (chunkErr) {
+                    if (signal?.aborted || attempt === 2) throw chunkErr;
+                    await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+                  }
+                }
+              }),
+            );
+            completedParallel = true;
+            finalDownloadedBytes = downloadedBytes;
+            finalTotalBytes = headLength;
+          } finally {
+            await fh.close().catch(() => {});
+          }
+        }
+      } catch (parallelErr) {
+        await rm(destFile, { force: true }).catch(() => {});
+        if (signal?.aborted) throw parallelErr;
+        // Fall back seamlessly to single-stream GET below if Range probing or 206 streaming was unsupported
+      } finally {
+        if (headTimer) clearTimeout(headTimer);
+        signal?.removeEventListener("abort", onAbortHead);
+      }
+    }
+
+    if (completedParallel) {
+      if (expectedSha256) {
+        const shaCheck = await verifyFileSha256(destFile, expectedSha256);
+        if (!shaCheck.ok) {
+          await rm(destFile, { force: true }).catch(() => {});
+          throw new Error("安装包 SHA-256 完整性校验未通过，已自动清理临时文件。");
+        }
+      }
+      emit(
+        target,
+        "verifying",
+        `安装包下载完成${expectedSha256 ? "（官方 SHA-256 完整性校验通过）" : ""}，正在启动安装程序…`,
+        {
+          percent: 100,
+          downloadedBytes: finalDownloadedBytes,
+          totalBytes: finalTotalBytes,
+        },
+      );
+      return;
+    }
+
     const res = await fetcher(url, {
       redirect: "follow",
       signal,
@@ -957,18 +1139,11 @@ export function createToolInstaller({
     }
 
     const finalUrl = res.url || url;
-    if (allowMirrorWithSha256) {
-      if (!validateMirrorDownloadUrl(finalUrl)) {
-        void res.body.cancel?.().catch(() => {});
-        throw new Error("镜像重定向目标地址不满足 HTTPS 安全规范。");
-      }
-      if ((!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) && !isTrustedInstallerUrl(finalUrl)) {
-        void res.body.cancel?.().catch(() => {});
-        throw new Error("镜像重定向目标不在官方白名单内且缺少 SHA-256 校验值。");
-      }
-    } else if (!isTrustedInstallerUrl(finalUrl)) {
+    try {
+      validateFinalDownloadUrl(finalUrl);
+    } catch (urlErr) {
       void res.body.cancel?.().catch(() => {});
-      throw new Error("安装包重定向目标域名不在官方可信白名单内。");
+      throw urlErr;
     }
 
     const totalBytes = Number(res.headers.get("content-length")) || 0;
@@ -1168,6 +1343,9 @@ Write-Output "MSIX 桌面包部署完成。"
         urls.push(new URL("/installers.json", cfg.origin).href);
       } catch {}
     }
+    if (enablePublicCdnManifest) {
+      urls.push(...PUBLIC_CDN_MANIFEST_URLS);
+    }
     return [...new Set(urls.filter(Boolean))];
   }
 
@@ -1234,45 +1412,49 @@ Write-Output "MSIX 桌面包部署完成。"
       }
 
       // =========================================================================
-      // TIER 2: Domestic Mirror Manifest (`installers.json` — OSS / COS + SHA-256)
+      // TIER 2: Domestic Mirror Manifest (`installers.json` — Station / CDN / Built-in)
       // =========================================================================
       const manifestUrls = buildCandidateManifestUrls();
+      let mirrorEntry = null;
       if (manifestUrls.length > 0) {
-        emit(target, "resolving", `正在检查 ${label} 国内免代理高速镜像源…`, { percent: 3 });
-        const mirrorEntry = await resolveRemoteManifestEntry(target, {
+        emit(target, "resolving", `正在获取 ${label} 免代理直连清单…`, { percent: 3 });
+        mirrorEntry = await resolveRemoteManifestEntry(target, {
           manifestUrls,
           fetcher,
           signal: controller.signal,
         });
-        if (mirrorEntry) {
-          const dlDir = join(tmpdir(), "blushhub-installers");
-          await mkdir(dlDir, { recursive: true });
-          const ext = mirrorEntry.installerType === "msix" ? ".msix" : ".exe";
-          const mirrorDest = join(dlDir, `${target}-mirror-${Date.now()}${ext}`);
-          try {
-            await downloadFileWithProgress(target, mirrorEntry.url, mirrorDest, {
-              expectedSha256: mirrorEntry.sha256,
-              allowMirrorWithSha256: true,
-              sourceLabel: "国内高速镜像",
-              signal: controller.signal,
-            });
-            return await executeLocalPackage(target, mirrorDest, {
-              installerType: mirrorEntry.installerType,
-              version: mirrorEntry.version,
-              skipVerify: true, // Already verified streaming SHA-256 during download
-            });
-          } catch (mirrorErr) {
-            if (controller.signal.aborted) throw mirrorErr;
-            const reason = mirrorErr instanceof Error ? mirrorErr.message : "连接失败";
-            emit(
-              target,
-              "resolving",
-              `国内镜像下载未就绪（${reason}），正在自动回退至官方直连通道（自动兼容系统代理）…`,
-              { percent: 6 },
-            );
-          } finally {
-            await rm(mirrorDest, { force: true }).catch(() => {});
-          }
+      }
+      if (!mirrorEntry && enableBuiltinManifest) {
+        mirrorEntry = await readBuiltinManifestEntry(target);
+      }
+      if (mirrorEntry) {
+        const dlDir = join(tmpdir(), "blushhub-installers");
+        await mkdir(dlDir, { recursive: true });
+        const ext = mirrorEntry.installerType === "msix" ? ".msix" : ".exe";
+        const mirrorDest = join(dlDir, `${target}-mirror-${Date.now()}${ext}`);
+        try {
+          await downloadFileWithProgress(target, mirrorEntry.url, mirrorDest, {
+            expectedSha256: mirrorEntry.sha256,
+            allowMirrorWithSha256: true,
+            sourceLabel: "免代理直连源",
+            signal: controller.signal,
+          });
+          return await executeLocalPackage(target, mirrorDest, {
+            installerType: mirrorEntry.installerType,
+            version: mirrorEntry.version,
+            skipVerify: true, // Already verified SHA-256 during download
+          });
+        } catch (mirrorErr) {
+          if (controller.signal.aborted) throw mirrorErr;
+          const reason = mirrorErr instanceof Error ? mirrorErr.message : "连接失败";
+          emit(
+            target,
+            "resolving",
+            `直连清单下载未完成（${reason}），正在自动回退至官方直连通道…`,
+            { percent: 6 },
+          );
+        } finally {
+          await rm(mirrorDest, { force: true }).catch(() => {});
         }
       }
 

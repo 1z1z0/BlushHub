@@ -209,9 +209,13 @@ async function main() {
     packages,
   };
 
+  const manifestJson = `${JSON.stringify(manifest, null, 2)}\n`;
   const manifestPath = opts.outFile || join(opts.outDir, "installers.json");
-  await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf8");
+  await writeFile(manifestPath, manifestJson, "utf8");
+  const builtinManifestPath = join(PROJECT_ROOT, "desktop", "default-installers.json");
+  await writeFile(builtinManifestPath, manifestJson, "utf8");
   console.log(`\n清单已生成: ${manifestPath}`);
+  console.log(`内置兜底清单已同步: ${builtinManifestPath}`);
   if (!opts.baseUrl) {
     console.log("提示: 部署国内 OSS/COS 时请附加 `--base-url https://你的国内OSS域名/目录`，并将生成的 installers.json 放到服务器 `/opt/sub2api/web/installers.json`。");
   }

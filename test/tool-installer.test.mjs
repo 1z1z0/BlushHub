@@ -6,12 +6,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { validateSettingsPatch } from "../desktop/settings.mjs";
 import {
+  PUBLIC_CDN_MANIFEST_URLS,
   buildDesktopShortcutEnv,
   buildDesktopShortcutSpec,
   createDesktopShortcut,
   createToolInstaller,
   findBundledInstaller,
   inferInstallerType,
+  readBuiltinManifestEntry,
   resolveRemoteManifestEntry,
   validateMirrorDownloadUrl,
   validateShortcutSpec,
@@ -272,4 +274,18 @@ test("Windows desktop shortcut spec, validation, env packing, and safe PowerShel
   // Static PowerShell script must NOT contain interpolated target values
   assert.equal(invoked.args.join(" ").includes("OpenAI.Codex_12345abcde"), false);
   assert.equal(invoked.env.__BLUSHHUB_LNK_ARGS, "shell:AppsFolder\\OpenAI.Codex_12345abcde!App");
+});
+
+test("PUBLIC_CDN_MANIFEST_URLS and builtin default-installers.json cover all 3 clients without winget", async () => {
+  assert.equal(PUBLIC_CDN_MANIFEST_URLS.length >= 3, true);
+  assert.equal(PUBLIC_CDN_MANIFEST_URLS[0].startsWith("https://fastly.jsdelivr.net/"), true);
+
+  for (const target of ["codex", "claude", "antigravity"]) {
+    const entry = await readBuiltinManifestEntry(target);
+    assert.ok(entry, `builtin manifest must contain ${target}`);
+    assert.equal(entry.url.startsWith("https://"), true);
+    if (target !== "codex") {
+      assert.equal(typeof entry.sha256 === "string" && entry.sha256.length === 64, true);
+    }
+  }
 });

@@ -1,0 +1,29 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-12-27T12:42:00.000Z",
+  "packages": {
+    "codex": {
+      "version": "26.1218.6710.0",
+      "fileName": "OpenAI.Codex-26.1218.6710.0-x64.msix",
+      "url": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+      "upstreamUrl": "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+      "installerType": "msix"
+    },
+    "claude": {
+      "version": "19.39161.7",
+      "fileName": "Claude-Setup-19.39161.7-x64.exe",
+      "url": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
+      "upstreamUrl": "https://downloads.claude.ai/releases/win32/x64/19.39161.7/Claude-8886f361d995f1da5d3c7526d77094a0002371a4.exe",
+      "sha256": "02b453a87187ef5a3ef0d542022804f584d848ef576f74c03c21f6dcf70a546e",
+      "installerType": "exe"
+    },
+    "antigravity": {
+      "version": "2.43.1",
+      "fileName": "Antigravity-Setup-2.43.1-x64.exe",
+      "url": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944/windows-x64/Antigravity-x64.exe",
+      "upstreamUrl": "https://storage.googleapis.com/antigravity-public/antigravity-hub/2.43.1-4643048328658944/windows-x64/Antigravity-x64.exe",
+      "sha256": "51fb9863b2837c00d2d2c636af2fa8d2ea643c8157fbbb4d0095cb8b27864210",
+      "installerType": "nsis"
+    }
+  }
+}

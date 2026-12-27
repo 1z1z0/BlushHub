@@ -188,6 +188,8 @@ async function startBlushHub() {
   const installer = createToolInstaller({
     openExternal: (url) => shell.openExternal(url),
     fetcher: (url, init) => net.fetch(url, init),
+    enablePublicCdnManifest: true,
+    enableBuiltinManifest: true,
     getMirrorConfig: () => ({
       origin: auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
       manifestUrl: settingsStore.get().installerManifestUrl || process.env.BLUSH_INSTALLER_MANIFEST_URL || "",
