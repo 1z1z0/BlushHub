@@ -19,8 +19,8 @@
     "test:smoke": "npm run build:renderer && electron .",
     "sync:installers": "node tools/sync-installers.mjs",
     "pack:dir": "npm run build:renderer && electron-builder --dir",
-    "pack:win": "npm run build:renderer && electron-builder --win nsis portable zip",
-    "pack:installer": "npm run build:renderer && electron-builder --win nsis portable zip"
+    "pack:win": "npm run build:renderer && electron-builder --win nsis portable zip --publish never",
+    "pack:installer": "npm run build:renderer && electron-builder --win nsis portable zip --publish never"
   },
   "build": {
     "appId": "com.blushapi.blushhub",
