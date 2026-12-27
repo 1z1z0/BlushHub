@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, SegmentedControl, TextField } from "@radix-ui/themes";
-import { ExternalLink, KeyRound, LogOut, Trash2 } from "lucide-react";
+import { ArrowDownToLine, ExternalLink, FolderOpen, KeyRound, LogOut, RefreshCw, Trash2, X } from "lucide-react";
 import type {
+  AppUpdateStatus,
   AuthStatus,
   PublicSettings,
   SettingsMeta,
@@ -14,6 +15,9 @@ interface SettingsViewProps {
   auth: AuthStatus;
   settings: PublicSettings | null;
   settingsMeta: SettingsMeta | null;
+  updateStatus: AppUpdateStatus | null;
+  onOneClickUpdate: (options?: { interactive?: boolean }) => void;
+  onCancelUpdate: () => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onShowToast: (toast: ToastInput) => void;
 }
@@ -22,6 +26,9 @@ export function SettingsView({
   auth,
   settings,
   settingsMeta,
+  updateStatus,
+  onOneClickUpdate,
+  onCancelUpdate,
   onChangeTheme,
   onShowToast,
 }: SettingsViewProps) {
@@ -148,6 +155,108 @@ export function SettingsView({
         <div>
           <h1 className={s.pageTitle}>连接与设置</h1>
           <p className={s.pageSubtitle}>管理界面主题、自定义持久密钥、中转站网关地址及账号会话。</p>
+        </div>
+      </div>
+
+      {/* Appearance */}
+      <div className={s.sectionBlock}>
+        <h2 className={s.sectionHeading}>软件版本与自动更新</h2>
+        <div className={s.group}>
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <div className={s.rowTitleLine}>
+                <span className={s.rowTitle}>
+                  当前版本 v{updateStatus?.currentVersion || settingsMeta?.version || "0.2.0"}
+                </span>
+                {updateStatus?.hasUpdate && updateStatus.latestVersion && (
+                  <span className={s.statusChip}>
+                    <span className={s.statusDot} data-tone="ok" />
+                    <span>发现新版 v{updateStatus.latestVersion}</span>
+                  </span>
+                )}
+                {updateStatus?.phase === "up-to-date" && (
+                  <span className={s.statusChip}>
+                    <span className={s.statusDot} data-tone="ok" />
+                    <span>已是最新</span>
+                  </span>
+                )}
+              </div>
+              <span className={s.rowDesc}>
+                {updateStatus?.error
+                  ? updateStatus.error
+                  : updateStatus?.message ||
+                    "点击右侧按钮即可自动从 GitHub Releases 检查并拉取最新安装包，完成后自动覆盖升级并重启。"}
+              </span>
+            </div>
+            <div className={s.rowControls}>
+              {updateStatus?.phase === "downloading" ? (
+                <Button
+                  type="button"
+                  variant="soft"
+                  color="red"
+                  onClick={onCancelUpdate}
+                >
+                  <X size={14} />
+                  取消下载
+                </Button>
+              ) : (
+                <>
+                  <Button
+                    type="button"
+                    disabled={updateStatus?.phase === "checking" || updateStatus?.phase === "installing"}
+                    onClick={() => onOneClickUpdate({ interactive: false })}
+                  >
+                    {updateStatus?.phase === "checking" ? (
+                      <RefreshCw size={14} />
+                    ) : (
+                      <ArrowDownToLine size={14} />
+                    )}
+                    {updateStatus?.hasUpdate && updateStatus.latestVersion
+                      ? `一键更新至 v${updateStatus.latestVersion}`
+                      : "检查并拉取最新版本"}
+                  </Button>
+                  {updateStatus?.hasUpdate && (
+                    <Button
+                      type="button"
+                      variant="soft"
+                      color="gray"
+                      disabled={updateStatus?.phase === "installing"}
+                      onClick={() => onOneClickUpdate({ interactive: true })}
+                    >
+                      <FolderOpen size={14} />
+                      打开安装向导更新
+                    </Button>
+                  )}
+                </>
+              )}
+              <Button
+                type="button"
+                variant="ghost"
+                color="gray"
+                onClick={() => void window.blushHub.openUpdateReleasePage()}
+              >
+                <ExternalLink size={14} />
+                GitHub 发行页
+              </Button>
+            </div>
+          </div>
+
+          {(updateStatus?.phase === "downloading" || updateStatus?.phase === "installing") && (
+            <div className={`${s.groupRow} ${s.groupRowStack}`}>
+              <progress
+                className={s.downloadProgress}
+                max={100}
+                value={typeof updateStatus.percent === "number" ? updateStatus.percent : undefined}
+              />
+            </div>
+          )}
+
+          {updateStatus?.releaseNotes && updateStatus.hasUpdate && (
+            <div className={`${s.groupRow} ${s.groupRowStack}`}>
+              <span className={s.fieldLabel}>v{updateStatus.latestVersion} 更新说明：</span>
+              <pre className={s.logPre}>{updateStatus.releaseNotes}</pre>
+            </div>
+          )}
         </div>
       </div>
 

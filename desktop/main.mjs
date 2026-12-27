@@ -12,6 +12,7 @@ import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
+import { createAppUpdater } from "./app-updater.mjs";
 import { CHATGPT_SESSION_URL, parseChatGptSessionJson } from "./chatgpt-session.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
@@ -247,6 +248,19 @@ async function startBlushHub() {
     openExternal: (url) => shell.openExternal(url),
     fetcher: (url, init) => net.fetch(url, init),
     getGatewayOrigin: () => auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
+  });
+
+  const appUpdater = createAppUpdater({
+    currentVersion: app.getVersion(),
+    fetcher: (url, init) => net.fetch(url, init),
+    getGatewayOrigin: () => auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
+    openExternal: (url) => shell.openExternal(url),
+    onAppQuit: () => app.quit(),
+    onStatusChange(status) {
+      if (!closing && !window.isDestroyed()) {
+        window.webContents.send("blushhub:update-status", status);
+      }
+    },
   });
 
   settingsStore.onChange(() => {
@@ -746,6 +760,15 @@ async function startBlushHub() {
     return { ...res, meta: settingsMeta(), ...(requiresReauth ? { requiresReauth: true } : {}) };
   });
 
+  // In-app GitHub Release one-click self-updater IPC
+  handleTrusted("blushhub:update-status", () => appUpdater.getStatus());
+  handleTrusted("blushhub:update-check", () => appUpdater.checkForUpdates());
+  handleTrusted("blushhub:update-install", (payload) =>
+    appUpdater.downloadAndInstall({ interactive: Boolean(payload?.interactive) }),
+  );
+  handleTrusted("blushhub:update-cancel", () => appUpdater.cancelDownload());
+  handleTrusted("blushhub:update-open-release", () => appUpdater.openReleasePage());
+
   app.on("second-instance", () => {
     if (window.isMinimized()) window.restore();
     window.focus();
@@ -754,6 +777,7 @@ async function startBlushHub() {
   window.on("close", () => {
     closing = true;
     installer.cancelActiveInstall();
+    appUpdater.cancelDownload();
     paymentWindow.close();
     gptTopup.close();
     auth.close();

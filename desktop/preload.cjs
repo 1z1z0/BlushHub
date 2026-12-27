@@ -76,4 +76,12 @@ contextBridge.exposeInMainWorld("blushHub", {
   updateSettings: (patch) => ipcRenderer.invoke("blushhub:update-settings", patch),
   resetSettings: () => ipcRenderer.invoke("blushhub:reset-settings"),
   onSettingsChange: (handler) => subscribe("blushhub:settings-change", handler),
+
+  // In-app GitHub Release one-click updater
+  getUpdateStatus: () => ipcRenderer.invoke("blushhub:update-status"),
+  checkForUpdates: () => ipcRenderer.invoke("blushhub:update-check"),
+  downloadAndInstallUpdate: (payload) => ipcRenderer.invoke("blushhub:update-install", payload),
+  cancelUpdateDownload: () => ipcRenderer.invoke("blushhub:update-cancel"),
+  openUpdateReleasePage: () => ipcRenderer.invoke("blushhub:update-open-release"),
+  onUpdateStatus: (handler) => subscribe("blushhub:update-status", handler),
 });

@@ -1,6 +1,6 @@
 {
   "name": "blush-hub",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "author": "BlushAPI",
   "private": true,
   "description": "BlushHub — AI 编程工具（Codex / Claude Code / Antigravity）一键下载、BlushAPI 模型一键导入与内置充值启动器",
@@ -19,7 +19,7 @@
     "test:smoke": "npm run build:renderer && electron .",
     "sync:installers": "node tools/sync-installers.mjs",
     "pack:dir": "npm run build:renderer && electron-builder --dir",
-    "pack:win": "npm run build:renderer && electron-builder --win portable zip",
+    "pack:win": "npm run build:renderer && electron-builder --win nsis portable zip",
     "pack:installer": "npm run build:renderer && electron-builder --win nsis portable zip"
   },
   "build": {
@@ -42,6 +42,12 @@
     "win": {
       "icon": "build/icon.ico",
       "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
         {
           "target": "portable",
           "arch": [

@@ -439,6 +439,32 @@ export interface GptTopupOrderRecord {
   completedAt: string | null;
 }
 
+export type UpdatePhase =
+  | "idle"
+  | "checking"
+  | "available"
+  | "up-to-date"
+  | "downloading"
+  | "installing"
+  | "error";
+
+export interface AppUpdateStatus {
+  phase: UpdatePhase;
+  currentVersion: string;
+  latestVersion: string | null;
+  hasUpdate: boolean;
+  releaseUrl: string;
+  releaseNotes: string;
+  publishedAt: string | null;
+  assetName: string | null;
+  assetSizeBytes: number;
+  percent: number | null;
+  downloadedBytes: number;
+  speedMBps: number;
+  message: string;
+  error: string | null;
+}
+
 export interface BasicActionResult {
   ok: boolean;
   error?: string;
@@ -562,6 +588,21 @@ export interface BlushHubBridge {
   ) => Promise<{ ok: boolean; settings?: PublicSettings; meta?: SettingsMeta; error?: string; requiresReauth?: boolean }>;
   resetSettings: () => Promise<{ ok: boolean; settings?: PublicSettings; meta?: SettingsMeta; error?: string }>;
   onSettingsChange: (handler: (envelope: SettingsEnvelope) => void) => () => void;
+
+  getUpdateStatus: () => Promise<AppUpdateStatus>;
+  checkForUpdates: () => Promise<{ ok: boolean; hasUpdate?: boolean; error?: string; status?: AppUpdateStatus }>;
+  downloadAndInstallUpdate: (payload?: { interactive?: boolean }) => Promise<{
+    ok: boolean;
+    installing?: boolean;
+    upToDate?: boolean;
+    openedBrowser?: boolean;
+    canceled?: boolean;
+    error?: string;
+    status?: AppUpdateStatus;
+  }>;
+  cancelUpdateDownload: () => Promise<BasicActionResult>;
+  openUpdateReleasePage: () => Promise<BasicActionResult>;
+  onUpdateStatus: (handler: (status: AppUpdateStatus) => void) => () => void;
 }
 
 declare global {

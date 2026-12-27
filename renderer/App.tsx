@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Button } from "@radix-ui/themes";
 import {
+  ArrowDownToLine,
   CreditCard,
   Minus,
   Moon,
+  RefreshCw,
   Settings as SettingsIcon,
   Sparkles,
   Square,
@@ -27,6 +29,7 @@ import {
   formatUsdBalance,
   modelMatchesClient,
   type ActiveView,
+  type AppUpdateStatus,
   type AuthStatus,
   type CatalogData,
   type ClaudeDesktopProxyStatus,
@@ -320,6 +323,7 @@ export function App() {
   const [installingTarget, setInstallingTarget] = useState<InstallerTarget | null>(null);
   const [installDrawer, setInstallDrawer] = useState<InstallDrawerState>(INITIAL_INSTALL_DRAWER);
   const [drafts, setDrafts] = useState<ToolSelectionsMap>(INITIAL_DRAFTS);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
 
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : true,
@@ -479,6 +483,10 @@ export function App() {
       setClaudeDesktopProxy(status);
     });
 
+    const unsubUpdater = window.blushHub.onUpdateStatus((status) => {
+      setUpdateStatus(status);
+    });
+
     const unsubAuth = window.blushHub.onAuthStatus((nextStatus) => {
       const wasSignedIn = signedInRef.current;
       signedInRef.current = nextStatus.state === "signed-in";
@@ -537,13 +545,15 @@ export function App() {
       window.blushHub.getAuthStatus(),
       window.blushHub.getWindowState(),
       window.blushHub.getClaudeDesktopProxyStatus(),
-    ]).then(([settingsEnv, authStatus, winState, proxyStatus]) => {
+      window.blushHub.getUpdateStatus(),
+    ]).then(([settingsEnv, authStatus, winState, proxyStatus, initialUpdate]) => {
       if (disposed) return;
       setSettings(settingsEnv.settings);
       setSettingsMeta(settingsEnv.meta);
       setAuth(authStatus);
       setMaximized(Boolean(winState?.maximized));
       setClaudeDesktopProxy(proxyStatus);
+      setUpdateStatus(initialUpdate);
       signedInRef.current = authStatus.state === "signed-in";
       if (authStatus.state === "signed-in") {
         void refreshCatalogAndTools(false);
@@ -555,6 +565,7 @@ export function App() {
       unsubWindow();
       unsubSettings();
       unsubProxy();
+      unsubUpdater();
       unsubAuth();
       unsubProgress();
     };
@@ -701,6 +712,58 @@ export function App() {
     [refreshToolsOnly, showToast],
   );
 
+  const handleOneClickUpdate = useCallback(
+    async (options?: { interactive?: boolean }) => {
+      if (updateStatus?.phase === "checking" || updateStatus?.phase === "downloading" || updateStatus?.phase === "installing") {
+        return;
+      }
+
+      // If we haven't checked yet (or no update cached), check GitHub first and immediately download if newer!
+      if (!updateStatus?.hasUpdate) {
+        const checked = await window.blushHub.checkForUpdates();
+        if (checked?.status) setUpdateStatus(checked.status);
+        if (!checked?.ok) {
+          showToast({
+            heading: "检查 GitHub 更新未完成",
+            message: checked?.error || "请检查网络连接或开启系统代理后重试。",
+            tone: "error",
+          });
+          return;
+        }
+        if (!checked.hasUpdate) {
+          showToast({
+            heading: "当前已是最新版本",
+            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.0"} 已与 GitHub 最新版同步。`,
+            tone: "success",
+          });
+          return;
+        }
+      }
+
+      showToast({
+        heading: "正在从 GitHub 拉取新版本",
+        message: "下载完成后将自动覆盖安装并重启 BlushHub。",
+      });
+      const dl = await window.blushHub.downloadAndInstallUpdate({
+        interactive: Boolean(options?.interactive),
+      });
+      if (dl?.status) setUpdateStatus(dl.status);
+      if (!dl?.ok && !dl?.canceled) {
+        showToast({
+          heading: "拉取更新未完成",
+          message: dl?.error || "请稍后重试或点击前往 GitHub 发行页手动下载。",
+          tone: "error",
+        });
+      }
+    },
+    [settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase],
+  );
+
+  const handleCancelUpdate = useCallback(async () => {
+    await window.blushHub.cancelUpdateDownload();
+    showToast({ message: "已取消本次更新下载。" });
+  }, [showToast]);
+
   const openRechargeTab = useCallback((tab: RechargePanelTab) => {
     setBillingMounted(true);
     if (rechargeInitialTabRef.current !== tab) {
@@ -739,6 +802,47 @@ export function App() {
           </div>
           <div className={s.titleDrag} />
           <div className={s.titleControls}>
+            <button
+              type="button"
+              className={s.titleUpdateBtn}
+              data-highlight={updateStatus?.hasUpdate ? "true" : "false"}
+              disabled={
+                updateStatus?.phase === "checking" ||
+                updateStatus?.phase === "downloading" ||
+                updateStatus?.phase === "installing"
+              }
+              title="点击自动从 GitHub 检查并拉取最新版本"
+              onClick={() => void handleOneClickUpdate({ interactive: false })}
+            >
+              {updateStatus?.phase === "checking" ? (
+                <>
+                  <RefreshCw size={12} />
+                  <span>检查中…</span>
+                </>
+              ) : updateStatus?.phase === "downloading" ? (
+                <>
+                  <ArrowDownToLine size={12} />
+                  <span>
+                    更新中{typeof updateStatus.percent === "number" ? ` ${updateStatus.percent}%` : "…"}
+                  </span>
+                </>
+              ) : updateStatus?.phase === "installing" ? (
+                <>
+                  <RefreshCw size={12} />
+                  <span>正在重启升级…</span>
+                </>
+              ) : updateStatus?.hasUpdate && updateStatus.latestVersion ? (
+                <>
+                  <ArrowDownToLine size={12} />
+                  <span>更新 v{updateStatus.latestVersion}</span>
+                </>
+              ) : (
+                <>
+                  <RefreshCw size={12} />
+                  <span>检查更新</span>
+                </>
+              )}
+            </button>
             <IconAction
               label={resolvedDark ? "切换到浅色主题" : "切换到深色主题"}
               onClick={handleQuickToggleTheme}
@@ -886,6 +990,9 @@ export function App() {
                     auth={auth}
                     settings={settings}
                     settingsMeta={settingsMeta}
+                    updateStatus={updateStatus}
+                    onOneClickUpdate={(opts) => void handleOneClickUpdate(opts)}
+                    onCancelUpdate={() => void handleCancelUpdate()}
                     onChangeTheme={(theme) => void handleChangeTheme(theme)}
                     onShowToast={showToast}
                   />
