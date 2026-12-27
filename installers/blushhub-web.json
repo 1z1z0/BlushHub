@@ -1,0 +1,11 @@
+{
+  "version": "v0.2.2",
+  "platform": "Windows 10 / 11 (x64)",
+  "updated_at": "2026-12-27",
+  "setup_url": "https://github.com/1z1z0/BlushHub/releases/download/v0.2.2/BlushHub-Setup-0.2.2.exe",
+  "setup_size": "88.9 MB",
+  "setup_sha256": "",
+  "portable_url": "https://github.com/1z1z0/BlushHub/releases/download/v0.2.2/BlushHub-Portable-0.2.2.exe",
+  "portable_size": "81.8 MB",
+  "guide_url": "https://fastly.jsdelivr.net/gh/1z1z0/BlushHub@main/docs/BlushHub-Codex-Guide.pdf"
+}
