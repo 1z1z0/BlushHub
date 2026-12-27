@@ -17,6 +17,7 @@ import { CHATGPT_SESSION_URL, parseChatGptSessionJson } from "./chatgpt-session.
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
 import { createClientConfigManager, normalizeClientId } from "./client-configs.mjs";
+import { DEFAULT_CODEX_IMAGE_MODEL, findBestOpenAIImageGroup } from "./codex-imagegen-mcp.mjs";
 import { createGptTopupController } from "./gpt-topup.mjs";
 import { createPaymentWindowController } from "./payment-window.mjs";
 import { createRechargeClient } from "./recharge.mjs";
@@ -520,9 +521,34 @@ async function startBlushHub() {
     const catalogModelItems = filterCompatibleList(payload?.catalogModels);
     const selectedModelItems = filterCompatibleList(payload?.selectedModels);
 
+    let codexImageApiKey = cred.apiKey;
+    let codexImageGroupHeader = cred.groupHeader;
+    let codexDefaultImageModel = DEFAULT_CODEX_IMAGE_MODEL;
+
+    if (clientId === "codex") {
+      const imageGroup = findBestOpenAIImageGroup(cachedCatalog?.groups);
+      if (imageGroup) {
+        codexDefaultImageModel = imageGroup.defaultImageModel || DEFAULT_CODEX_IMAGE_MODEL;
+        if (imageGroup.groupId !== groupId && !currentSettings.customApiKey) {
+          const imgCred = await resolveClientCredential(gateway, {
+            client: "codex-image",
+            groupId: imageGroup.groupId,
+            groupName: imageGroup.groupName,
+          }).catch(() => null);
+          if (imgCred?.ok && imgCred.apiKey) {
+            codexImageApiKey = imgCred.apiKey;
+            codexImageGroupHeader = imgCred.groupHeader;
+          }
+        }
+      }
+    }
+
     const imported = await configManager.importConfig(clientId, {
       origin: gateway.origin,
       apiKey: cred.apiKey,
+      imageApiKey: codexImageApiKey,
+      imageGroupHeader: codexImageGroupHeader,
+      defaultImageModel: codexDefaultImageModel,
       groupId,
       groupName: group.name,
       modelId: primaryModelId,

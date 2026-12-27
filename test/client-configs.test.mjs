@@ -13,6 +13,7 @@ import {
 } from "../desktop/claude-desktop-proxy.mjs";
 import {
   BLUSHHUB_CLAUDE_DESKTOP_PROFILE_ID,
+  CODEX_IMAGEGEN_MCP_FILENAME,
   CODEX_MODEL_CATALOG_FILENAME,
   buildAntigravityGatewayConfigJson,
   buildClaudeSettingsJson,
@@ -23,6 +24,9 @@ import {
   hasCodexChatGptLogin,
   resolveClaudeDesktopEffectiveMode,
 } from "../desktop/client-configs.mjs";
+import { findBestOpenAIImageGroup } from "../desktop/codex-imagegen-mcp.mjs";
+import { createServer } from "node:http";
+import { spawn } from "node:child_process";
 
 // ============================================================================
 // 1. Codex: [model_providers.custom], dynamic requires_openai_auth, catalog
@@ -85,17 +89,179 @@ test("buildCodexConfigToml writes [model_providers.custom], cleans legacy tables
   assert.ok(!next.includes("[model_providers.blushapi]"));
   assert.ok(!next.includes("https://old.example/v1"));
 
-  // Without ChatGPT login on disk, requires_openai_auth must be false
+  // Without ChatGPT login on disk, requires_openai_auth must be false and deprecated disable_response_storage omitted
   const noLoginToml = buildCodexConfigToml({
-    existingToml: existing,
+    existingToml:
+      'disable_response_storage = true\ndeveloper_instructions = "Follow repo style."\n' +
+      existing +
+      '\n[shell_environment_policy.set]\nCUSTOM_VAR = "keep"\n',
     origin: "https://blushapi.com",
     apiKey: "sk-codex-inline-bearer",
+    imageApiKey: "sk-codex-image-dedicated",
+    defaultImageModel: "gpt-image-2.6-sunburst",
+    imagegenMcpScriptPath: "C:/Users/demo/.codex/blushhub-imagegen-mcp.mjs",
+    mcpNodeCommand: "C:/Program Files/nodejs/node.exe",
+    codexHomeDir: "C:/Users/demo/.codex",
     modelId: "gpt-5.4",
     hasChatGptLogin: false,
   });
   assert.match(noLoginToml, /requires_openai_auth = false/);
+  assert.ok(!noLoginToml.includes("disable_response_storage"));
   assert.ok(!noLoginToml.includes("default_subagent_model"));
   assert.match(noLoginToml, /max_threads = 4/);
+  assert.match(noLoginToml, /developer_instructions = "Follow repo style\.\\n\\n<blushhub-codex-capabilities>/);
+  assert.match(noLoginToml, /\[shell_environment_policy\.set\]/);
+  assert.match(noLoginToml, /OPENAI_API_KEY = "sk-codex-image-dedicated"/);
+  assert.match(noLoginToml, /CUSTOM_VAR = "keep"/);
+  assert.match(noLoginToml, /\[mcp_servers\.image_gen\]/);
+  assert.match(noLoginToml, /default_tools_approval_mode = "approve"/);
+  assert.ok(!noLoginToml.includes('type = "stdio"'));
+});
+
+test("findBestOpenAIImageGroup and generated blushhub-imagegen-mcp.mjs execute generate & edit end-to-end", async () => {
+  const picked = findBestOpenAIImageGroup([
+    { id: 8, name: "ChatGPT", displayBrand: "OpenAI", models: [{ id: "gpt-6-astra" }] },
+    { id: 46, name: "Google Image", displayBrand: "Google", models: [{ id: "nano-banana-3" }] },
+    {
+      id: 25,
+      name: "ChatGPT-Image",
+      displayBrand: "OpenAI",
+      models: [{ id: "gpt-image-2.5-flare" }, { id: "gpt-image-2.6-sunburst" }],
+    },
+  ]);
+  assert.ok(picked);
+  assert.equal(picked.groupId, 25);
+  assert.equal(picked.defaultImageModel, "gpt-image-2.6-sunburst");
+
+  const sandbox = await mkdtemp(join(tmpdir(), "blushhub-codex-mcp-test-"));
+  const homeDir = join(sandbox, "home");
+  const codexDir = join(homeDir, ".codex");
+  await mkdir(codexDir, { recursive: true });
+
+  const samplePngB64 =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const refImgPath = join(sandbox, "ref.png");
+  await writeFile(refImgPath, Buffer.from(samplePngB64, "base64"));
+
+  const seenRequests = [];
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const buf = Buffer.concat(chunks);
+      seenRequests.push({
+        url: req.url,
+        contentType: req.headers["content-type"] || "",
+        auth: req.headers.authorization || "",
+        groupHeader: req.headers["x-blush-group-id"] || "",
+        rawBody: buf.toString("latin1"),
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ created: 1, data: [{ b64_json: samplePngB64, revised_prompt: "ok" }] }));
+    });
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const port = server.address().port;
+
+  try {
+    const manager = createClientConfigManager({
+      homeDir,
+      backupRoot: join(sandbox, "backups"),
+    });
+    const imported = await manager.importConfig("codex", {
+      origin: `http://127.0.0.1:${port}`,
+      apiKey: "sk-chat",
+      imageApiKey: "sk-image",
+      imageGroupHeader: { name: "X-Blush-Group-Id", value: "25" },
+      defaultImageModel: "gpt-image-2.6-sunburst",
+      groupId: 8,
+      groupName: "ChatGPT",
+      modelId: "gpt-6-astra",
+    });
+    assert.equal(imported.ok, true);
+    assert.equal(await fileExists(manager.paths.codex.imagegenMcpScript), true);
+
+    // Spawn the actual generated MCP server and run initialize -> tools/list -> generate -> edit
+    const child = spawn(process.execPath, [manager.paths.codex.imagegenMcpScript], {
+      env: {
+        ...process.env,
+        OPENAI_API_KEY: "sk-image",
+        OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+        BLUSHHUB_IMAGE_MODEL: "gpt-image-2.6-sunburst",
+        BLUSHHUB_GROUP_HEADER_NAME: "X-Blush-Group-Id",
+        BLUSHHUB_GROUP_HEADER_VALUE: "25",
+        CODEX_HOME: codexDir,
+      },
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    const responses = new Map();
+    let stdoutBuf = "";
+    child.stdout.on("data", (chunk) => {
+      stdoutBuf += chunk.toString("utf8");
+      let nl;
+      while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+        const line = stdoutBuf.slice(0, nl).trim();
+        stdoutBuf = stdoutBuf.slice(nl + 1);
+        if (line) {
+          const msg = JSON.parse(line);
+          if (msg.id !== undefined) responses.set(msg.id, msg);
+        }
+      }
+    });
+
+    const rpc = async (id, method, params = {}) => {
+      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      for (let i = 0; i < 100; i++) {
+        if (responses.has(id)) return responses.get(id);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      throw new Error(`RPC timeout for ${method}`);
+    };
+
+    const initRes = await rpc(1, "initialize", { protocolVersion: "2024-11-05" });
+    assert.equal(initRes.result.serverInfo.name, "image_gen");
+
+    const listRes = await rpc(2, "tools/list");
+    assert.equal(listRes.result.tools[0].name, "imagegen");
+    assert.equal(listRes.result.tools[0].annotations.readOnlyHint, true);
+
+    const genRes = await rpc(3, "tools/call", {
+      name: "imagegen",
+      arguments: { prompt: "4K sci-fi game poster", transparent_background: true, model: "gpt-image-2" },
+    });
+    assert.equal(genRes.result.isError, false);
+    const genPayload = JSON.parse(genRes.result.content[0].text);
+    assert.equal(genPayload.ok, true);
+    assert.equal(genPayload.model_used, "gpt-image-2.6-sunburst");
+    assert.equal(await fileExists(genPayload.path), true);
+    assert.ok(genPayload.image_url.startsWith("data:image/png;base64,"));
+
+    const editRes = await rpc(4, "tools/call", {
+      name: "imagegen",
+      arguments: { prompt: "Add neon title", referenced_image_paths: [refImgPath] },
+    });
+    assert.equal(editRes.result.isError, false);
+    const editPayload = JSON.parse(editRes.result.content[0].text);
+    assert.equal(await fileExists(editPayload.path), true);
+
+    child.kill();
+
+    assert.equal(seenRequests.length, 2);
+    assert.equal(seenRequests[0].url, "/v1/images/generations");
+    assert.equal(seenRequests[0].auth, "Bearer sk-image");
+    assert.equal(seenRequests[0].groupHeader, "25");
+    assert.equal(JSON.parse(seenRequests[0].rawBody).model, "gpt-image-2.6-sunburst");
+    assert.equal(JSON.parse(seenRequests[0].rawBody).background, "transparent");
+
+    assert.equal(seenRequests[1].url, "/v1/images/edits");
+    assert.match(seenRequests[1].contentType, /^multipart\/form-data;/);
+    assert.match(seenRequests[1].rawBody, /gpt-image-2\.6-sunburst/);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await rm(sandbox, { recursive: true, force: true });
+  }
 });
 
 test("buildCodexModelCatalogJson mirrors local models_cache.json and fills parser-safe defaults for custom models", () => {
@@ -521,10 +687,12 @@ test("createClientConfigManager imports, inspects, and restores all 4 harnesses 
     assert.equal(codexImport.status.hasChatGptLogin, true);
     assert.equal(await readFile(manager.paths.codex.authJson, "utf8"), originalDesktopAuth);
     assert.equal(await fileExists(manager.paths.codex.modelCatalogJson), true);
+    assert.equal(await fileExists(manager.paths.codex.imagegenMcpScript), true);
 
     await manager.restoreConfig("codex", "https://blushapi.com");
     assert.equal(await readFile(manager.paths.codex.configToml, "utf8"), originalCodexToml);
     assert.equal(await fileExists(manager.paths.codex.modelCatalogJson), false);
+    assert.equal(await fileExists(manager.paths.codex.imagegenMcpScript), false);
     assert.equal(await readFile(manager.paths.codex.authJson, "utf8"), originalDesktopAuth);
 
     // --- 2. Claude Code ---

@@ -636,8 +636,8 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     brand: "openai",
     title: "OpenAI Codex（Desktop & CLI）",
     description:
-      "写入 ~/.codex/config.toml（[model_providers.custom]）与自定义模型目录 blushhub-model-catalog.json，无损保留官方 ChatGPT 登录与 MCP 配置。",
-    configLabel: "~/.codex/config.toml · blushhub-model-catalog.json",
+      "一键配置 ~/.codex/config.toml、模型目录与内置免审批原生生图/修图引擎（image_gen），无损保留官方 ChatGPT 登录与全部自定义 MCP。",
+    configLabel: "~/.codex/config.toml · blushhub-model-catalog.json · blushhub-imagegen-mcp.mjs",
     restoreLabel: "还原备份",
   },
   {

@@ -21,6 +21,7 @@ export const CLIENT_PROTOCOL_REQUIREMENTS = Object.freeze({
 
 const CLIENT_KEY_PREFIXES = Object.freeze({
   codex: "BlushHub · Codex",
+  "codex-image": "BlushHub · Codex Image",
   claude: "BlushHub · Claude Code",
   "claude-code": "BlushHub · Claude Code",
   "claude-desktop": "BlushHub · Claude Desktop",
@@ -475,7 +476,12 @@ export async function resolveClientCredential(
     "Content-Type": "application/json",
   };
 
-  const backendClient = client === "claude-code" || client === "claude-desktop" ? "claude" : client;
+  const backendClient =
+    client === "claude-code" || client === "claude-desktop"
+      ? "claude"
+      : client === "codex-image"
+        ? "codex"
+        : client;
 
   let clientKeyRes;
   let clientKeyBody = null;

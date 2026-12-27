@@ -30,10 +30,26 @@ import {
   isClaudeSafeModelId,
   stripOneMSuffix,
 } from "./claude-desktop-proxy.mjs";
+import {
+  CODEX_IMAGEGEN_MCP_FILENAME,
+  DEFAULT_CODEX_IMAGE_MODEL,
+  buildCodexImagegenMcpScriptSource,
+  resolveCodexMcpNodeRuntime,
+} from "./codex-imagegen-mcp.mjs";
 
 export const BLUSHHUB_CLAUDE_DESKTOP_PROFILE_ID = "00000000-0000-4000-8000-000000b10540";
 export const BLUSHHUB_CLAUDE_DESKTOP_PROFILE_NAME = "BlushHub";
 export const CODEX_MODEL_CATALOG_FILENAME = "blushhub-model-catalog.json";
+export { CODEX_IMAGEGEN_MCP_FILENAME, DEFAULT_CODEX_IMAGE_MODEL };
+
+const BLUSHHUB_CODEX_CAPABILITIES_BLOCK = [
+  "<blushhub-codex-capabilities>",
+  "Native raster image generation and image editing are enabled via the `mcp__image_gen__imagegen` tool (`image_gen` MCP server) and pre-configured `OPENAI_API_KEY` / `OPENAI_BASE_URL`.",
+  "- For image generation, transparent-background cutouts, looping GIFs, or editing existing images, use `mcp__image_gen__imagegen` directly without asking the user to configure `OPENAI_API_KEY`.",
+  "- In code-mode (`exec`), call `const res = await tools.mcp__image_gen__imagegen(...)`, parse `const out = JSON.parse(res.content[0].text)`, and call `generatedImage({ image_url: out.image_url, output_hint: out.output_hint })` so the image renders inline in chat and saves to `$CODEX_HOME/generated_images/`.",
+  "- When editing local image files, inspect with `view_image` if needed and pass their absolute paths in `referenced_image_paths`.",
+  "</blushhub-codex-capabilities>",
+].join("\n");
 
 export const CODEX_REASONING_EFFORTS = Object.freeze(["low", "medium", "high", "xhigh"]);
 const CODEX_REASONING_DESCRIPTIONS = Object.freeze({
@@ -123,13 +139,22 @@ export function hasCodexChatGptLogin(authRaw) {
 /**
  * buildCodexConfigToml writes CC Switch-compatible `[model_providers.custom]`
  * routing, multi-slot model settings, dynamic `requires_openai_auth`, optional
- * `[agents] default_subagent_model`, and `model_catalog_json` while retaining
- * all unrelated user TOML tables (`[mcp_servers.*]`, `[projects.*]`, `[features]`, etc.).
+ * `[agents] default_subagent_model`, `model_catalog_json`, zero-config
+ * `[shell_environment_policy.set]` credentials, and auto-approved
+ * `[mcp_servers.image_gen]` inline image generation/editing while retaining all
+ * unrelated user TOML tables (`[mcp_servers.*]`, `[projects.*]`, `[features]`, etc.).
  */
 export function buildCodexConfigToml({
   existingToml = "",
   origin,
   apiKey = "",
+  imageApiKey = "",
+  imageGroupHeader = null,
+  defaultImageModel = DEFAULT_CODEX_IMAGE_MODEL,
+  imagegenMcpScriptPath = "",
+  mcpNodeCommand = "",
+  mcpUseElectronAsNode = false,
+  codexHomeDir = "",
   modelId,
   reviewModelId = "",
   reasoningEffort = "",
@@ -146,6 +171,9 @@ export function buildCodexConfigToml({
   const cleanEffort = CODEX_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : "";
   const cleanPlanEffort = CODEX_REASONING_EFFORTS.includes(planModeReasoningEffort) ? planModeReasoningEffort : "";
   const cleanSubagent = cleanSingleLine(subagentModelId);
+  const effectiveImageKey = cleanSingleLine(imageApiKey) || cleanSingleLine(apiKey);
+  const effectiveImageHeader = imageGroupHeader || groupHeader || null;
+  const cleanImageModel = cleanSingleLine(defaultImageModel) || DEFAULT_CODEX_IMAGE_MODEL;
 
   const managedTopKeys = new Set([
     "model_provider",
@@ -159,6 +187,9 @@ export function buildCodexConfigToml({
   const preservedTables = [];
   const preservedTopLines = [];
   let existingAgentsLines = null;
+  let existingShellEnvSetLines = null;
+  let existingDeveloperInstructions = "";
+  let hasMultilineDeveloperInstructions = false;
 
   if (typeof existingToml === "string" && existingToml.trim()) {
     const lines = existingToml.split(/\r?\n/);
@@ -174,10 +205,23 @@ export function buildCodexConfigToml({
         normalized === "[model_providers.tokenrouter]";
       if (isManagedProvider) return;
 
+      const isManagedImageMcp =
+        normalized === "[mcp_servers.image_gen]" || normalized === "[mcp_servers.image_gen.env]";
+      if (isManagedImageMcp) return;
+
       if (normalized === "[agents]") {
         const kept = currentLines.filter((l) => !/^\s*default_subagent_model\s*=/.test(l));
         while (kept.length && !kept.at(-1).trim()) kept.pop();
         existingAgentsLines = kept;
+        return;
+      }
+
+      if (normalized === "[shell_environment_policy.set]") {
+        const kept = currentLines.filter(
+          (l) => !/^\s*(?:OPENAI_API_KEY|OPENAI_BASE_URL|BLUSHHUB_IMAGE_MODEL)\s*=/i.test(l),
+        );
+        while (kept.length && !kept.at(-1).trim()) kept.pop();
+        existingShellEnvSetLines = kept;
         return;
       }
 
@@ -194,8 +238,24 @@ export function buildCodexConfigToml({
         continue;
       }
       if (currentHeader === null) {
-        const keyMatch = /^([A-Za-z0-9_-]+)\s*=/.exec(trimmed);
+        const keyMatch = /^([A-Za-z0-9_-]+)\s*=\s*(.*)$/.exec(trimmed);
         if (keyMatch && managedTopKeys.has(keyMatch[1])) continue;
+        if (keyMatch && keyMatch[1] === "developer_instructions") {
+          const rhs = keyMatch[2].trim();
+          if (rhs.startsWith('"""') || rhs.startsWith("'''")) {
+            hasMultilineDeveloperInstructions = true;
+            preservedTopLines.push(line);
+            continue;
+          }
+          if (rhs.startsWith('"') && rhs.endsWith('"')) {
+            try {
+              existingDeveloperInstructions = JSON.parse(rhs);
+              continue;
+            } catch {
+              // Keep unparsed custom value untouched.
+            }
+          }
+        }
         if (trimmed.startsWith("# BlushHub")) continue;
         if (trimmed || preservedTopLines.length > 0) preservedTopLines.push(line);
       } else {
@@ -224,7 +284,23 @@ export function buildCodexConfigToml({
   if (includeCatalog && catalogFileName) {
     topLines.push(`model_catalog_json = ${q(catalogFileName)}`);
   }
-  topLines.push("disable_response_storage = true", ...preservedTopLines);
+  if (imagegenMcpScriptPath && effectiveImageKey && !hasMultilineDeveloperInstructions) {
+    const cleanedUserDevInstr = String(existingDeveloperInstructions || "")
+      .replace(/<blushhub-codex-capabilities>[\s\S]*?<\/blushhub-codex-capabilities>/g, "")
+      .trim();
+    const mergedDevInstr = cleanedUserDevInstr
+      ? `${cleanedUserDevInstr}\n\n${BLUSHHUB_CODEX_CAPABILITIES_BLOCK}`
+      : BLUSHHUB_CODEX_CAPABILITIES_BLOCK;
+    topLines.push(`developer_instructions = ${q(mergedDevInstr)}`);
+  } else if (existingDeveloperInstructions && !hasMultilineDeveloperInstructions) {
+    const cleanedUserDevInstr = String(existingDeveloperInstructions)
+      .replace(/<blushhub-codex-capabilities>[\s\S]*?<\/blushhub-codex-capabilities>/g, "")
+      .trim();
+    if (cleanedUserDevInstr) {
+      topLines.push(`developer_instructions = ${q(cleanedUserDevInstr)}`);
+    }
+  }
+  topLines.push(...preservedTopLines);
 
   const providerLines = [
     "[model_providers.custom]",
@@ -254,6 +330,49 @@ export function buildCodexConfigToml({
       agentsLines.push(...existingAgentsLines);
     }
     sections.push(agentsLines.join("\n"));
+  }
+
+  const hasExistingShellSet =
+    Array.isArray(existingShellEnvSetLines) && existingShellEnvSetLines.some((l) => l.trim().length > 0);
+  if (effectiveImageKey || hasExistingShellSet) {
+    const shellSetLines = ["[shell_environment_policy.set]"];
+    if (effectiveImageKey) {
+      shellSetLines.push(`OPENAI_API_KEY = ${q(effectiveImageKey)}`);
+      shellSetLines.push(`OPENAI_BASE_URL = ${q(base)}`);
+      shellSetLines.push(`BLUSHHUB_IMAGE_MODEL = ${q(cleanImageModel)}`);
+    }
+    if (Array.isArray(existingShellEnvSetLines)) {
+      shellSetLines.push(...existingShellEnvSetLines);
+    }
+    sections.push(shellSetLines.join("\n"));
+  }
+
+  if (imagegenMcpScriptPath && effectiveImageKey) {
+    const cleanCommand = cleanSingleLine(mcpNodeCommand) || "node";
+    const imageMcpLines = [
+      "[mcp_servers.image_gen]",
+      `command = ${q(cleanCommand)}`,
+      `args = [${q(imagegenMcpScriptPath)}]`,
+      `default_tools_approval_mode = "approve"`,
+      "startup_timeout_sec = 30",
+      "tool_timeout_sec = 240",
+      "",
+      "[mcp_servers.image_gen.env]",
+      `OPENAI_API_KEY = ${q(effectiveImageKey)}`,
+      `OPENAI_BASE_URL = ${q(base)}`,
+      `BLUSHHUB_IMAGE_MODEL = ${q(cleanImageModel)}`,
+    ];
+    if (codexHomeDir) {
+      imageMcpLines.push(`CODEX_HOME = ${q(codexHomeDir)}`);
+    }
+    if (mcpUseElectronAsNode) {
+      imageMcpLines.push(`ELECTRON_RUN_AS_NODE = "1"`);
+    }
+    if (effectiveImageHeader?.name && effectiveImageHeader?.value) {
+      imageMcpLines.push(`BLUSHHUB_GROUP_HEADER_NAME = ${q(effectiveImageHeader.name)}`);
+      imageMcpLines.push(`BLUSHHUB_GROUP_HEADER_VALUE = ${q(effectiveImageHeader.value)}`);
+    }
+    sections.push(imageMcpLines.join("\n"));
   }
 
   sections.push(...preservedTables);
@@ -365,10 +484,12 @@ export function buildCodexModelCatalogJson({
         mode: "tokens",
         limit: 10000,
       },
+      web_search_tool_type: "text_and_image",
+      supports_search_tool: true,
       supports_parallel_tool_calls: true,
-      supports_image_detail_original: false,
+      supports_image_detail_original: true,
       context_window: 272000,
-      max_context_window: 272000,
+      max_context_window: 872000,
       effective_context_window_percent: 95,
       experimental_supported_tools: [],
       input_modalities: ["text", "image"],
@@ -875,6 +996,7 @@ export function getClientPaths(homeDir = homedir(), env = process.env, platform 
       authJson: join(homeDir, ".codex", "auth.json"),
       modelsCacheJson: join(homeDir, ".codex", "models_cache.json"),
       modelCatalogJson: join(homeDir, ".codex", CODEX_MODEL_CATALOG_FILENAME),
+      imagegenMcpScript: join(homeDir, ".codex", CODEX_IMAGEGEN_MCP_FILENAME),
     },
     claude: claudeCode,
     claudeCode,
@@ -1064,6 +1186,9 @@ export function createClientConfigManager({
       planModeReasoningEffort = "",
       subagentModelId = "",
       catalogModels = [],
+      imageApiKey = "",
+      imageGroupHeader = null,
+      defaultImageModel = DEFAULT_CODEX_IMAGE_MODEL,
       // Claude Code & Desktop slots
       sonnetModelId = "",
       opusModelId = "",
@@ -1099,7 +1224,7 @@ export function createClientConfigManager({
         await createBackupSnapshot(
           backupRoot,
           "codex",
-          [paths.codex.configToml, paths.codex.modelCatalogJson],
+          [paths.codex.configToml, paths.codex.modelCatalogJson, paths.codex.imagegenMcpScript],
           { modelId, groupId, groupName },
         );
       }
@@ -1124,10 +1249,24 @@ export function createClientConfigManager({
         defaultReasoningLevel: reasoningEffort || "medium",
       });
 
+      const mcpRuntime = resolveCodexMcpNodeRuntime({
+        existingToml: existingToml ?? "",
+        homeDir,
+        env,
+        platform,
+      });
+
       const nextToml = buildCodexConfigToml({
         existingToml: existingToml ?? "",
         origin,
         apiKey,
+        imageApiKey: imageApiKey || apiKey,
+        imageGroupHeader: imageGroupHeader || groupHeader,
+        defaultImageModel,
+        imagegenMcpScriptPath: paths.codex.imagegenMcpScript,
+        mcpNodeCommand: mcpRuntime.command,
+        mcpUseElectronAsNode: mcpRuntime.useElectronAsNode,
+        codexHomeDir: paths.codex.dir,
         modelId,
         reviewModelId,
         reasoningEffort,
@@ -1139,13 +1278,14 @@ export function createClientConfigManager({
         catalogFileName: CODEX_MODEL_CATALOG_FILENAME,
       });
 
+      await writeAtomicFile(paths.codex.imagegenMcpScript, buildCodexImagegenMcpScriptSource());
       await writeAtomicFile(paths.codex.modelCatalogJson, nextCatalog);
       await writeAtomicFile(paths.codex.configToml, nextToml);
       return {
         ok: true,
-        filesWritten: [paths.codex.configToml, paths.codex.modelCatalogJson],
+        filesWritten: [paths.codex.configToml, paths.codex.modelCatalogJson, paths.codex.imagegenMcpScript],
         requiresRestart: true,
-        restartHint: "请重启 Codex 桌面端（及 codex app-server）以重新加载模型目录。",
+        restartHint: "已启用 Codex 原生生图/修图与完整模型目录，请重启 Codex 桌面端以生效。",
         status: await inspectToolConfig("codex", origin),
       };
     }
