@@ -37,6 +37,8 @@ export const OFFICIAL_DOWNLOAD_URLS = Object.freeze({
 });
 
 const FALLBACK_DIRECT_INSTALLER_URLS = Object.freeze({
+  codex: "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix",
+  codexArm64: "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-arm64.msix",
   claude: "https://claude.ai/api/desktop/win32/x64/exe/latest/redirect",
 });
 
@@ -341,6 +343,8 @@ export async function resolveRemoteManifestEntry(
         signal: timeoutCtrl.signal,
       });
       if (!res.ok) continue;
+      const contentType = (res.headers?.get?.("content-type") || "").toLowerCase();
+      if (contentType.includes("text/html")) continue;
       const data = await res.json();
       const container =
         data?.data?.packages && typeof data.data.packages === "object"
@@ -929,11 +933,11 @@ export function createToolInstaller({
     { expectedSha256 = null, allowMirrorWithSha256 = false, sourceLabel = "官方源", signal } = {},
   ) {
     if (allowMirrorWithSha256) {
-      if (!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) {
-        throw new Error("镜像清单缺少有效的官方 SHA-256 校验值，已拒绝下载。");
-      }
       if (!validateMirrorDownloadUrl(url)) {
         throw new Error("镜像下载链接不满足 HTTPS 安全规范。");
+      }
+      if ((!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) && !isTrustedInstallerUrl(url)) {
+        throw new Error("镜像清单缺少有效的官方 SHA-256 校验值，已拒绝下载。");
       }
     } else if (!isTrustedInstallerUrl(url)) {
       throw new Error("安装包直链不在官方可信域名白名单内。");
@@ -946,12 +950,21 @@ export function createToolInstaller({
     if (!res.ok || !res.body) {
       throw new Error(`下载安装包失败（HTTP ${res.status}）`);
     }
+    const respType = (res.headers?.get?.("content-type") || "").toLowerCase();
+    if (respType.includes("text/html")) {
+      void res.body.cancel?.().catch(() => {});
+      throw new Error("下载节点返回了网页 HTML 而非二进制安装包。");
+    }
 
     const finalUrl = res.url || url;
     if (allowMirrorWithSha256) {
       if (!validateMirrorDownloadUrl(finalUrl)) {
         void res.body.cancel?.().catch(() => {});
         throw new Error("镜像重定向目标地址不满足 HTTPS 安全规范。");
+      }
+      if ((!expectedSha256 || !SHA256_HEX_RE.test(expectedSha256)) && !isTrustedInstallerUrl(finalUrl)) {
+        void res.body.cancel?.().catch(() => {});
+        throw new Error("镜像重定向目标不在官方白名单内且缺少 SHA-256 校验值。");
       }
     } else if (!isTrustedInstallerUrl(finalUrl)) {
       void res.body.cancel?.().catch(() => {});
@@ -1271,9 +1284,54 @@ Write-Output "MSIX 桌面包部署完成。"
           join(process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local"), "Microsoft", "WindowsApps", "winget.exe"),
         ])) ?? (await locateOnPath("winget.exe"));
 
-      // 3A. OpenAI Codex Desktop App (`9PLM9XGG6VKS`)
+      // 3A. OpenAI Codex Desktop App (Official direct MSIX first -> bypasses China Microsoft Store GeoId block!)
       if (target === "codex") {
-        emit("codex", "resolving", "正在通过微软官方商店国内直连 CDN 准备 OpenAI Codex 桌面客户端…", { percent: 12 });
+        const directMsixUrl =
+          process.arch === "arm64"
+            ? FALLBACK_DIRECT_INSTALLER_URLS.codexArm64
+            : FALLBACK_DIRECT_INSTALLER_URLS.codex;
+        if (directMsixUrl && isTrustedInstallerUrl(directMsixUrl)) {
+          emit(
+            "codex",
+            "resolving",
+            "正在连接 OpenAI 官方 CDN 免商店直连下载 Codex 桌面版 MSIX 安装包…",
+            { percent: 8 },
+          );
+          const dlDir = join(tmpdir(), "blushhub-installers");
+          await mkdir(dlDir, { recursive: true });
+          const msixDest = join(dlDir, `codex-desktop-${Date.now()}.msix`);
+          try {
+            let remoteVersion = null;
+            try {
+              const headRes = await fetcher(directMsixUrl, { method: "HEAD", signal: controller.signal });
+              remoteVersion = headRes.headers?.get?.("x-ms-meta-package_version") || null;
+            } catch {}
+            await downloadFileWithProgress("codex", directMsixUrl, msixDest, {
+              expectedSha256: null,
+              allowMirrorWithSha256: false,
+              sourceLabel: "OpenAI 官方 CDN",
+              signal: controller.signal,
+            });
+            return await executeLocalPackage("codex", msixDest, {
+              installerType: "msix",
+              version: remoteVersion,
+              skipVerify: true,
+            });
+          } catch (directErr) {
+            if (controller.signal.aborted) throw directErr;
+            const reason = directErr instanceof Error ? directErr.message : "连接异常";
+            emit(
+              "codex",
+              "resolving",
+              `官方 MSIX 直链下载失败（${reason}），正在尝试微软官方商店备用通道…`,
+              { percent: 12 },
+            );
+          } finally {
+            await rm(msixDest, { force: true }).catch(() => {});
+          }
+        }
+
+        emit("codex", "resolving", "正在通过微软官方商店准备 OpenAI Codex 桌面客户端…", { percent: 14 });
         if (wingetPath) {
           const storeInstall = await runInstallerProcess("codex", wingetPath, [
             "install",

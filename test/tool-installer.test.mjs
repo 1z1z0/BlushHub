@@ -124,6 +124,16 @@ test("resolveRemoteManifestEntry requires official 64-hex SHA-256 on domestic mi
   assert.equal(acceptedWithSha.installerType, "msix");
   assert.equal(acceptedWithSha.sha256, validSha);
   assert.equal(inferInstallerType(acceptedWithSha.url), "msix");
+
+  const ignoredSpaHtml = await resolveRemoteManifestEntry("codex", {
+    manifestUrls: ["https://blushapi.com/installers.json"],
+    fetcher: async () =>
+      new Response("<!doctype html><html><body>SPA</body></html>", {
+        status: 200,
+        headers: { "Content-Type": "text/html; charset=utf-8" },
+      }),
+  });
+  assert.equal(ignoredSpaHtml, null);
 });
 
 test("mirror SHA-256 mismatch aborts tampered mirror binary and settings validate installerManifestUrl", async () => {

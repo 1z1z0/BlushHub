@@ -154,21 +154,53 @@ async function main() {
     };
   }
 
-  // Also scan outDir for any manually placed OpenAI.Codex `.msix` / `.msixbundle` / `.exe`
+  // Also scan outDir for any locally downloaded OpenAI.Codex `.msix` / `.msixbundle` / `.exe`,
+  // or probe OpenAI's official direct MSIX endpoint if not cached locally.
+  const CODEX_OFFICIAL_MSIX_URL = "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix";
+  let codexRemoteVersion = "";
+  try {
+    const head = await fetch(CODEX_OFFICIAL_MSIX_URL, { method: "HEAD" });
+    if (head.ok) {
+      codexRemoteVersion = (head.headers.get("x-ms-meta-package_version") || "").trim();
+    }
+  } catch {}
+
+  if (opts.download) {
+    const codexVerTag = (codexRemoteVersion || "latest").replace(/[^0-9a-zA-Z._-]/g, "_");
+    const codexDest = join(opts.outDir, `OpenAI.Codex-${codexVerTag}-x64.msix`);
+    if (!(await fileExists(codexDest))) {
+      await downloadAndVerify(CODEX_OFFICIAL_MSIX_URL, codexDest, null);
+    }
+  }
+
   const files = await readdir(opts.outDir);
-  const codexLocal = files.find((f) => /^(?:openai\.codex|codex|chatgpt).*\.(?:msixbundle|msix|exe)$/i.test(f));
+  const codexLocal = files
+    .filter((f) => /^(?:openai\.codex|codex|chatgpt).*\.(?:msixbundle|msix|exe)$/i.test(f))
+    .sort()
+    .pop();
   if (codexLocal) {
     const fullCodex = join(opts.outDir, codexLocal);
     const sha256 = await computeFileSha256(fullCodex);
     const verMatch = /(\d+\.\d+\.\d+(?:\.\d+)?)/.exec(codexLocal);
+    const version = verMatch?.[1] || codexRemoteVersion || "latest";
     packages.codex = {
-      version: verMatch?.[1] || "latest",
+      version,
       fileName: codexLocal,
-      ...(opts.baseUrl ? { url: `${opts.baseUrl}/${codexLocal}` } : {}),
+      url: opts.baseUrl ? `${opts.baseUrl}/${codexLocal}` : CODEX_OFFICIAL_MSIX_URL,
+      upstreamUrl: CODEX_OFFICIAL_MSIX_URL,
       sha256,
       installerType: inferInstallerType(codexLocal),
     };
     console.log(`已识别本地 Codex 离线包: ${codexLocal} (SHA-256: ${sha256})`);
+  } else if (codexRemoteVersion) {
+    packages.codex = {
+      version: codexRemoteVersion,
+      fileName: `OpenAI.Codex-${codexRemoteVersion}-x64.msix`,
+      url: CODEX_OFFICIAL_MSIX_URL,
+      upstreamUrl: CODEX_OFFICIAL_MSIX_URL,
+      installerType: "msix",
+    };
+    console.log(`已写入 OpenAI 官方 Codex MSIX 直链: v${codexRemoteVersion}`);
   }
 
   const manifest = {
