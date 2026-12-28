@@ -62,7 +62,7 @@ export interface InstallDrawerState {
   lines: string[];
 }
 
-export type ClientBusyAction = "importing" | "restoring";
+export type ClientBusyAction = "importing" | "restoring" | "clearing";
 
 interface ToolsViewProps {
   unit: BalanceUnit;
@@ -79,7 +79,7 @@ interface ToolsViewProps {
   busyClients: Partial<Record<ClientId, ClientBusyAction>>;
   onUpdateDraft: <K extends ClientId>(clientId: K, patch: Partial<ToolSelectionsMap[K]>) => void;
   onImportClient: (payload: ImportToolConfigPayload, title: string) => Promise<void>;
-  onRestoreClient: (clientId: ClientId, title: string) => Promise<void>;
+  onRestoreClient: (target: ClientId | "all", mode: "backup" | "official") => Promise<void>;
   onRefreshAll: () => void;
   onTriggerInstall: (target: InstallerTarget, title: string) => void;
   onInstallLocalFile: (target: InstallerTarget, title: string) => void;
@@ -195,6 +195,16 @@ export function ToolsView({
           </p>
         </div>
         <div className={s.rowControls}>
+          <Button
+            type="button"
+            variant="soft"
+            color="gray"
+            disabled={togglingProxy || Object.keys(busyClients).length > 0}
+            onClick={() => void onRestoreClient("all", "official")}
+          >
+            <RotateCcw size={14} />
+            清空所有接入配置，切回官方
+          </Button>
           <Button type="button" variant="soft" color="gray" disabled={refreshing} onClick={onRefreshAll}>
             <RefreshCw size={14} />
             {refreshing ? "正在刷新…" : "刷新检测与模型目录"}
@@ -289,10 +299,7 @@ export function ToolsView({
         })();
 
         const backupNote = cfg?.backupAt ? `最近备份 ${formatDateTime(cfg.backupAt)}` : "";
-        const canRestore =
-          clientId === "claude-desktop" || clientId === "antigravity"
-            ? Boolean(cfg?.hasBackup || cfg?.configured)
-            : Boolean(cfg?.hasBackup);
+        const canRestore = (clientId === "codex" || clientId === "claude-code") && cfg?.hasBackup;
 
         // Compute primary model & import payload per harness
         const codexDraft = drafts.codex;
@@ -605,7 +612,7 @@ export function ToolsView({
                         type="button"
                         variant="soft"
                         color={effectiveProxyStatus.running ? "red" : "green"}
-                        disabled={togglingProxy}
+                        disabled={togglingProxy || Boolean(busyClients[clientId])}
                         onClick={() =>
                           void handleProxyToggle(effectiveProxyStatus.running ? "stop" : "start")
                         }
@@ -1260,13 +1267,22 @@ export function ToolsView({
                     variant="soft"
                     color="gray"
                     disabled={Boolean(busyClients[clientId])}
-                    onClick={() => void onRestoreClient(clientId, spec.title)}
+                    onClick={() => void onRestoreClient(clientId, "backup")}
                   >
                     <RotateCcw size={14} />
-                    {busyClients[clientId] === "restoring" ? "正在还原…" : spec.restoreLabel}
+                    {busyClients[clientId] === "restoring" ? "正在还原…" : "还原备份"}
                   </Button>
                 )}
 
+                <Button
+                  type="button"
+                  variant="soft"
+                  color="gray"
+                  disabled={Boolean(busyClients[clientId]) || (clientId === "claude-desktop" && togglingProxy)}
+                  onClick={() => void onRestoreClient(clientId, "official")}
+                >
+                  {busyClients[clientId] === "clearing" ? "正在清空…" : "切回官方配置"}
+                </Button>
                 <Button
                   type="button"
                   disabled={!canSubmit || Boolean(busyClients[clientId])}

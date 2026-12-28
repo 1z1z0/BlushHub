@@ -15,13 +15,13 @@
 2. **协议感知的一键模型导入与无损备份还原**
    - **自动拉取账号权限目录**：登录 BlushAPI 后实时同步当前账号已授权的模型分组、计费倍率与支持协议（`openai_responses`、`anthropic_messages`、`gemini_generate_content`），自动过滤不兼容分组。
    - **非破坏性配置合并**：
-     - **Codex CLI**：更新 `~/.codex/config.toml` 的 `[model_providers.blushapi]` 与 `~/.codex/auth.json`，完整保留用户原有的 `[mcp_servers.*]` 与 `[projects.*]` 配置。
+     - **Codex** 使用 `~/.codex/config.toml` 的 `[model_providers.custom]`，保留 `auth.json` 中的官方登录信息、项目设置及无关 MCP。
      - **Claude Code**：更新 `~/.claude/settings.json` 的 `env` 字段（支持可选 Opus / Haiku 分层模型与 `/antigravity` 路由前缀）并标记 `~/.claude.json` 完成引导，完整保留原有权限规则、Hooks 与插件。
-     - **Antigravity（官方合规双通道）**：
-       1. 向 `~/.gemini/antigravity-cli/settings.json` 写入官方 `customModelsConfig`（`gemini-api://...`）并配置用户级 `GEMINI_API_KEY`。
-       2. 向 `~/.gemini/config/plugins/blushapi/` 注入零第三方依赖的 **BlushAPI 中转桥接插件**（含 stdio MCP 服务 `blushapi_list_models` / `blushapi_chat` 与 Skill），在 Antigravity 桌面端即可直接调用中转站任意模型。
+     - **Claude 桌面端** 支持直连与内置本地代理，切回官方时恢复 1p 模式并停用代理、清除代理凭据。
+     - **Antigravity** 使用 `~/.gemini/config/config.json` 的 `gateway` 和 `models` 字段，保留插件和其他用户设置。
    - **专属持久密钥与平滑兼容回退**：优先调用 `POST /api/v1/desktop/client-keys` 签发/复用对应分组的永久密钥；若连接的网关尚未升级该接口，自动无缝回退至桌面复合密钥 + `X-Blush-Group-Id` 分组路由头，开箱即用。
-   - **字节级快照与一键还原**：每次写入前自动备份原配置文件，随时可一键恢复导入前状态。
+   - **还原备份** 可将 Codex 或 Claude Code 恢复到上次导入前的状态。多次导入后，该备份可能仍包含中转配置。
+   - **切回官方配置** 可单独操作，也可在登录页或客户端接入页选择「清空所有接入配置」。先退出相关客户端，再确认清除本地接入地址、密钥和模型覆盖项（含手动填写的同名字段）。BlushHub 会另存安全快照，保留原备份和官方登录信息。重新打开客户端，按提示登录官方账号即可。此操作不会修改系统环境变量或撤销服务端密钥。
 
 3. **客户端内置额度查询、在线扫码充值与兑换码核销**
    - 顶部与侧栏实时显示当前可用美元额度与生效订阅套餐。

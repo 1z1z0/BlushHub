@@ -300,6 +300,7 @@ export interface ImportToolConfigResult {
 
 export interface RestoreToolConfigResult {
   ok: boolean;
+  canceled?: boolean;
   error?: string;
   restoredFrom?: string;
   switchedToOfficial?: boolean;
@@ -620,6 +621,7 @@ export interface BlushHubBridge {
   cancelInstall: () => Promise<BasicActionResult>;
   importToolConfig: (payload: ImportToolConfigPayload) => Promise<ImportToolConfigResult>;
   restoreToolConfig: (clientId: ClientId) => Promise<RestoreToolConfigResult>;
+  switchToOfficial: (target: ClientId | "all") => Promise<RestoreToolConfigResult>;
   launchTool: (target: InstallerTarget | ClientId) => Promise<BasicActionResult>;
   openOfficialDocs: (target: InstallerTarget | ClientId) => Promise<BasicActionResult>;
   onInstallProgress: (handler: (progress: InstallProgressEvent) => void) => () => void;
@@ -710,7 +712,6 @@ export interface ToolSpec {
   title: string;
   description: string;
   configLabel: string;
-  restoreLabel: string;
 }
 
 export const CLIENT_PROTOCOLS: Record<ClientId | "antigravity:openai", readonly string[]> = {
@@ -730,7 +731,6 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     description:
       "一键配置 ~/.codex/config.toml、模型目录与内置免审批原生生图/修图引擎（image_gen），无损保留官方 ChatGPT 登录与全部自定义 MCP。",
     configLabel: "~/.codex/config.toml · blushhub-model-catalog.json · blushhub-imagegen-mcp.mjs",
-    restoreLabel: "还原备份",
   },
   {
     id: "claude-code",
@@ -740,7 +740,6 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     description:
       "独立配置主模型、Sonnet / Opus / Fable / Haiku 档位及子 Agent 模型，自动清理冲突环境变量，完整保留 hooks、plugins 与 permissions。",
     configLabel: "~/.claude/settings.json",
-    restoreLabel: "还原备份",
   },
   {
     id: "claude-desktop",
@@ -750,7 +749,6 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     description:
       "支持直连模式（claude-* 模型免后台常驻）与内置本机轻量路由代理（可运行 deepseek-flash 等任意非 Claude 模型并完整透传 SSE 流）。",
     configLabel: "%LOCALAPPDATA%\\Claude-3p\\configLibrary",
-    restoreLabel: "切回官方 (1p)",
   },
   {
     id: "antigravity",
@@ -760,7 +758,6 @@ export const TOOL_SPECS: readonly ToolSpec[] = [
     description:
       "直接写入 ~/.gemini/config/config.json 原生 Enterprise Gateway，支持 Gemini 原生（genai）与 OpenAI 兼容双协议及 Gemini 4 思考档位变体。",
     configLabel: "~/.gemini/config/config.json",
-    restoreLabel: "切回官方登录",
   },
 ];
 

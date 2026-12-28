@@ -120,6 +120,26 @@ export function normalizeClientId(clientId) {
   return clientId;
 }
 
+export const CLIENT_NAMES = Object.freeze({
+  codex: "Codex",
+  "claude-code": "Claude Code",
+  "claude-desktop": "Claude 桌面端",
+  antigravity: "Antigravity",
+});
+
+// Reserve every affected client synchronously so a batch reset cannot race
+// an import (including credentials still being fetched in the main process).
+export function createClientLock() {
+  const pending = new Map();
+  return (target, fn) => {
+    const keys = target === "all" ? Object.keys(CLIENT_NAMES) : [normalizeClientId(target)];
+    const next = Promise.all(keys.map((key) => pending.get(key))).then(fn);
+    const tail = next.catch(() => {});
+    for (const key of keys) pending.set(key, tail);
+    return next;
+  };
+}
+
 function parseJsonObjectOrEmpty(raw) {
   if (!raw) return {};
   try {
@@ -433,38 +453,7 @@ export function hasCodexChatGptLogin(authRaw) {
   return hasAccess || hasRefresh;
 }
 
-export function buildCodexConfigToml({
-  existingToml = "",
-  origin,
-  apiKey = "",
-  enableImageGen = true,
-  imageApiKey = "",
-  imageGroupHeader = null,
-  defaultImageModel = DEFAULT_CODEX_IMAGE_MODEL,
-  imagegenMcpScriptPath = "",
-  mcpNodeCommand = "",
-  mcpUseElectronAsNode = false,
-  codexHomeDir = "",
-  modelId,
-  reviewModelId = "",
-  reasoningEffort = "",
-  planModeReasoningEffort = "",
-  subagentModelId = "",
-  hasChatGptLogin = false,
-  groupHeader = null,
-  includeCatalog = true,
-  catalogFileName = CODEX_MODEL_CATALOG_FILENAME,
-}) {
-  const base = `${normalizeGatewayRoot(origin)}/v1`;
-  const cleanModel = cleanSingleLine(modelId);
-  const cleanReviewModel = cleanSingleLine(reviewModelId) || cleanModel;
-  const cleanEffort = CODEX_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : "";
-  const cleanPlanEffort = CODEX_REASONING_EFFORTS.includes(planModeReasoningEffort) ? planModeReasoningEffort : "";
-  const cleanSubagent = cleanSingleLine(subagentModelId);
-  const effectiveImageKey = enableImageGen === false ? "" : cleanSingleLine(imageApiKey) || cleanSingleLine(apiKey);
-  const effectiveImageHeader = enableImageGen === false ? null : imageGroupHeader || groupHeader || null;
-  const cleanImageModel = cleanSingleLine(defaultImageModel) || DEFAULT_CODEX_IMAGE_MODEL;
-
+function splitCodexConfig(existingToml, { official = false } = {}) {
   const managedTopKeys = new Set([
     "model_provider",
     "model",
@@ -480,8 +469,10 @@ export function buildCodexConfigToml({
   let existingShellEnvSetLines = null;
   let existingDeveloperInstructions = "";
   let hasUnparsedDeveloperInstructions = false;
+  let hasConnectionSettings = false;
 
   const cleanedToml = stripUtf8Bom(typeof existingToml === "string" ? existingToml : "");
+  const managedImageMcp = !official || cleanedToml.includes(CODEX_IMAGEGEN_MCP_FILENAME);
   if (cleanedToml.trim()) {
     const lines = cleanedToml.split(/\r?\n/);
     let currentHeaderRaw = null;
@@ -492,15 +483,13 @@ export function buildCodexConfigToml({
 
     const flushSection = () => {
       if (!currentHeaderNorm) return;
-      const isManagedProvider =
-        currentHeaderNorm === "[model_providers.custom]" ||
-        currentHeaderNorm === "[model_providers.blushapi]" ||
-        currentHeaderNorm === "[model_providers.tokenrouter]";
-      if (isManagedProvider) return;
-
+      const isManagedProvider = /^\[model_providers\.(custom|blushapi|tokenrouter)(?:\.|\])/.test(currentHeaderNorm);
       const isManagedImageMcp =
         currentHeaderNorm === "[mcp_servers.image_gen]" || currentHeaderNorm === "[mcp_servers.image_gen.env]";
-      if (isManagedImageMcp) return;
+      if (isManagedProvider || (isManagedImageMcp && managedImageMcp)) {
+        hasConnectionSettings = true;
+        return;
+      }
 
       if (currentHeaderNorm === "[agents]") {
         const kept = currentLines.filter((l) => !/^\s*default_subagent_model\s*=/.test(l));
@@ -509,7 +498,11 @@ export function buildCodexConfigToml({
         return;
       }
 
-      if (currentHeaderNorm === "[shell_environment_policy.set]") {
+      if (
+        currentHeaderNorm === "[shell_environment_policy.set]" &&
+        (!official || currentLines.some((line) => /^\s*BLUSHHUB_IMAGE_MODEL\s*=/.test(line)))
+      ) {
+        hasConnectionSettings = true;
         const kept = currentLines.filter(
           (l) => !/^\s*(?:OPENAI_API_KEY|OPENAI_BASE_URL|BLUSHHUB_IMAGE_MODEL)\s*=/i.test(l),
         );
@@ -548,6 +541,9 @@ export function buildCodexConfigToml({
       if (currentHeaderNorm === null) {
         const assign = codeOnly ? parseTomlAssignment(codeOnly) : null;
         if (assign && assign.segments.length === 1 && managedTopKeys.has(assign.firstKey)) {
+          if (assign.firstKey === "model_provider" || assign.firstKey === "model_catalog_json") {
+            hasConnectionSettings = true;
+          }
           multiDelim = advanceTomlMultilineState(line, null);
           skippingManagedMultiline = Boolean(multiDelim);
           continue;
@@ -578,6 +574,7 @@ export function buildCodexConfigToml({
           preservedTopLines.push(line);
           continue;
         }
+        if (trimmed.startsWith("# BlushHub managed")) hasConnectionSettings = true;
         if (trimmed.startsWith("# BlushHub")) continue;
         if (trimmed || preservedTopLines.length > 0) preservedTopLines.push(line);
         multiDelim = advanceTomlMultilineState(line, null);
@@ -586,11 +583,75 @@ export function buildCodexConfigToml({
         multiDelim = advanceTomlMultilineState(line, null);
       }
     }
+    if (multiDelim) throw new Error("Codex config.toml 存在未结束的多行字符串，已中止操作。");
     flushSection();
     while (preservedTopLines.length && !preservedTopLines.at(-1).trim()) {
       preservedTopLines.pop();
     }
   }
+
+  return {
+    preservedTopLines, preservedTables, existingAgentsLines, existingShellEnvSetLines,
+    existingDeveloperInstructions, hasUnparsedDeveloperInstructions, hasConnectionSettings,
+  };
+}
+
+function cleanDeveloperInstructions(value) {
+  return value.replace(/<blushhub-codex-capabilities>[\s\S]*?<\/blushhub-codex-capabilities>/g, "").trim();
+}
+
+function clearCodexConfigToml(existingToml) {
+  const {
+    preservedTopLines, preservedTables, existingAgentsLines, existingShellEnvSetLines,
+    existingDeveloperInstructions, hasConnectionSettings,
+  } = splitCodexConfig(existingToml, { official: true });
+  if (!hasConnectionSettings && !existingDeveloperInstructions.includes("<blushhub-codex-capabilities>")) return existingToml;
+  const instructions = cleanDeveloperInstructions(existingDeveloperInstructions);
+  if (instructions) preservedTopLines.unshift(`developer_instructions = ${JSON.stringify(instructions)}`);
+  const sections = [preservedTopLines.join("\n")];
+  if (existingAgentsLines?.length) sections.push(["[agents]", ...existingAgentsLines].join("\n"));
+  if (existingShellEnvSetLines?.length) sections.push(["[shell_environment_policy.set]", ...existingShellEnvSetLines].join("\n"));
+  const output = [...sections, ...preservedTables].filter(Boolean).join("\n\n") + "\n";
+  validateGeneratedTomlNoDuplicateKeys(output);
+  return output;
+}
+
+export function buildCodexConfigToml({
+  existingToml = "",
+  origin,
+  apiKey = "",
+  enableImageGen = true,
+  imageApiKey = "",
+  imageGroupHeader = null,
+  defaultImageModel = DEFAULT_CODEX_IMAGE_MODEL,
+  imagegenMcpScriptPath = "",
+  mcpNodeCommand = "",
+  mcpUseElectronAsNode = false,
+  codexHomeDir = "",
+  modelId,
+  reviewModelId = "",
+  reasoningEffort = "",
+  planModeReasoningEffort = "",
+  subagentModelId = "",
+  hasChatGptLogin = false,
+  groupHeader = null,
+  includeCatalog = true,
+  catalogFileName = CODEX_MODEL_CATALOG_FILENAME,
+}) {
+  const base = `${normalizeGatewayRoot(origin)}/v1`;
+  const cleanModel = cleanSingleLine(modelId);
+  const cleanReviewModel = cleanSingleLine(reviewModelId) || cleanModel;
+  const cleanEffort = CODEX_REASONING_EFFORTS.includes(reasoningEffort) ? reasoningEffort : "";
+  const cleanPlanEffort = CODEX_REASONING_EFFORTS.includes(planModeReasoningEffort) ? planModeReasoningEffort : "";
+  const cleanSubagent = cleanSingleLine(subagentModelId);
+  const effectiveImageKey = enableImageGen === false ? "" : cleanSingleLine(imageApiKey) || cleanSingleLine(apiKey);
+  const effectiveImageHeader = enableImageGen === false ? null : imageGroupHeader || groupHeader || null;
+  const cleanImageModel = cleanSingleLine(defaultImageModel) || DEFAULT_CODEX_IMAGE_MODEL;
+
+  const {
+    preservedTopLines, preservedTables, existingAgentsLines, existingShellEnvSetLines,
+    existingDeveloperInstructions, hasUnparsedDeveloperInstructions,
+  } = splitCodexConfig(existingToml);
 
   const q = (v) => JSON.stringify(String(v));
   const topLines = [
@@ -608,21 +669,14 @@ export function buildCodexConfigToml({
   if (includeCatalog && catalogFileName) {
     topLines.push(`model_catalog_json = ${q(catalogFileName)}`);
   }
+  const cleanedUserDevInstr = cleanDeveloperInstructions(existingDeveloperInstructions);
   if (imagegenMcpScriptPath && effectiveImageKey && !hasUnparsedDeveloperInstructions) {
-    const cleanedUserDevInstr = String(existingDeveloperInstructions || "")
-      .replace(/<blushhub-codex-capabilities>[\s\S]*?<\/blushhub-codex-capabilities>/g, "")
-      .trim();
     const mergedDevInstr = cleanedUserDevInstr
       ? `${cleanedUserDevInstr}\n\n${BLUSHHUB_CODEX_CAPABILITIES_BLOCK}`
       : BLUSHHUB_CODEX_CAPABILITIES_BLOCK;
     topLines.push(`developer_instructions = ${q(mergedDevInstr)}`);
-  } else if (existingDeveloperInstructions && !hasUnparsedDeveloperInstructions) {
-    const cleanedUserDevInstr = String(existingDeveloperInstructions)
-      .replace(/<blushhub-codex-capabilities>[\s\S]*?<\/blushhub-codex-capabilities>/g, "")
-      .trim();
-    if (cleanedUserDevInstr) {
-      topLines.push(`developer_instructions = ${q(cleanedUserDevInstr)}`);
-    }
+  } else if (cleanedUserDevInstr && !hasUnparsedDeveloperInstructions) {
+    topLines.push(`developer_instructions = ${q(cleanedUserDevInstr)}`);
   }
   topLines.push(...preservedTopLines);
 
@@ -821,6 +875,20 @@ export function buildCodexModelCatalogJson({
 // ============================================================================
 // 2. Claude Code (`settings.json` + `.claude.json`)
 // ============================================================================
+
+function clearClaudeSettingsJson(raw) {
+  const doc = parseJsonObjectStrict(raw, "Claude Code settings.json");
+  const env = doc.env;
+  if (!env || typeof env !== "object" || Array.isArray(env)) return raw;
+  const managed = Object.keys(env).filter((key) =>
+    /^(?:ANTHROPIC_(?:BASE_URL|AUTH_TOKEN|API_KEY|CUSTOM_HEADERS|MODEL|SMALL_FAST_MODEL|DEFAULT_(?:SONNET|OPUS|HAIKU|FABLE)_MODEL(?:_NAME|_DESCRIPTION)?)|CLAUDE_CODE_SUBAGENT_MODEL)$/.test(key),
+  );
+  if (!managed.length) return raw;
+  for (const key of managed) delete env[key];
+  if (!Object.keys(env).length) delete doc.env;
+  delete doc.model;
+  return JSON.stringify(doc, null, 2) + "\n";
+}
 
 export function buildClaudeSettingsJson({
   existingJson = "",
@@ -1387,14 +1455,10 @@ async function writeFilesWithRollback(fileOps, { afterWrite = null, snapshotDir 
     let hadBefore = false;
     let beforeBytes = null;
     try {
-      const exists = await fileExists(op.path);
-      if (exists) {
-        hadBefore = true;
-        beforeBytes = await readFile(op.path);
-      }
-    } catch {
-      hadBefore = false;
-      beforeBytes = null;
+      beforeBytes = await readFile(op.path);
+      hadBefore = true;
+    } catch (err) {
+      if (err.code !== "ENOENT") throw err;
     }
     snapshots.push({ ...op, hadBefore, beforeBytes });
   }
@@ -1402,7 +1466,8 @@ async function writeFilesWithRollback(fileOps, { afterWrite = null, snapshotDir 
   const written = [];
   try {
     for (const op of snapshots) {
-      await writeAtomicFile(op.path, op.content, { mode: op.mode ?? 0o600 });
+      if (op.remove) await rm(op.path, { force: true });
+      else await writeAtomicFile(op.path, op.content, { mode: op.mode ?? 0o600 });
       written.push(op);
     }
     if (typeof afterWrite === "function") {
@@ -1436,16 +1501,7 @@ export function createClientConfigManager({
   claudeDesktopProxy = null,
 } = {}) {
   const paths = getClientPaths(homeDir, env, platform);
-  const clientLocks = new Map();
-
-  function withClientLock(clientId, fn) {
-    const key = normalizeClientId(clientId);
-    const prev = clientLocks.get(key) || Promise.resolve();
-    const next = prev.then(fn, fn);
-    const tail = next.catch(() => {});
-    clientLocks.set(key, tail);
-    return next;
-  }
+  const withClientLock = createClientLock();
 
   async function safeReadForInspect(filePath) {
     try {
@@ -2016,80 +2072,88 @@ export function createClientConfigManager({
     });
   }
 
+  async function switchToOfficial(rawClientId, expectedOrigin = "https://blushapi.com") {
+    const target = normalizeClientId(rawClientId);
+    if (target !== "all" && (typeof target !== "string" || !Object.hasOwn(CLIENT_NAMES, target))) {
+      return { ok: false, error: "不支持的目标客户端类型。" };
+    }
+    return withClientLock(target, async () => {
+      const includes = (clientId) => target === "all" || target === clientId;
+      const ops = [];
+      // Plan the whole batch first. Missing clients stay untouched, and a
+      // malformed file prevents changes to any of the other clients.
+      async function edit(path, transform) {
+        const { text, exists } = await readExistingTextStrict(path);
+        if (!exists) return;
+        const content = transform(text);
+        if (content !== text) ops.push({ path, content });
+      }
+      if (includes("codex")) {
+        await edit(paths.codex.configToml, clearCodexConfigToml);
+        for (const path of [paths.codex.modelCatalogJson, paths.codex.imagegenMcpScript]) {
+          if ((await readExistingTextStrict(path)).exists) ops.push({ path, remove: true });
+        }
+      }
+      if (includes("claude-code")) {
+        await edit(paths.claudeCode.settingsJson, clearClaudeSettingsJson);
+      }
+      if (includes("claude-desktop")) {
+        const cd = resolveClaudeDesktopPaths({ homeDir, env, platform });
+        for (const path of [cd.normalConfigJson, cd.threepConfigJson]) {
+          await edit(path, (raw) => {
+            const doc = parseJsonObjectStrict(raw, "claude_desktop_config.json");
+            if (doc.deploymentMode !== "3p" && !doc.enterpriseConfig) return raw;
+            return buildClaudeDesktopConfigPatchJson(raw, "1p", { clearLegacyEnterprise: true, strict: true });
+          });
+        }
+        await edit(cd.metaJson, (raw) => {
+          const meta = parseJsonObjectStrict(raw, "Claude Desktop _meta.json");
+          if (meta.entries != null && !Array.isArray(meta.entries)) {
+            throw new Error("Claude Desktop _meta.json 的 entries 不是数组，已中止切换。");
+          }
+          if (meta.appliedId !== BLUSHHUB_CLAUDE_DESKTOP_PROFILE_ID &&
+              !meta.entries?.some((entry) => entry?.id === BLUSHHUB_CLAUDE_DESKTOP_PROFILE_ID)) return raw;
+          return buildClaudeDesktopMetaJson(raw, { applied: false, strict: true });
+        });
+        await edit(cd.profileJson, (raw) => clearClaudeDesktopProfileSecretsJson(raw, { strict: true }));
+      }
+      if (includes("antigravity")) {
+        await edit(paths.antigravity.configJson, (raw) => {
+          const doc = parseJsonObjectStrict(raw, "Antigravity config.json");
+          if (!("gateway" in doc || "models" in doc)) return raw;
+          return clearAntigravityGatewayConfigJson(raw, { strict: true });
+        });
+      }
+
+      const safety = await createSafetySnapshot(backupRoot, target, ops.map((op) => op.path), {
+        action: "switch-to-official",
+      });
+      if (backupRoot && ops.length && safety?.entries.length !== ops.length) {
+        throw new Error("无法完整备份当前配置，已中止切换。");
+      }
+      await writeFilesWithRollback(ops);
+      let proxyCredentialsCleared;
+      if (includes("claude-desktop") && claudeDesktopProxy) {
+        const result = await claudeDesktopProxy.forgetConfiguration().catch(() => ({ ok: false }));
+        proxyCredentialsCleared = Boolean(result?.ok);
+      }
+      return {
+        ok: true,
+        switchedToOfficial: true,
+        restoredFrom: new Date().toISOString(),
+        proxyCredentialsCleared,
+        safetySnapshotDir: safety?.snapshotDir,
+        status: target === "all" ? undefined : await inspectToolConfig(target, expectedOrigin),
+      };
+    });
+  }
+
   async function restoreConfig(rawClientId, expectedOrigin = "https://blushapi.com") {
     const clientId = normalizeClientId(rawClientId);
+    if (clientId === "claude-desktop" || clientId === "antigravity") {
+      return switchToOfficial(clientId, expectedOrigin);
+    }
     return withClientLock(clientId, async () => {
-      if (clientId === "claude-desktop") {
-        // Switch-to-official (1p): preserve all post-import user edits while surgically clearing 3p gateway & proxy secrets!
-        const cdPaths = resolveClaudeDesktopPaths({ homeDir, env, platform });
-        const targetFiles = [cdPaths.normalConfigJson, cdPaths.threepConfigJson, cdPaths.profileJson, cdPaths.metaJson];
-
-        const [normalRead, threepRead, profileRead, metaRead] = await Promise.all([
-          readExistingTextStrict(cdPaths.normalConfigJson, { label: "Claude claude_desktop_config.json" }),
-          readExistingTextStrict(cdPaths.threepConfigJson, { label: "Claude-3p claude_desktop_config.json" }),
-          readExistingTextStrict(cdPaths.profileJson, { label: "Claude Desktop BlushHub profile" }),
-          readExistingTextStrict(cdPaths.metaJson, { label: "Claude Desktop _meta.json" }),
-        ]);
-
-        const nextNormal = buildClaudeDesktopConfigPatchJson(normalRead.text ?? "", "1p", { strict: true });
-        const nextThreep = buildClaudeDesktopConfigPatchJson(threepRead.text ?? "", "1p", {
-          clearLegacyEnterprise: true,
-          strict: true,
-        });
-        const nextMeta = buildClaudeDesktopMetaJson(metaRead.text ?? "", { applied: false, strict: true });
-        const nextProfile = profileRead.exists
-          ? clearClaudeDesktopProfileSecretsJson(profileRead.text ?? "", { strict: true })
-          : null;
-
-        if (backupRoot) {
-          await createSafetySnapshot(backupRoot, "claude-desktop", targetFiles, { action: "switch-to-official" });
-        }
-
-        await writeFilesWithRollback([
-          { path: cdPaths.normalConfigJson, content: nextNormal, mode: 0o600 },
-          { path: cdPaths.threepConfigJson, content: nextThreep, mode: 0o600 },
-          { path: cdPaths.metaJson, content: nextMeta, mode: 0o600 },
-          ...(nextProfile !== null ? [{ path: cdPaths.profileJson, content: nextProfile, mode: 0o600 }] : []),
-        ]);
-
-        let proxyCleared = true;
-        if (claudeDesktopProxy) {
-          const forgetRes = await claudeDesktopProxy.forgetConfiguration().catch(() => ({ ok: false }));
-          proxyCleared = Boolean(forgetRes?.ok);
-        }
-
-        return {
-          ok: true,
-          restoredFrom: new Date().toISOString(),
-          switchedToOfficial: true,
-          proxyCredentialsCleared: proxyCleared,
-          status: await inspectToolConfig("claude-desktop", expectedOrigin),
-        };
-      }
-
-      if (clientId === "antigravity") {
-        // Switch-to-official: surgically strip top-level `gateway` & `models` while preserving all post-import plugins/sidecars/userSettings!
-        const configRead = await readExistingTextStrict(paths.antigravity.configJson, {
-          label: "Antigravity config.json",
-        });
-        if (configRead.exists) {
-          const nextConfig = clearAntigravityGatewayConfigJson(configRead.text ?? "", { strict: true });
-          if (backupRoot) {
-            await createSafetySnapshot(backupRoot, "antigravity", [paths.antigravity.configJson], {
-              action: "switch-to-official",
-            });
-          }
-          await writeAtomicFile(paths.antigravity.configJson, nextConfig, { mode: 0o600 });
-        }
-
-        return {
-          ok: true,
-          restoredFrom: new Date().toISOString(),
-          switchedToOfficial: true,
-          status: await inspectToolConfig("antigravity", expectedOrigin),
-        };
-      }
-
       // Codex & Claude Code: restore latest backup snapshot with strict target path validation and safety copy if user edited post-import.
       const backupKey =
         clientId === "claude-code" && backupRoot && !(await loadLatestBackupManifest(backupRoot, "claude-code"))
@@ -2123,6 +2187,7 @@ export function createClientConfigManager({
     paths,
     inspectToolConfig,
     importConfig,
+    switchToOfficial,
     restoreConfig,
   };
 }

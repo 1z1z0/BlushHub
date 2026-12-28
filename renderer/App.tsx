@@ -818,38 +818,44 @@ export function App() {
   );
 
   const handleRestoreClient = useCallback(
-    async (clientId: ClientId, title: string) => {
+    async (target: ClientId | "all", mode: "backup" | "official") => {
       const gen = authGenRef.current;
-      setBusyClients((prev) => ({ ...prev, [clientId]: "restoring" }));
+      const official = mode === "official";
+      const affected = TOOL_SPECS.filter((spec) => target === "all" || spec.id === target);
+      const title = target === "all" ? "所有客户端" : affected[0].title;
+      setBusyClients((prev) => {
+        const next = { ...prev };
+        for (const { id } of affected) next[id] = official ? "clearing" : "restoring";
+        return next;
+      });
       try {
-        const res = await window.blushHub.restoreToolConfig(clientId);
-        if (authGenRef.current !== gen) return;
+        const res = official || target === "all"
+          ? await window.blushHub.switchToOfficial(target)
+          : await window.blushHub.restoreToolConfig(target);
+        if (authGenRef.current !== gen || res?.canceled) return;
         if (!res?.ok) {
           showToast({
-            heading: "还原失败",
+            heading: official ? "切回官方配置失败" : "还原失败",
             message: res?.error || "无法恢复配置。",
             tone: "error",
           });
           return;
         }
-        await refreshToolsOnly();
-        const message =
-          clientId === "claude-desktop"
-            ? res.proxyCredentialsCleared === false
-              ? "已切回 Claude 桌面端官方 1p 模式，但本地代理凭据清理未完全完成，请重试。"
-              : "已将 Claude 桌面端切回官方 1p 模式并彻底清理本地代理凭据，重启桌面端后生效。"
-            : clientId === "antigravity"
-              ? "已清除 Antigravity 原生网关配置并保留其他插件与用户设置，重启桌面端后生效。"
-              : `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`;
+        if (signedInRef.current) await refreshToolsOnly();
+        const proxyWarning = res.proxyCredentialsCleared === false;
         showToast({
-          heading: `已还原 ${title} 配置`,
-          message,
-          tone: res.proxyCredentialsCleared === false ? "info" : "success",
+          heading: official ? `${title}已切回官方配置` : `已还原 ${title} 配置`,
+          message: proxyWarning
+            ? "Claude 桌面端本地代理凭据未完全清除，请重试。"
+            : official
+              ? "请重启相关客户端或终端，按提示登录官方账号。"
+              : `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`,
+          tone: proxyWarning ? "info" : "success",
         });
       } finally {
         setBusyClients((prev) => {
           const next = { ...prev };
-          delete next[clientId];
+          for (const { id } of affected) delete next[id];
           return next;
         });
       }
@@ -905,7 +911,7 @@ export function App() {
         if (!checked.hasUpdate) {
           showToast({
             heading: "当前已是最新版本",
-            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.6"} 已与官方最新版同步。`,
+            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.7"} 已与官方最新版同步。`,
             tone: "success",
           });
           return;
@@ -1141,6 +1147,8 @@ export function App() {
             {!signedIn ? (
               <AuthStage
                 auth={auth}
+                clearing={Object.values(busyClients).includes("clearing")}
+                onClearAll={() => void handleRestoreClient("all", "official")}
                 settings={settings}
                 settingsMeta={settingsMeta}
                 onShowToast={showToast}

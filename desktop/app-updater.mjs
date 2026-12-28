@@ -10,12 +10,13 @@
  */
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { constants as fsConstants, createWriteStream } from "node:fs";
-import { access, mkdir, open, rm, stat, writeFile } from "node:fs/promises";
+import { constants as fsConstants, createReadStream, createWriteStream } from "node:fs";
+import { access, mkdir, open, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as delay } from "node:timers/promises";
 import { validateMirrorDownloadUrl } from "./tool-installer.mjs";
 
 export const DEFAULT_GITHUB_REPO = "1z1z0/BlushHub";
@@ -234,6 +235,31 @@ function waitWithGrace(promise, graceMs) {
       },
     );
   });
+}
+
+// Keep full installers outside %TEMP% on Windows. Only expire files we generated.
+async function prepareInstallerDirectory(dir) {
+  await mkdir(dir, { recursive: true });
+  const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+  for (const entry of await readdir(dir, { withFileTypes: true })) {
+    const match = /^(\d{13})-[a-f0-9]{8}-[\w.-]+\.exe$/i.exec(entry.name);
+    if (entry.isFile() && match && Number(match[1]) < cutoff) {
+      await rm(join(dir, entry.name), { force: true }).catch(() => {});
+    }
+  }
+}
+
+async function recheckInstaller(path, bytes, sha256) {
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of createReadStream(path)) {
+    size += chunk.length;
+    if (size > bytes) break;
+    hash.update(chunk);
+  }
+  if (size !== bytes || hash.digest("hex") !== sha256.toLowerCase()) {
+    throw new SecurityIntegrityError("安装包在下载后发生变化，文件大小或 SHA-256 校验失败，已中止安装。");
+  }
 }
 
 function defaultQuitAndInstall(exePath, args) {
@@ -573,6 +599,8 @@ export function createAppUpdater({
   fetcher = globalThis.fetch,
   openExternal,
   quitAndInstall = defaultQuitAndInstall,
+  openInstaller,
+  installerDirectory,
   applyAsarUpdate = defaultApplyAsarUpdate,
   onAppQuit = () => {},
   onStatusChange = () => {},
@@ -608,7 +636,6 @@ export function createAppUpdater({
 
   let activeDownloadCtrl = null;
   let latestCandidate = null;
-  let downloadedFilePath = null;
 
   function updateState(patch) {
     state = { ...state, ...patch };
@@ -1021,8 +1048,10 @@ export function createAppUpdater({
       );
     }
 
-    const dlDir = join(tmpdir(), "blushhub-self-update");
-    await mkdir(dlDir, { recursive: true });
+    const useInstallerDirectory = updateMode !== "asar" && Boolean(installerDirectory);
+    const dlDir = useInstallerDirectory ? installerDirectory : join(tmpdir(), "blushhub-self-update");
+    if (useInstallerDirectory) await prepareInstallerDirectory(dlDir);
+    else await mkdir(dlDir, { recursive: true });
     const safeName = asset.name.replace(/[^A-Za-z0-9._-]/g, "_");
     const candidateUrls =
       Array.isArray(asset.downloadUrls) && asset.downloadUrls.length > 0
@@ -1227,6 +1256,36 @@ export function createAppUpdater({
     throw lastTransportErr || new Error("下载更新包失败。");
   }
 
+  async function launchInstaller({ filePath, downloadedBytes }, sha256, args, signal) {
+    // Retry once for short-lived scanner locks. Windows can then open the
+    // interactive installer without silent flags or forced elevation.
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        signal.throwIfAborted();
+        try {
+          await quitAndInstall(filePath, args);
+          return;
+        } catch (err) {
+          if (!["EACCES", "EPERM", "EBUSY"].includes(err?.code)) throw err;
+          if (attempt === 0) {
+            await delay(800, undefined, { signal });
+          } else {
+            if (!openInstaller) throw err;
+            updateState({ message: "Windows 未允许直接启动，正在通过系统打开安装程序，请按提示操作…" });
+          }
+          await recheckInstaller(filePath, downloadedBytes, sha256);
+        }
+      }
+      signal.throwIfAborted();
+      const failure = await openInstaller(filePath);
+      if (failure) throw new Error(failure);
+    } catch (err) {
+      await rm(filePath, { force: true }).catch(() => {});
+      if (err instanceof SecurityIntegrityError) throw err;
+      throw new Error(`无法启动更新安装程序，请检查 Windows 权限或前往 GitHub 发行页手动安装。${err?.message || ""}`);
+    }
+  }
+
   async function downloadAndInstall({ interactive = false } = {}) {
     if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
       return { ok: false, error: "更新正在下载或安装中，请稍候。" };
@@ -1246,6 +1305,9 @@ export function createAppUpdater({
     }
 
     const asarCheck = await checkAsarEligibility(latestCandidate, { interactive });
+    if (activeDownloadCtrl || state.phase === "installing") {
+      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
+    }
     const hasExeAsset = Boolean(latestCandidate.asset?.downloadUrl);
 
     if ((!asarCheck.eligible && !hasExeAsset) || process.platform !== "win32") {
@@ -1262,7 +1324,7 @@ export function createAppUpdater({
       return { ok: false, error: msg, status: next };
     }
 
-    // Acquire lock synchronously BEFORE any await so concurrent calls can never double-launch.
+    // Reserve the download before starting any network or disk writes.
     const ctrl = new AbortController();
     activeDownloadCtrl = ctrl;
 
@@ -1292,7 +1354,6 @@ export function createAppUpdater({
             throw new Error("已取消更新下载。");
           }
 
-          downloadedFilePath = asarFilePath;
           updateState({
             phase: "installing",
             source: downloaded.source,
@@ -1304,7 +1365,7 @@ export function createAppUpdater({
 
           await Promise.resolve(
             applyAsarUpdate({
-              stagedAsarPath: downloadedFilePath,
+              stagedAsarPath: asarFilePath,
               targetAsarPath: asarCheck.targetAsarPath,
               appExecPath,
               parentPid: process.pid,
@@ -1346,7 +1407,6 @@ export function createAppUpdater({
         userCtrl: ctrl,
       });
 
-      downloadedFilePath = downloaded.filePath;
       updateState({
         phase: "installing",
         source: downloaded.source,
@@ -1361,12 +1421,7 @@ export function createAppUpdater({
           ? ["/S", "--updated", "--force-run"]
           : [];
 
-      try {
-        await Promise.resolve(quitAndInstall(downloadedFilePath, installerArgs));
-      } catch (spawnErr) {
-        const reason = spawnErr instanceof Error ? spawnErr.message : "无法启动更新安装程序。";
-        throw new Error(`无法启动更新安装程序（可能被系统权限或安全软件拦截）：${reason}`);
-      }
+      await launchInstaller(downloaded, asset.sha256, installerArgs, ctrl.signal);
 
       setTimeout(() => {
         onAppQuit();

@@ -7,12 +7,14 @@ import s from "../App.module.css";
 
 interface AuthStageProps {
   auth: AuthStatus;
+  clearing: boolean;
+  onClearAll: () => void;
   settings: PublicSettings | null;
   settingsMeta: SettingsMeta | null;
   onShowToast: (toast: ToastInput) => void;
 }
 
-export function AuthStage({ auth, settings, settingsMeta, onShowToast }: AuthStageProps) {
+export function AuthStage({ auth, settings, settingsMeta, onShowToast, clearing, onClearAll }: AuthStageProps) {
   const [originDraft, setOriginDraft] = useState(settings?.authBaseUrlOverride ?? "");
   const [savingOrigin, setSavingOrigin] = useState(false);
 
@@ -198,6 +200,9 @@ export function AuthStage({ auth, settings, settingsMeta, onShowToast }: AuthSta
             </Button>
           </div>
         </details>
+        <Button type="button" variant="ghost" color="gray" disabled={clearing} onClick={onClearAll}>
+          {clearing ? "正在清空…" : "清空所有接入配置，切回官方登录"}
+        </Button>
       </div>
     </section>
   );

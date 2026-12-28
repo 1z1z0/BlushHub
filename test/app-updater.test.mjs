@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -236,6 +236,63 @@ test("createAppUpdater rejects missing SHA-256, size mismatch, and spawn errors 
 
   // 3. SemVer 2.0 numeric prerelease ordering
   assert.equal(compareSemver("0.2.0-beta.10", "0.2.0-beta.2"), 1);
+});
+
+test("Windows installer retries access denial, verifies again and only quits on successful launch", {
+  skip: process.platform !== "win32",
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "blushhub-launch-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bytes = Buffer.from("verified setup");
+  const run = async (scenario) => {
+    const launches = [];
+    let opened = 0;
+    let quits = 0;
+    const updater = createAppUpdater({
+      currentVersion: "0.2.5",
+      installerDirectory: dir,
+      fetcher: async (url) => {
+        if (url === "https://blushapi.com/blushhub-update.json") {
+          return Response.json({
+            version: "v0.2.6",
+            setup_url: "/downloads/BlushHub-Setup-0.2.6.exe",
+            setup_size_bytes: bytes.length,
+            setup_sha256: sha256Hex(bytes),
+          });
+        }
+        if (url.endsWith(".exe")) return new Response(bytes);
+        return new Response("missing", { status: 404 });
+      },
+      quitAndInstall: async (path, args) => {
+        launches.push({ path, args });
+        if (scenario === "transient" && launches.length === 2) return;
+        if (scenario === "tamper") await writeFile(path, Buffer.alloc(bytes.length));
+        throw Object.assign(new Error("spawn EACCES"), { code: "EACCES" });
+      },
+      openInstaller: async (path) => {
+        opened++;
+        assert.equal(path, launches[0].path);
+        assert.deepEqual(await readFile(path), bytes);
+        return scenario === "blocked" ? "系统拒绝启动" : "";
+      },
+      onAppQuit: () => { quits++; },
+    });
+    const result = await updater.downloadAndInstall({ interactive: scenario === "blocked" });
+    await new Promise((r) => setTimeout(r, 320));
+    assert.equal(launches.length, scenario === "tamper" ? 1 : 2);
+    assert.ok(launches[0].path.startsWith(dir));
+    for (const launch of launches) {
+      assert.equal(launch.path, launches[0].path);
+      assert.deepEqual(launch.args, scenario === "blocked" ? [] : ["/S", "--updated", "--force-run"]);
+    }
+    assert.equal(opened, Number(["shell", "blocked"].includes(scenario)));
+    const success = ["shell", "transient"].includes(scenario);
+    assert.equal(result.ok, success, result.error);
+    assert.equal(quits, Number(success));
+    if (scenario === "tamper") assert.match(result.error, /SHA-256/);
+    if (scenario === "blocked") assert.match(result.error, /系统拒绝启动/);
+  };
+  await Promise.all(["transient", "shell", "blocked", "tamper"].map(run));
 });
 
 test("createAppUpdater ignores SPA HTML on same-origin mirror and falls back to China-direct jsDelivr blushhub-web.json", async () => {

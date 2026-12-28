@@ -16,7 +16,7 @@ import { createAppUpdater, DEFAULT_UPDATE_MIRROR_ORIGIN } from "./app-updater.mj
 import { CHATGPT_SESSION_URL, parseChatGptSessionJson } from "./chatgpt-session.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
-import { createClientConfigManager, normalizeClientId } from "./client-configs.mjs";
+import { CLIENT_NAMES, createClientConfigManager, createClientLock, normalizeClientId } from "./client-configs.mjs";
 import { DEFAULT_CODEX_IMAGE_MODEL, findBestOpenAIImageGroup } from "./codex-imagegen-mcp.mjs";
 import { createGptTopupController } from "./gpt-topup.mjs";
 import { createPaymentWindowController } from "./payment-window.mjs";
@@ -30,7 +30,7 @@ import {
   OFFICIAL_DOWNLOAD_URLS,
 } from "./tool-installer.mjs";
 
-const VALID_CLIENT_IDS = new Set(["codex", "claude", "claude-code", "claude-desktop", "antigravity"]);
+const VALID_CLIENT_IDS = new Set([...Object.keys(CLIENT_NAMES), "claude"]);
 const VALID_INSTALL_TARGETS = new Set(["codex", "claude", "claude-code", "claude-desktop", "antigravity"]);
 
 const APP_PAGE = "blushhub://app/index.html";
@@ -178,8 +178,9 @@ async function startBlushHub() {
       }
     },
   });
+  const withIpcClientLock = createClientLock();
   if (process.env.BLUSHHUB_SMOKE_TEST !== "1") {
-    void claudeDesktopProxy.restoreAutoStart().catch(() => {});
+    void withIpcClientLock("claude-desktop", () => claudeDesktopProxy.restoreAutoStart()).catch(() => {});
   }
 
   const configManager = createClientConfigManager({
@@ -286,6 +287,8 @@ async function startBlushHub() {
     electronVersion: process.versions?.electron || "",
     appExecPath: process.execPath,
     portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE || "",
+    installerDirectory: join(userData, "updates"),
+    openInstaller: (path) => shell.openPath(path),
     openExternal: (url) => shell.openExternal(url),
     onAppQuit: () => app.quit(),
     onStatusChange(status) {
@@ -326,16 +329,6 @@ async function startBlushHub() {
       return !auth.setOrigin(nextOrigin);
     }
     return false;
-  }
-
-  // Per-client serialization lock in main process covering both import and restore (including async key lookups).
-  const ipcClientLocks = new Map();
-  function withIpcClientLock(clientId, fn) {
-    const key = normalizeClientId(clientId);
-    const prev = ipcClientLocks.get(key) || Promise.resolve();
-    const next = prev.then(fn, fn);
-    ipcClientLocks.set(key, next.catch(() => {}));
-    return next;
   }
 
   // Window IPC
@@ -434,17 +427,15 @@ async function startBlushHub() {
 
   handleTrusted("blushhub:claude-desktop-proxy-status", () => claudeDesktopProxy.getPublicStatus());
 
-  handleTrusted("blushhub:claude-desktop-proxy-toggle", async (action) => {
-    if (action === "stop") {
-      const res = await claudeDesktopProxy.stop({ disablePersistence: true });
+  handleTrusted("blushhub:claude-desktop-proxy-toggle", (action) =>
+    withIpcClientLock("claude-desktop", async () => {
+      if (action !== "start" && action !== "stop") return { ok: false, error: "不支持的本地路由操作。" };
+      const res = action === "start"
+        ? await claudeDesktopProxy.start({ allowPortFallback: false })
+        : await claudeDesktopProxy.stop({ disablePersistence: true });
       return { ok: res.ok, error: res.error, status: claudeDesktopProxy.getPublicStatus() };
-    }
-    if (action === "start") {
-      const res = await claudeDesktopProxy.start({ allowPortFallback: false });
-      return { ok: res.ok, error: res.error, status: claudeDesktopProxy.getPublicStatus() };
-    }
-    return { ok: false, error: "不支持的本地路由操作。" };
-  });
+    }),
+  );
 
   handleTrusted("blushhub:install-tool", async (rawTarget) => {
     if (!VALID_INSTALL_TARGETS.has(rawTarget)) {
@@ -756,6 +747,26 @@ async function startBlushHub() {
       const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
       return await configManager.restoreConfig(clientId, expectedOrigin);
     });
+  });
+
+  handleTrusted("blushhub:switch-to-official", async (target) => {
+    if (target !== "all" && (typeof target !== "string" || !Object.hasOwn(CLIENT_NAMES, target))) {
+      return { ok: false, error: "不支持的客户端类型。" };
+    }
+    const names = target === "all" ? Object.values(CLIENT_NAMES).join("、") : CLIENT_NAMES[target];
+    const { response } = await dialog.showMessageBox(window, {
+      type: "warning",
+      title: "切回官方配置",
+      message: target === "all" ? "清空所有客户端的接入配置？" : `将 ${names} 切回官方配置？`,
+      detail: `将先备份，再清除 ${names} 的中转地址、接口密钥和模型覆盖设置，包括手动填写的接入项。保留官方登录、项目、无关插件及原有备份。\n\n请先退出相关客户端，完成后重新打开并按提示登录官方账号。`,
+      buttons: ["取消", "清空并切回官方"],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    if (response !== 1 || closing) return { ok: false, canceled: true };
+    return withIpcClientLock(target, () =>
+      configManager.switchToOfficial(target, auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin),
+    );
   });
 
   handleTrusted("blushhub:launch-tool", async (rawTarget) => {

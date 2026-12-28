@@ -820,6 +820,89 @@ test("createClientConfigManager imports, inspects, and restores all 4 harnesses 
   }
 });
 
+test("official reset clears all four integrations after repeated imports and keeps unrelated edits, login and backups", async (t) => {
+  const homeDir = await mkdtemp(join(tmpdir(), "blushhub-official-"));
+  t.after(() => rm(homeDir, { recursive: true, force: true }));
+  const backupRoot = join(homeDir, "backups");
+  let forgotten = 0;
+  const manager = createClientConfigManager({
+    homeDir, env: {}, backupRoot,
+    claudeDesktopProxy: {
+      forgetConfiguration: async () => { forgotten++; return { ok: true }; },
+      stop: async () => ({ ok: true }),
+    },
+  });
+  const { codex, claudeCode, claudeDesktop, antigravity } = manager.paths;
+  const login = '{"tokens":{"access_token":"keep-login"}}';
+  await mkdir(codex.dir);
+  await writeFile(codex.authJson, login);
+  await writeFile(codex.configToml, [
+    'developer_instructions = "keep my instructions"',
+    '[agents]', 'max_threads = 7',
+    '[shell_environment_policy.set]', 'KEEP = "yes"',
+    '[mcp_servers.other]', 'command = "node"',
+  ].join("\n"));
+  const settings = { hooks: { Stop: [] }, env: { KEEP: "yes" }, permissions: { allow: [] } };
+  await mkdir(claudeCode.dir);
+  await writeFile(claudeCode.settingsJson, JSON.stringify(settings));
+  const options = {
+    origin: "https://example.com", apiKey: "sk-remove", modelId: "claude-sonnet-4",
+    subagentModelId: "subagent", fableModelId: "fable", reasoningEffort: "high",
+    groupHeader: { name: "X-Group", value: "group" },
+  };
+  for (const id of ["codex", "codex", "claude-code", "claude-code", "claude-desktop", "antigravity"]) {
+    const res = await manager.importConfig(id, id === "claude-desktop" ? {
+      ...options, groupHeader: null, fableModelId: "", claudeDesktopMode: "direct",
+    } : options);
+    assert.ok(res.ok, res.error);
+  }
+  const latest = join(backupRoot, "codex", "latest.json");
+  const previousBackup = await readFile(latest, "utf8");
+  const before = await readFile(codex.configToml, "utf8") + '\n[projects.demo]\ntrust_level = "trusted"\n';
+  await writeFile(codex.configToml, before);
+  const result = await manager.switchToOfficial("all");
+  assert.equal(result.ok, true);
+  assert.equal(forgotten, 1);
+  assert.equal(await readFile(latest, "utf8"), previousBackup);
+  const snapshot = JSON.parse(await readFile(join(result.safetySnapshotDir, "manifest.json"), "utf8"));
+  const entry = snapshot.entries.find((item) => item.targetPath === codex.configToml);
+  assert.equal(await readFile(join(result.safetySnapshotDir, entry.backupFile), "utf8"), before);
+  const after = await readFile(codex.configToml, "utf8");
+  assert.doesNotMatch(after, /blushhub|sk-remove|model_provider|image_gen|OPENAI_|subagent|reasoning_effort|model\s*=/i);
+  for (const keep of ["keep my instructions", "projects.demo", "mcp_servers.other", "max_threads = 7", "KEEP"]) {
+    assert.ok(after.includes(keep), keep);
+  }
+  assert.equal(await readFile(codex.authJson, "utf8"), login);
+  assert.equal(await fileExists(codex.modelCatalogJson), false);
+  assert.equal(await fileExists(codex.imagegenMcpScript), false);
+  assert.deepEqual(JSON.parse(await readFile(claudeCode.settingsJson, "utf8")), settings);
+  assert.equal(JSON.parse(await readFile(claudeDesktop.normalConfigJson, "utf8")).deploymentMode, "1p");
+  assert.doesNotMatch(await readFile(claudeDesktop.profileJson, "utf8"), /sk-remove/);
+  assert.deepEqual(JSON.parse(await readFile(antigravity.configJson, "utf8")), {});
+  assert.equal((await manager.switchToOfficial("all")).safetySnapshotDir, undefined);
+});
+
+test("official reset works without backups, skips absent clients and validates the entire batch before writing", async (t) => {
+  const homeDir = await mkdtemp(join(tmpdir(), "blushhub-no-backup-"));
+  t.after(() => rm(homeDir, { recursive: true, force: true }));
+  const manager = createClientConfigManager({ homeDir, env: {}, backupRoot: join(homeDir, "backups") });
+  const { codex, claudeCode, claudeDesktop } = manager.paths;
+  await manager.switchToOfficial("all");
+  assert.equal(await fileExists(claudeDesktop.normalDir), false);
+  assert.equal(await fileExists(codex.dir), false);
+  await mkdir(codex.dir);
+  await mkdir(claudeCode.dir);
+  const old = 'model_provider = "custom"\n[model_providers.custom]\nname = "BlushAPI"\n[mcp_servers.image_gen]\ncommand = "my-script"\n';
+  await writeFile(codex.configToml, old);
+  await writeFile(claudeCode.settingsJson, "{bad");
+  await assert.rejects(manager.switchToOfficial("all"), /JSON/);
+  assert.equal(await readFile(codex.configToml, "utf8"), old);
+  assert.equal((await manager.switchToOfficial("codex")).ok, true);
+  assert.equal(await readFile(codex.configToml, "utf8"), '[mcp_servers.image_gen]\ncommand = "my-script"\n');
+  assert.equal(await readFile(claudeCode.settingsJson, "utf8"), "{bad");
+  assert.equal((await manager.switchToOfficial("unknown")).ok, false);
+});
+
 test("Round 1 adversarial regressions: TOML comments, large/BOM/corrupt JSON protection, CODEX_HOME, surgical switch-to-official, image fallback, and SSE proxy error propagation", async () => {
   // 1. TOML header with inline comment after managed section & inline comment on developer_instructions
   const trickyToml = [

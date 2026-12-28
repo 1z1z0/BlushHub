@@ -41,6 +41,7 @@ contextBridge.exposeInMainWorld("blushHub", {
   cancelInstall: () => ipcRenderer.invoke("blushhub:cancel-install"),
   importToolConfig: (payload) => ipcRenderer.invoke("blushhub:import-tool-config", payload),
   restoreToolConfig: (clientId) => ipcRenderer.invoke("blushhub:restore-tool-config", clientId),
+  switchToOfficial: (target) => ipcRenderer.invoke("blushhub:switch-to-official", target),
   launchTool: (target) => ipcRenderer.invoke("blushhub:launch-tool", target),
   openOfficialDocs: (target) => ipcRenderer.invoke("blushhub:open-official-docs", target),
   onInstallProgress: (handler) => subscribe("blushhub:install-progress", handler),
