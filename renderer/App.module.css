@@ -842,6 +842,8 @@
 }
 
 .planCard {
+  min-width: 0;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   align-items: stretch;
@@ -855,7 +857,12 @@
   cursor: pointer;
 }
 
-.planCard:hover {
+.planCard:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
+.planCard:hover:not(:disabled) {
   background: var(--hover);
 }
 
@@ -881,6 +888,8 @@
 }
 
 .planPriceLine {
+  margin-top: auto;
+  flex-wrap: wrap;
   display: flex;
   align-items: baseline;
   gap: 6px;
@@ -945,6 +954,37 @@
 .sessionTextarea:focus {
   outline: 2px solid var(--accent);
   outline-offset: -1px;
+}
+
+.topupOrders {
+  max-height: 300px;
+  overflow: auto;
+  scrollbar-width: thin;
+  border: 1px solid var(--line);
+  border-radius: var(--r-panel);
+}
+
+.topupNotice {
+  background: var(--surface);
+  border-radius: var(--r-button);
+  padding: 12px 14px;
+  color: var(--secondary);
+  font-size: var(--font-size-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  line-height: 1.6;
+}
+
+.topupNotice summary {
+  cursor: pointer;
+  color: var(--ink);
+  font-weight: 550;
+}
+
+.topupQr {
+  align-self: center;
+  width: min(224px, 100%);
+  object-fit: contain;
 }
 
 .stepBadge {

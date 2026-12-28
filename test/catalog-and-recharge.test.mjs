@@ -8,6 +8,7 @@ import { fileExists } from "../desktop/app-file.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "../desktop/catalog.mjs";
 import {
   createRechargeClient,
+  getBalanceUnit,
   isValidCurrencyAmount,
   parseSafePaymentForm,
   validateSafePaymentUrl,
@@ -15,6 +16,21 @@ import {
 import { createSettingsStore } from "../desktop/settings.mjs";
 
 const PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
+
+test("account credits use the site's public unit independently of payment currency", async () => {
+  const { formatBalance } = await import("../renderer/types/blushHub.ts");
+  const unit = await getBalanceUnit("https://demo.example", async (url, options) => {
+    assert.equal(url.href, "https://demo.example/api/v1/settings/public");
+    assert.equal(options.credentials, "omit");
+    assert.equal(options.redirect, "error");
+    return Response.json({ code: 0, data: { balance_unit_symbol: "✦", balance_unit_name: "积分", other: true } });
+  });
+  assert.deepEqual(unit, { symbol: "✦", name: "积分" });
+  assert.equal(formatBalance(23, unit), "✦\u206023.00");
+  assert.equal(formatBalance(0.000012), "🍥\u20600.000012");
+  assert.equal(formatBalance(-1.5), "-🍥\u20601.50");
+  assert.equal(await getBalanceUnit("https://demo.example", async () => new Response(null, { status: 503 })), null);
+});
 
 function jsonResponse(status, body) {
   return new Response(JSON.stringify(body), {
@@ -358,6 +374,8 @@ test("IPC channel parity, BlushNext UI assets, and strict CSP/security complianc
     "components/AuthStage.tsx",
     "components/ToolsView.tsx",
     "components/GptTopupView.tsx",
+    "components/TopupRedeem.tsx",
+    "components/topupState.ts",
     "components/BillingView.tsx",
     "components/SettingsView.tsx",
     "components/ToastRegion.tsx",

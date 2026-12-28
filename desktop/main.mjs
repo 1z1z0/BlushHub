@@ -20,7 +20,7 @@ import { createClientConfigManager, normalizeClientId } from "./client-configs.m
 import { DEFAULT_CODEX_IMAGE_MODEL, findBestOpenAIImageGroup } from "./codex-imagegen-mcp.mjs";
 import { createGptTopupController } from "./gpt-topup.mjs";
 import { createPaymentWindowController } from "./payment-window.mjs";
-import { createRechargeClient } from "./recharge.mjs";
+import { createRechargeClient, getBalanceUnit } from "./recharge.mjs";
 import { createSettingsStore, resolveEffectiveAuthOrigin } from "./settings.mjs";
 import { createWebLoginWindowController } from "./web-login-window.mjs";
 import {
@@ -222,13 +222,6 @@ async function startBlushHub() {
     };
   }
 
-  function getActiveOwnerKey() {
-    const gw = auth?.getGateway?.();
-    if (!gw) return "signed-out";
-    const id = gw.accountId || (gw.user?.id ? String(gw.user.id) : "");
-    return `${gw.origin}\0${id || `session:${gw.sessionGeneration ?? 0}`}`;
-  }
-
   function emitSettingsUpdate() {
     if (!closing && !window.isDestroyed()) {
       window.webContents.send("blushhub:settings-change", {
@@ -250,7 +243,9 @@ async function startBlushHub() {
         cachedCatalogGen = -1;
         recharge?.clear();
         paymentWindow?.close();
-        gptTopup?.onSessionChanged?.();
+      }
+      if (status.state !== "signed-in" || status.transitionReason !== "refresh") {
+        gptTopup?.onSessionChanged();
       }
       if (!closing && !window.isDestroyed()) {
         window.webContents.send("blushhub:auth-status", status);
@@ -275,14 +270,11 @@ async function startBlushHub() {
   });
 
   gptTopup = createGptTopupController({
-    ordersFilePath: join(userData, "gpt-topup-orders.json"),
+    getGateway: () => auth.getGateway(),
+    revalidateAuth: () => auth.revalidate(),
     createBrowserWindow: (opts) => new BrowserWindow(opts),
     getParentWindow: () => window,
     openExternal: (url) => shell.openExternal(url),
-    fetcher: (url, init) => net.fetch(url, init),
-    getGatewayOrigin: () => auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
-    getOwnerKey: () => getActiveOwnerKey(),
-    sessionFromPartition: (part) => session.fromPartition(part),
   });
 
   const appUpdater = createAppUpdater({
@@ -359,6 +351,12 @@ async function startBlushHub() {
 
   // Auth IPC
   handleTrusted("blushhub:auth-status", () => auth.getStatus());
+  handleTrusted("blushhub:balance-unit", async () => {
+    const gateway = auth.getGateway();
+    if (!gateway) return null;
+    const unit = await getBalanceUnit(gateway.origin);
+    return gateway.sessionGeneration === auth.getSessionGeneration() ? unit : null;
+  });
   handleTrusted("blushhub:sign-in", () => {
     syncOriginIfSignedOut();
     return auth.signIn();
@@ -770,7 +768,7 @@ async function startBlushHub() {
     return { ok: true };
   });
 
-  // GPT Account Top-up Local Session Pre-check & Upstream Fulfillment IPC
+  // Local inspection does not submit credentials. Only explicit top-up actions can do that.
   handleTrusted("blushhub:open-chatgpt-session", async () => {
     await shell.openExternal(CHATGPT_SESSION_URL);
     return { ok: true };
@@ -786,11 +784,6 @@ async function startBlushHub() {
     return parseChatGptSessionJson(rawText);
   });
 
-  handleTrusted("blushhub:read-clipboard-text", () => ({
-    ok: true,
-    text: clipboard.readText().slice(0, 131_072),
-  }));
-
   handleTrusted("blushhub:write-clipboard-text", (text) => {
     if (typeof text !== "string" || text.length > 131_072) {
       return { ok: false, error: "复制内容格式或长度无效。" };
@@ -799,36 +792,7 @@ async function startBlushHub() {
     return { ok: true };
   });
 
-  handleTrusted("blushhub:gpt-topup-state", (payload) =>
-    gptTopup.getState({ refresh: Boolean(payload?.refresh) }),
-  );
-
-  handleTrusted("blushhub:gpt-topup-open-buy", (payload) =>
-    gptTopup.openBuy({
-      planId: typeof payload?.planId === "string" ? payload.planId : "",
-      external: Boolean(payload?.external),
-      configRevision: typeof payload?.configRevision === "number" ? payload.configRevision : undefined,
-    }),
-  );
-
-  handleTrusted("blushhub:gpt-topup-start-redeem", (payload) =>
-    gptTopup.startRedeem({
-      planId: typeof payload?.planId === "string" ? payload.planId : "",
-      cdk: typeof payload?.cdk === "string" ? payload.cdk : "",
-      rawSessionJson: typeof payload?.rawSessionJson === "string" ? payload.rawSessionJson : "",
-      external: Boolean(payload?.external),
-      recordOrder: payload?.recordOrder !== false,
-      configRevision: typeof payload?.configRevision === "number" ? payload.configRevision : undefined,
-    }),
-  );
-
-  handleTrusted("blushhub:gpt-topup-update-order", (payload) =>
-    gptTopup.updateOrder({
-      orderId: typeof payload?.orderId === "string" ? payload.orderId : "",
-      action: typeof payload?.action === "string" ? payload.action : "",
-      clipboardText: payload?.action === "verify_session" ? clipboard.readText() : "",
-    }),
-  );
+  handleTrusted("blushhub:gpt-topup", (payload) => gptTopup.invoke(payload));
 
   // Recharge & Redeem IPC
   handleTrusted("blushhub:recharge-info", () => recharge.getInfo());

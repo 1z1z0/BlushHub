@@ -23,7 +23,8 @@ import {
   TOOL_SPECS,
   formatDateTime,
   formatRate,
-  formatUsdBalance,
+  formatBalance,
+  type BalanceUnit,
   isClaudeSafeModelId,
   modelMatchesClient,
   type AntigravityWireProtocol,
@@ -64,6 +65,7 @@ export interface InstallDrawerState {
 export type ClientBusyAction = "importing" | "restoring";
 
 interface ToolsViewProps {
+  unit: BalanceUnit;
   user: UserProfile | null;
   catalog: CatalogData | null;
   catalogError: string;
@@ -115,6 +117,7 @@ function toggleModelInList(current: string[], modelId: string, lockedId: string)
 }
 
 export function ToolsView({
+  unit,
   user,
   catalog,
   catalogError,
@@ -205,7 +208,7 @@ export function ToolsView({
           <div className={s.rowCopy}>
             <div className={s.rowTitleLine}>
               <span className={s.rowTitle}>当前可用额度</span>
-              <strong className={`${s.rowTitle} ${s.tabular}`}>{formatUsdBalance(user?.balance)}</strong>
+              <strong className={`${s.rowTitle} ${s.tabular}`} title={unit.name}>{formatBalance(user?.balance, unit)}</strong>
               {subsCount > 0 && <span className={`${s.rowDesc} ${s.tabular}`}>· 生效订阅 {subsCount} 项</span>}
             </div>
             <span className={s.rowDesc}>{catalogSummary}</span>

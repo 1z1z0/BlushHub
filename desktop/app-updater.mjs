@@ -17,6 +17,10 @@ import { validateMirrorDownloadUrl } from "./tool-installer.mjs";
 
 export const DEFAULT_GITHUB_REPO = "1z1z0/BlushHub";
 export const DEFAULT_UPDATE_MIRROR_ORIGIN = "https://blushapi.com";
+export const PUBLIC_UPDATE_CDN_BASES = Object.freeze([
+  "https://fastly.jsdelivr.net/gh",
+  "https://testingcf.jsdelivr.net/gh",
+]);
 const CHECK_TIMEOUT_MS = 10_000;
 const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
 const MAX_UPDATE_BYTES = 512 * 1024 * 1024;
@@ -236,12 +240,52 @@ export function createAppUpdater({
     return { ok: true, release };
   }
 
-  async function fetchMirrorUpdateManifest() {
-    const origin = getGatewayOrigin?.() || "";
-    if (!origin) return null;
+  function parseManifestCandidate(json, { source = "mirror" } = {}) {
+    if (!json || typeof json !== "object" || Array.isArray(json)) return null;
+    const ver = parseSemverParts(json.version || json.tag_name)?.normalized;
+    const rawPrimaryUrl = json.downloadUrl || json.url || json.setup_mirror_url || json.setup_url || json.setupUrl;
+    const rawFallbackUrl =
+      json.setup_mirror_url && (json.setup_url || json.setupUrl) ? json.setup_url || json.setupUrl : null;
+    const dlUrl = validateMirrorDownloadUrl(rawPrimaryUrl);
+    if (!ver || !dlUrl) return null;
+    const fallbackUrl = rawFallbackUrl ? validateMirrorDownloadUrl(rawFallbackUrl) : null;
+    const sha = extractSha256Digest(json.sha256 || json.setup_sha256 || json.setupSha256);
+    if (!sha) return null;
+    const rawSize = Number(json.sizeBytes ?? json.setup_size_bytes ?? json.setupSizeBytes);
+    const sizeBytes = Number.isSafeInteger(rawSize) && rawSize > 0 ? rawSize : 0;
+    const rawFileName = typeof json.fileName === "string" ? json.fileName : "";
+    const fileName =
+      rawFileName.endsWith(".exe") && !/[\\/:"*?<>|]/.test(rawFileName)
+        ? rawFileName
+        : `BlushHub-Setup-${ver}.exe`;
+    const fallbackReleaseUrl = `https://github.com/${githubRepo}/releases/tag/v${ver}`;
+    const downloadUrls = fallbackUrl && fallbackUrl !== dlUrl ? [dlUrl, fallbackUrl] : [dlUrl];
+    return {
+      source,
+      version: ver,
+      releaseUrl: validateMirrorDownloadUrl(json.releaseUrl) || fallbackReleaseUrl,
+      releaseNotes: typeof json.notes === "string" ? json.notes.slice(0, 1200) : "",
+      publishedAt:
+        typeof json.publishedAt === "string"
+          ? json.publishedAt
+          : typeof json.updated_at === "string"
+            ? json.updated_at
+            : null,
+      asset: {
+        name: fileName,
+        downloadUrl: dlUrl,
+        downloadUrls,
+        sizeBytes,
+        sha256: sha,
+        installerKind: json.installerKind === "portable" ? "portable" : "nsis",
+      },
+    };
+  }
+
+  async function fetchManifestUrl(rawUrl, { source = "mirror", sameOrigin = false } = {}) {
     let url;
     try {
-      url = validateMirrorDownloadUrl(new URL("/blushhub-update.json", origin).href);
+      url = validateMirrorDownloadUrl(rawUrl);
     } catch {
       return null;
     }
@@ -249,43 +293,44 @@ export function createAppUpdater({
     try {
       const res = await fetcher(url, {
         method: "GET",
-        redirect: "error",
+        redirect: sameOrigin ? "error" : "follow",
         headers: { Accept: "application/json", "Cache-Control": "no-cache" },
         signal: AbortSignal.timeout(5_000),
       });
       if (!res.ok) return null;
-      if (res.url && new URL(res.url).origin !== new URL(url).origin) return null;
+      if (sameOrigin && res.url && new URL(res.url).origin !== new URL(url).origin) return null;
+      const contentType = (res.headers.get("content-type") || "").toLowerCase();
+      if (contentType.includes("text/html")) return null;
       const json = await res.json();
-      const ver = parseSemverParts(json?.version || json?.tag_name)?.normalized;
-      const dlUrl = validateMirrorDownloadUrl(json?.downloadUrl || json?.url);
-      if (!ver || !dlUrl) return null;
-      const sha = extractSha256Digest(json?.sha256);
-      if (!sha) return null;
-      const rawSize = Number(json?.sizeBytes);
-      const sizeBytes = Number.isSafeInteger(rawSize) && rawSize > 0 ? rawSize : 0;
-      const fileName =
-        typeof json?.fileName === "string" &&
-        json.fileName.endsWith(".exe") &&
-        !/[\\/:"*?<>|]/.test(json.fileName)
-          ? json.fileName
-          : `BlushHub-Setup-${ver}.exe`;
-      return {
-        source: "mirror",
-        version: ver,
-        releaseUrl: validateMirrorDownloadUrl(json?.releaseUrl) || `https://github.com/${githubRepo}/releases`,
-        releaseNotes: typeof json?.notes === "string" ? json.notes.slice(0, 1200) : "",
-        publishedAt: typeof json?.publishedAt === "string" ? json.publishedAt : null,
-        asset: {
-          name: fileName,
-          downloadUrl: dlUrl,
-          sizeBytes,
-          sha256: sha,
-          installerKind: json?.installerKind === "portable" ? "portable" : "nsis",
-        },
-      };
+      return parseManifestCandidate(json, { source });
     } catch {
       return null;
     }
+  }
+
+  async function fetchMirrorUpdateManifest() {
+    const candidates = [];
+    const origin = getGatewayOrigin?.() || "";
+    if (origin) {
+      try {
+        candidates.push({ url: new URL("/blushhub-update.json", origin).href, source: "mirror", sameOrigin: true });
+        candidates.push({ url: new URL("/downloads/blushhub.json", origin).href, source: "mirror", sameOrigin: true });
+      } catch {
+        // Ignore invalid origin and continue to public CDN fallback.
+      }
+    }
+    for (const cdnBase of PUBLIC_UPDATE_CDN_BASES) {
+      candidates.push({
+        url: `${cdnBase}/${githubRepo}@main/installers/blushhub-web.json`,
+        source: "mirror",
+        sameOrigin: false,
+      });
+    }
+    for (const entry of candidates) {
+      const parsed = await fetchManifestUrl(entry.url, { source: entry.source, sameOrigin: entry.sameOrigin });
+      if (parsed) return parsed;
+    }
+    return null;
   }
 
   async function checkForUpdates() {
@@ -457,15 +502,34 @@ export function createAppUpdater({
       destFile = join(dlDir, `${Date.now()}-${randomBytes(4).toString("hex")}-${safeName}`);
 
       resetIdleTimer();
-      const res = await fetcher(asset.downloadUrl, {
-        method: "GET",
-        redirect: "follow",
-        headers: { "User-Agent": `BlushHub-Updater/${state.currentVersion}` },
-        signal: ctrl.signal,
-      });
+      const candidateUrls = Array.isArray(asset.downloadUrls) && asset.downloadUrls.length > 0
+        ? asset.downloadUrls
+        : [asset.downloadUrl];
+      let res = null;
+      let lastFetchErr = null;
+      for (const candidateUrl of candidateUrls) {
+        if (ctrl.signal.aborted) break;
+        resetIdleTimer();
+        try {
+          const attempt = await fetcher(candidateUrl, {
+            method: "GET",
+            redirect: "follow",
+            headers: { "User-Agent": `BlushHub-Updater/${state.currentVersion}` },
+            signal: ctrl.signal,
+          });
+          if (attempt.ok && attempt.body) {
+            res = attempt;
+            break;
+          }
+          void attempt.body?.cancel?.().catch(() => {});
+          lastFetchErr = new Error(`下载更新包失败（HTTP ${attempt.status}）。`);
+        } catch (fetchErr) {
+          lastFetchErr = fetchErr;
+        }
+      }
       resetIdleTimer();
-      if (!res.ok || !res.body) {
-        throw new Error(`下载更新包失败（HTTP ${res.status}）。`);
+      if (!res || !res.ok || !res.body) {
+        throw lastFetchErr || new Error("下载更新包失败。");
       }
       if (!validateMirrorDownloadUrl(res.url || asset.downloadUrl)) {
         void res.body.cancel?.().catch(() => {});

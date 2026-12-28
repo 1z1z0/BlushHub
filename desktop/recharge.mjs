@@ -220,7 +220,7 @@ function firstOwnValue(data, keys) {
   return { found: false, value: undefined };
 }
 
-function validateSafeQrCode(value) {
+export function validateSafeQrCode(value) {
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
   if (!trimmed || /[\x00-\x1f\x7f]/.test(trimmed)) return null;
@@ -488,6 +488,22 @@ function extractPaginatedList(data, itemNormalizer) {
     page: optionalNumber(data?.page) ?? 1,
     pageSize: optionalNumber(data?.page_size ?? data?.pageSize) ?? items.length,
   };
+}
+
+export async function getBalanceUnit(origin, fetcher = globalThis.fetch) {
+  try {
+    const response = await fetcher(new URL("/api/v1/settings/public", origin), {
+      credentials: "omit", cache: "no-store", redirect: "error", signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) return null;
+    const json = await response.json();
+    if (json?.code !== 0) return null;
+    const symbol = optionalText(json.data?.balance_unit_symbol, 32);
+    const name = optionalText(json.data?.balance_unit_name, 64);
+    return symbol ? { symbol, name: name || "代币" } : null;
+  } catch {
+    return null;
+  }
 }
 
 export function createRechargeClient({ getGateway, revalidateAuth, fetcher = globalThis.fetch }) {

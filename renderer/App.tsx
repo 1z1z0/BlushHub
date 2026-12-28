@@ -28,7 +28,8 @@ import {
 import {
   TOOL_SPECS,
   formatDateTime,
-  formatUsdBalance,
+  defaultBalanceUnit,
+  formatBalance,
   modelMatchesClient,
   type ActiveView,
   type AppUpdateStatus,
@@ -884,12 +885,16 @@ export function App() {
       }
 
       // If we haven't checked yet (or no update cached), check GitHub first and immediately download if newer!
+      let resolvedSource = updateStatus?.source;
       if (!updateStatus?.hasUpdate) {
         const checked = await window.blushHub.checkForUpdates();
-        if (checked?.status) setUpdateStatus(checked.status);
+        if (checked?.status) {
+          setUpdateStatus(checked.status);
+          resolvedSource = checked.status.source;
+        }
         if (!checked?.ok) {
           showToast({
-            heading: "检查 GitHub 更新未完成",
+            heading: "检查更新未完成",
             message: checked?.error || "请检查网络连接或开启系统代理后重试。",
             tone: "error",
           });
@@ -898,14 +903,14 @@ export function App() {
         if (!checked.hasUpdate) {
           showToast({
             heading: "当前已是最新版本",
-            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.0"} 已与 GitHub 最新版同步。`,
+            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.5"} 已与官方最新版同步。`,
             tone: "success",
           });
           return;
         }
       }
 
-      const isMirrorSource = updateStatus?.source === "mirror";
+      const isMirrorSource = resolvedSource === "mirror";
       showToast({
         heading: isMirrorSource ? "正在从官方镜像拉取新版本" : "正在从 GitHub 拉取新版本",
         message: "下载完成后将自动覆盖安装并重启 BlushHub。",
@@ -950,6 +955,17 @@ export function App() {
   }, [auth.origin, settingsMeta?.effectiveAuthOrigin]);
 
   const signedIn = auth.state === "signed-in";
+  const [unit, setUnit] = useState(defaultBalanceUnit);
+  useEffect(() => {
+    let active = true;
+    setUnit(defaultBalanceUnit);
+    if (signedIn) {
+      void window.blushHub.getBalanceUnit().then(next => {
+        if (active && next) setUnit(next);
+      }).catch(() => {});
+    }
+    return () => { active = false; };
+  }, [signedIn, auth.origin, auth.sessionGeneration]);
   const displayName =
     auth.user?.username ||
     auth.user?.email ||
@@ -1095,7 +1111,7 @@ export function App() {
                     <span className={s.accountName} title={displayName}>
                       {displayName}
                     </span>
-                    <span className={s.accountBalance}>{formatUsdBalance(auth.user?.balance)}</span>
+                    <span className={s.accountBalance} title={unit.name}>{formatBalance(auth.user?.balance, unit)}</span>
                   </div>
                   <Button
                     type="button"
@@ -1122,6 +1138,7 @@ export function App() {
               <>
                 {activeView === "tools" && (
                   <ToolsView
+                    unit={unit}
                     user={auth.user ?? null}
                     catalog={catalog}
                     catalogError={catalogError}
@@ -1150,13 +1167,14 @@ export function App() {
                 )}
                 {activeView === "gpt-topup" && (
                   <GptTopupView
-                    key={accountKey}
-                    accountKey={accountKey}
+                    key={`${accountKey}:${auth.sessionGeneration}`}
+                    auth={auth}
                     onShowToast={showToast}
                   />
                 )}
                 {billingMounted && (
                   <BillingView
+                    unit={unit}
                     key={accountKey}
                     hidden={activeView !== "recharge"}
                     user={auth.user ?? null}

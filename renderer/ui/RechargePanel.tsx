@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { Button, SegmentedControl, TextField } from '@radix-ui/themes'
 import { Check, Clock3, ExternalLink, QrCode as QrIcon, RefreshCw, Ticket } from 'lucide-react'
+import { defaultBalanceUnit, formatBalance, type BalanceUnit } from '../types/blushHub'
 import { encodeQrSvg } from './qrCode'
 import s from './Settings.module.css'
 import r from './RechargePanel.module.css'
@@ -20,8 +21,8 @@ import r from './RechargePanel.module.css'
 /** QuotaWindow represents one bounded subscription usage period. */
 export type QuotaWindow = {
   label: string // Period label such as 日额度, 周额度, 月额度
-  used: number // Consumed USD quota in this period
-  limit: number // Maximum USD quota in this period
+  used: number // Consumed credit quota in this period
+  limit: number // Maximum credit quota in this period
 }
 
 /** ActiveSubscription describes one active plan shown in the asset summary. */
@@ -38,8 +39,8 @@ export type RechargePaymentMethod = {
   currency?: string // Settlement currency code such as CNY or USDT
   feeRate?: number // Decimal channel fee rate (e.g. 0.015 for 1.5%)
   feeFixed?: number // Fixed fee in settlement currency
-  minAmount?: number // Minimum USD amount allowed by this channel
-  maxAmount?: number // Maximum USD amount allowed by this channel
+  minAmount?: number // Minimum payment amount allowed by this channel
+  maxAmount?: number // Maximum payment amount allowed by this channel
   webOnly?: boolean // True for Stripe/Airwallex/Infini channels settled in web checkout
 }
 
@@ -61,8 +62,8 @@ export type RechargeOrderSummary = {
   id: string // Numeric or string order ID for GET/cancel
   outTradeNo?: string // Merchant trade number for POST /orders/verify (nullable when server omits it)
   orderType: 'balance' | 'subscription' // Order category
-  title: string // Concise Chinese summary such as 余额充值 $20.00
-  amount: number // Credited USD balance (balance orders) or listed plan price (subscriptions)
+  title: string // Concise Chinese summary such as 余额充值 🍥20.00
+  amount: number // Credited account balance (balance orders) or listed plan price (subscriptions)
   payAmount?: number // Payable amount in settlement currency
   currency?: string // Settlement currency (CNY, USDT, USD)
   paymentType: string // Channel identifier
@@ -82,7 +83,7 @@ export type RedeemHistoryEntry = {
   id: string // Stable row identifier
   title: string // Description of redeemed balance or plan
   detail?: string // Masked code or timestamp
-  amountLabel: string // Formatted value such as +$10.00 or Pro 月卡
+  amountLabel: string // Formatted value such as +🍥10.00 or Pro 月卡
   statusLabel: string // Confirmed status badge text
 }
 
@@ -96,7 +97,7 @@ export type RechargeCatalogSnapshot = {
   maxAmount?: number // Optional positive global baseCurrency maximum (undefined/<=0 means unbounded)
   exchangeRates?: Readonly<Record<string, number>> // Foreign ISO currency units expressed in baseCurrency
   exchangeRate?: number // Legacy USD-to-CNY rate fallback when exchangeRates is omitted
-  balanceRechargeMultiplier?: number // Credited USD balance per 1 unit of baseCurrency (default 1)
+  balanceRechargeMultiplier?: number // Credited account balance per 1 unit of baseCurrency (default 1)
   subscriptionUsdToCnyRate?: number // Legacy CNY-per-USD rate for unlabeled subscription plans
   subscriptionExchangeRate?: number // Legacy USD-to-CNY rate alias for subscriptions
   defaultFeeRate?: number // Fallback decimal fee rate when method omits its own rate (e.g. 0.015 for 1.5%)
@@ -109,8 +110,9 @@ export type RechargePanelTab = 'recharge' | 'plans' | 'redeem' | 'orders'
 
 /** RechargePanelProps wires host state and asynchronous actions into Style A. */
 export type RechargePanelProps = {
-  balance?: number // Verified available USD balance; undefined means unavailable
-  frozen?: number // Optional frozen USD balance
+  unit?: BalanceUnit
+  balance?: number // Verified available account balance; undefined means unavailable
+  frozen?: number // Optional frozen account balance
   subscriptions?: readonly ActiveSubscription[] // Undefined=unavailable, []=none
   refreshing?: boolean // True while refreshing account session and checkout info
   onRefresh?: () => void // Refresh session balance, subscriptions and recharge catalog
@@ -143,8 +145,6 @@ export type RechargePanelProps = {
 }
 
 // Preserve sub-cent precision for balances while formatting payable currency cleanly.
-const usd = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD', maximumFractionDigits: 6 })
-const usdCompact = new Intl.NumberFormat('zh-CN', { style: 'currency', currency: 'USD', maximumFractionDigits: 2 })
 const defaultUsdPresets = [10, 20, 50, 100]
 const defaultCnyPresets = [10, 50, 100, 200]
 const zeroDecimalCurrencies = new Set(['JPY', 'KRW', 'VND', 'CLP', 'ISK', 'HUF'])
@@ -260,7 +260,7 @@ type PayablePreview = {
   feeRate: number
   fee?: number
   total?: number
-  creditedUsd?: number
+  creditedBalance?: number
 }
 
 /** computePayablePreview mirrors BlushAPI checkout_draft.go, currency.go and fee.go.
@@ -280,7 +280,7 @@ function computePayablePreview(input: {
   const baseCurrency = input.baseCurrency.trim().toUpperCase()
   const methodCurrency = (input.method?.currency ?? baseCurrency).trim().toUpperCase()
   const feeRate = input.method?.feeRate ?? input.fallbackFeeRate
-  const creditedUsd = input.balanceMultiplier !== undefined
+  const creditedBalance = input.balanceMultiplier !== undefined
     ? Math.round(input.principal * input.balanceMultiplier * 100) / 100
     : undefined
 
@@ -297,7 +297,7 @@ function computePayablePreview(input: {
     }
   }
   if (settlementBase === undefined) {
-    return { currency: methodCurrency, unknownRate: true, feeRate, creditedUsd }
+    return { currency: methodCurrency, unknownRate: true, feeRate, creditedBalance }
   }
   const scale = minorScale(methodCurrency)
   const baseMinor = Math.round(settlementBase * scale)
@@ -312,7 +312,7 @@ function computePayablePreview(input: {
     feeRate,
     fee: feeMinor / scale,
     total: (baseMinor + feeMinor) / scale,
-    creditedUsd,
+    creditedBalance,
   }
 }
 
@@ -381,7 +381,7 @@ function PendingOrderCard({
   const canShowQr = !!(qrSvg || isDataImageQr)
   const payable = order.payAmount !== undefined
     ? formatPayable(order.payAmount, order.currency)
-    : usdCompact.format(order.amount)
+    : '待确认'
   const qrModuleScale = qrSvg
     ? (qrSvg.viewSize <= 49 ? 4 : qrSvg.viewSize <= 85 ? 3 : 2)
     : 2
@@ -455,6 +455,7 @@ function PendingOrderCard({
  * payable calculation, local SVG QR codes, redeem submission and order history
  * without directly accessing IPC or network modules. */
 export function RechargePanel({
+  unit = defaultBalanceUnit,
   balance,
   frozen,
   subscriptions,
@@ -495,7 +496,7 @@ export function RechargePanel({
   const [selectedPlanId, setSelectedPlanId] = useState<string>('')
   const [redeemCode, setRedeemCode] = useState('')
 
-  const baseCurrency = (catalog?.baseCurrency ?? 'USD').trim().toUpperCase() || 'USD'
+  const baseCurrency = (catalog?.baseCurrency ?? 'CNY').trim().toUpperCase() || 'CNY'
   const effectiveMultiplier = positiveLimit(catalog?.balanceRechargeMultiplier) ?? 1
   const directMethods = useMemo(
     () => (catalog?.methods ?? []).filter(method => !method.webOnly),
@@ -553,11 +554,11 @@ export function RechargePanel({
       balanceMultiplier: effectiveMultiplier,
     })
     : undefined
-  const creditedUsdOk = balancePreview?.creditedUsd !== undefined && balancePreview.creditedUsd >= 0.01
+  const creditedBalanceOk = balancePreview?.creditedBalance !== undefined && balancePreview.creditedBalance >= 0.01
   const methodPayRangeOk = !balancePreview || balancePreview.unknownRate || balancePreview.total === undefined ||
     ((methodMin === undefined || balancePreview.total >= methodMin) &&
       (methodMax === undefined || balancePreview.total <= methodMax))
-  const validAmount = baseRangeOk && creditedUsdOk && methodPayRangeOk
+  const validAmount = baseRangeOk && creditedBalanceOk && methodPayRangeOk
 
   const planPricingCurrency = activePlan
     ? (activePlan.currency ?? (positiveLimit(catalog?.subscriptionUsdToCnyRate) ? 'USD' : baseCurrency)).toUpperCase()
@@ -584,7 +585,7 @@ export function RechargePanel({
       : effectiveBaseMax !== undefined
         ? `最高 ${formatPayable(effectiveBaseMax, baseCurrency)}。`
         : effectiveMultiplier !== 1
-          ? `按 ${baseCurrency} 计价，每 ${formatPayable(1, baseCurrency)} 约到账 ${usdCompact.format(effectiveMultiplier)}。`
+          ? `按 ${baseCurrency} 计价，每 ${formatPayable(1, baseCurrency)} 约到账 ${formatBalance(effectiveMultiplier, unit)}。`
           : `请输入大于 0 的 ${baseCurrency} 充值金额。`
 
   const invalidAmountHint = !baseRangeOk
@@ -595,8 +596,8 @@ export function RechargePanel({
         : effectiveBaseMax !== undefined
           ? `金额不能高于 ${formatPayable(effectiveBaseMax, baseCurrency)}。`
           : `请输入大于 0 的有效 ${baseCurrency} 金额。`)
-    : !creditedUsdOk
-      ? '预计到账余额需不少于 $0.01，请适当提高金额。'
+    : !creditedBalanceOk
+      ? `预计到账余额需不少于 ${formatBalance(0.01, unit)}，请适当提高金额。`
       : `当前支付渠道单笔实付需在 ${methodMin !== undefined ? formatPayable(methodMin, methodCurrency) : '最小限额'}${methodMax !== undefined ? ` 至 ${formatPayable(methodMax, methodCurrency)}` : ' 以上'}范围内。`
 
   const rechargeAvailable = !!catalog?.enabled && directMethods.length > 0
@@ -623,12 +624,12 @@ export function RechargePanel({
       <div>
         <div className={r.summaryGrid}>
           <div>
-            <span className={r.metricLabel}>可用余额</span>
-            <span className={r.balanceValue}>{balance === undefined ? '暂不可用' : usd.format(balance)}</span>
+            <span className={r.metricLabel}>可用余额 · {unit.name}</span>
+            <span className={r.balanceValue}>{balance === undefined ? '暂不可用' : formatBalance(balance, unit, true)}</span>
           </div>
           {frozen !== undefined && <div>
-            <span className={r.metricLabel}>冻结金额</span>
-            <span className={r.frozenValue}>{usd.format(frozen)}</span>
+            <span className={r.metricLabel}>冻结余额</span>
+            <span className={r.frozenValue}>{formatBalance(frozen, unit, true)}</span>
           </div>}
         </div>
         {subscriptions && subscriptions.length > 0 && <span className={r.badge} data-tone="ok">
@@ -653,7 +654,7 @@ export function RechargePanel({
                   return <div key={quota.label} className={r.quotaItem}>
                     <div className={r.quotaMeta}>
                       <span>{quota.label}</span>
-                      <strong>{usdCompact.format(quota.used)} / {usdCompact.format(quota.limit)}</strong>
+                      <strong>{formatBalance(quota.used, unit)} / {formatBalance(quota.limit, unit)}</strong>
                     </div>
                     <div className={r.bar} aria-hidden="true">
                       <i data-high={pct >= 85} style={{ width: pct + '%' }}/>
@@ -745,7 +746,7 @@ export function RechargePanel({
               : '请输入有效充值金额'}
             <small>
               {validAmount && balancePreview
-                ? `预计到账余额 ${usdCompact.format(balancePreview.creditedUsd ?? activeAmount)}${baseCurrency !== 'USD' || effectiveMultiplier !== 1 ? `（充 ${formatPayable(activeAmount, baseCurrency)}）` : ''}${!balancePreview.unknownRate && balancePreview.fee !== undefined ? (balancePreview.fee > 0 ? ` · 手续费 ${Number((balancePreview.feeRate * 100).toFixed(2))}%（${formatPayable(balancePreview.fee, balancePreview.currency)}）` : ' · 无手续费') : ''}`
+                ? `预计到账余额 ${formatBalance(balancePreview.creditedBalance ?? activeAmount, unit)}${baseCurrency !== 'USD' || effectiveMultiplier !== 1 ? `（充 ${formatPayable(activeAmount, baseCurrency)}）` : ''}${!balancePreview.unknownRate && balancePreview.fee !== undefined ? (balancePreview.fee > 0 ? ` · 手续费 ${Number((balancePreview.feeRate * 100).toFixed(2))}%（${formatPayable(balancePreview.fee, balancePreview.currency)}）` : ' · 无手续费') : ''}`
                 : invalidAmountHint}
             </small>
           </span>
@@ -890,7 +891,7 @@ export function RechargePanel({
             const rowChannel = friendlyPaymentLabel(order.paymentType, order.paymentLabel)
             const payable = order.payAmount !== undefined
               ? formatPayable(order.payAmount, order.currency)
-              : usdCompact.format(order.amount)
+              : '待确认'
             const cancelling = cancellingOrderId === order.id
             return <div key={order.id} data-order-row={order.outTradeNo}>
               <span className={r.orderMeta}>

@@ -392,66 +392,171 @@ export interface PaginatedResult<T> {
   pageSize?: number;
 }
 
-export interface ChatGptSessionInspection {
-  email: string | null;
-  name: string | null;
-  userId: string | null;
-  planType: "free" | "plus" | "pro" | "team" | "enterprise" | "unknown";
-  activeUntil: string | null;
-  expiresAt: string | null;
-  hasActivePlus?: boolean;
-  hasActivePro?: boolean;
-  subscriptionExpired?: boolean;
-  tokenPreview: string;
-  eligibleForPlus: boolean;
-  eligibleForPro: boolean;
-  normalizedJson: string;
-}
-
 export interface InspectChatGptSessionResult {
   ok: boolean;
-  code?: string;
   error?: string;
-  email?: string | null;
-  session?: ChatGptSessionInspection;
+  session?: { email: string; raw: string };
 }
 
-export interface GptTopupPlan {
-  id: string;
-  title: string;
-  officialTag: string;
-  priceLabel: string;
-  unitLabel: string;
-  badgeText: string;
-  targetTier: "plus" | "pro";
-  buyUrl: string;
-  redeemUrl: string;
-  features: readonly string[];
+export interface TopupQuote {
+  type: string;
+  displayName?: string;
+  currency: string;
+  available: boolean;
+  webOnly: boolean;
+  total: number;
+  rate: number;
+  fee: number;
 }
 
-export interface GptTopupConfig {
-  schemaVersion: number;
-  providerName: string;
-  buyUrl: string;
-  redeemUrl: string;
-  supportUrl: string;
-  notice: string;
-  plans: readonly GptTopupPlan[];
+type Localized<T> = Record<string, T>;
+export interface TopupProduct {
+  id: number;
+  code: string;
+  name_i18n: Localized<string>;
+  description_i18n?: Localized<string>;
+  features_i18n?: Localized<string[]>;
+  upstream_provider?: string;
+  upstream_plan: string;
+  payment_country: string;
+  sms_max_attempts?: number;
+  price: number;
+  original_price?: number;
+  currency: string;
+  enabled: boolean;
+  quotes: TopupQuote[];
 }
 
-export interface GptTopupOrderRecord {
-  id: string;
-  planId: string;
-  planTitle: string;
-  priceLabel: string;
-  targetTier: "plus" | "pro";
-  email: string | null;
-  userId?: string | null;
-  cdkMasked: string;
-  status: "activating" | "completed" | "manual_completed";
-  createdAt: string;
-  completedAt: string | null;
+export interface TopupCatalog {
+  enabled: boolean;
+  allow_purchase: boolean;
+  products: TopupProduct[];
+  announcement_i18n?: Localized<string>;
+  notice_i18n?: Localized<string>;
+  faq_i18n?: Localized<{ q: string; a: string }[]>;
 }
+
+export interface TopupCoupon {
+  valid: boolean;
+  code: string;
+  discount_amount: number;
+  final_price: number;
+  currency: string;
+  quotes: TopupQuote[];
+  reason_code?: string;
+}
+
+export interface TopupOrder {
+  out_trade_no: string;
+  status: string;
+  card_status?: string;
+  product_id: number;
+  product_name?: string;
+  upstream_provider?: string;
+  currency: string;
+  pay_amount: number;
+  created_at: string;
+  expires_at: string;
+  qr_code?: string;
+  hasPaymentWindow?: boolean;
+  webOnly?: boolean;
+}
+
+export interface TopupSms {
+  product_name?: string;
+  card_status: string;
+  service: string;
+  attempts_remaining: number;
+  max_attempts: number;
+  can_start: boolean;
+  can_cancel_wait: boolean;
+  can_cancel: boolean;
+  can_swap: boolean;
+  can_ban: boolean;
+  can_finish: boolean;
+  session?: {
+    status: string;
+    phone?: string;
+    country?: string;
+    expires_at?: string;
+    swap_available_at?: string;
+    wait_deadline_at?: string;
+    sms_messages?: { code?: string; text?: string; sender?: string }[];
+  };
+}
+
+export interface TopupPreview {
+  product_name: string;
+  upstream_provider?: string;
+  upstream_plan: string;
+  payment_country: string;
+  card_status: string;
+  ready: boolean;
+  sms?: TopupSms;
+}
+
+type Approval = { expires_at: string; signature: string };
+export interface TopupPreflight {
+  status?: string;
+  subscription_recovery_required?: boolean;
+  eligible: boolean;
+  approval?: Approval;
+  masked_email?: string;
+  current_plan?: string;
+  target_plan?: string;
+  reason_message?: string;
+  reason_code?: string;
+  warnings?: { code: string; message: string; missing?: string[] }[];
+}
+
+export interface TopupStatus {
+  status: string;
+  stage?: string;
+  upstream_order_stage?: string;
+  upstream_renewal_status?: string;
+  captcha_expires_at?: string;
+  product_name?: string;
+  target_account_masked?: string;
+  last_error_message?: string;
+  last_error_code?: string;
+  can_retry: boolean;
+}
+
+export type SmsOperation = "start" | "status" | "cancel-wait" | "swap" | "cancel" | "finish";
+export type TopupRequest =
+  | { action: "web" | "catalog" | "orders" }
+  | { action: "coupon"; code: string; product_id: number }
+  | { action: "create"; product_id: number; payment_type: string; expected_currency: string; expected_pay_amount: number; coupon_code?: string }
+  | { action: "order" | "pay" | "cancel" | "reveal" | "redemption-status"; number: string; automatic?: boolean }
+  | { action: "preview" | "status"; code: string; automatic?: boolean }
+  | { action: "preflight"; code: string; session_json: string }
+  | { action: "recover-subscription" | "redeem"; code: string; session_json: string; approval: Approval }
+  | { action: "sms"; operation: SmsOperation; reason?: "no_sms" | "banned"; number?: string; code?: string; automatic?: boolean };
+
+interface TopupResponses {
+  catalog: TopupCatalog;
+  coupon: TopupCoupon;
+  create: TopupOrder;
+  order: TopupOrder;
+  orders: TopupOrder[];
+  reveal: { code: string };
+  "redemption-status": TopupStatus;
+  preview: TopupPreview;
+  preflight: TopupPreflight;
+  "recover-subscription": TopupPreflight;
+  redeem: TopupStatus;
+  status: TopupStatus;
+  sms: TopupSms;
+  web: null;
+  pay: null;
+  cancel: null;
+}
+
+export type TopupResult<T extends TopupRequest> =
+  | { ok: true; data: TopupResponses[T["action"]] }
+  | { ok: false; error: string; code: string; status?: number };
+
+export type TopupCall = <T extends TopupRequest>(request: T) => Promise<TopupResult<T>>;
 
 export type UpdatePhase =
   | "idle"
@@ -494,6 +599,7 @@ export interface BlushHubBridge {
   onWindowState: (handler: (state: { maximized: boolean }) => void) => () => void;
 
   getAuthStatus: () => Promise<AuthStatus>;
+  getBalanceUnit: () => Promise<BalanceUnit | null>;
   signIn: () => Promise<BasicActionResult>;
   signInPkce: () => Promise<BasicActionResult>;
   reopenAuthorizePage: () => Promise<BasicActionResult>;
@@ -527,57 +633,8 @@ export interface BlushHubBridge {
     fromClipboard?: boolean;
     rawText?: string;
   }) => Promise<InspectChatGptSessionResult>;
-  readClipboardText: () => Promise<{ ok: boolean; text?: string; error?: string }>;
   writeClipboardText: (text: string) => Promise<BasicActionResult>;
-  getGptTopupState: (payload?: { refresh?: boolean }) => Promise<{
-    ok: boolean;
-    config?: GptTopupConfig;
-    configRevision?: number;
-    orders?: GptTopupOrderRecord[];
-    error?: string;
-  }>;
-  openGptTopupBuy: (payload?: {
-    planId?: string;
-    external?: boolean;
-    configRevision?: number;
-  }) => Promise<{
-    ok: boolean;
-    openedExternal?: boolean;
-    url?: string;
-    staleConfig?: boolean;
-    config?: GptTopupConfig;
-    configRevision?: number;
-    error?: string;
-  }>;
-  startGptTopupRedeem: (payload: {
-    planId: string;
-    cdk?: string;
-    rawSessionJson?: string;
-    external?: boolean;
-    recordOrder?: boolean;
-    configRevision?: number;
-  }) => Promise<{
-    ok: boolean;
-    openedExternal?: boolean;
-    url?: string;
-    order?: GptTopupOrderRecord | null;
-    orders?: GptTopupOrderRecord[];
-    staleConfig?: boolean;
-    config?: GptTopupConfig;
-    configRevision?: number;
-    error?: string;
-  }>;
-  updateGptTopupOrder: (payload: {
-    orderId: string;
-    action: "complete" | "delete" | "verify_session";
-  }) => Promise<{
-    ok: boolean;
-    notYetActive?: boolean;
-    verifiedPlan?: string;
-    order?: GptTopupOrderRecord;
-    orders?: GptTopupOrderRecord[];
-    error?: string;
-  }>;
+  gptTopup: <T extends TopupRequest>(request: T & { generation: number }) => Promise<TopupResult<T>>;
 
   getRechargeInfo: () => Promise<{
     ok: boolean;
@@ -758,9 +815,16 @@ export function modelMatchesClient(
   );
 }
 
-export function formatUsdBalance(value: number | null | undefined): string {
+export interface BalanceUnit { name: string; symbol: string }
+export const defaultBalanceUnit: BalanceUnit = { name: "推理积分", symbol: "🍥" };
+
+export function formatBalance(value: number | null | undefined, unit = defaultBalanceUnit, precise = false): string {
   const amount = typeof value === "number" && Number.isFinite(value) ? value : 0;
-  return `$${amount.toFixed(2)}`;
+  const digits = Math.abs(amount) > 0 && Math.abs(amount) < 0.01 ? 6 : 2;
+  const text = Math.abs(amount).toLocaleString("zh-CN", {
+    minimumFractionDigits: digits, maximumFractionDigits: precise ? 6 : digits,
+  });
+  return (amount < 0 ? "-" : "") + unit.symbol + "\u2060" + text;
 }
 
 export function formatRate(rate: number | null | undefined): string {

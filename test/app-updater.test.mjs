@@ -211,3 +211,71 @@ test("createAppUpdater rejects missing SHA-256, size mismatch, and spawn errors 
   // 3. SemVer 2.0 numeric prerelease ordering
   assert.equal(compareSemver("0.2.0-beta.10", "0.2.0-beta.2"), 1);
 });
+
+test("createAppUpdater ignores SPA HTML on same-origin mirror and falls back to China-direct jsDelivr blushhub-web.json", async () => {
+  const payload = Buffer.from("verified-nsis-setup-v0.2.5-bytes");
+  const validSha = sha256Hex(payload);
+  const visited = [];
+  let spawned = null;
+
+  const updater = createAppUpdater({
+    currentVersion: "0.2.4",
+    githubRepo: "1z1z0/BlushHub",
+    getGatewayOrigin: () => "https://blushapi.com",
+    fetcher: async (url) => {
+      const str = String(url);
+      visited.push(str);
+      if (str.startsWith("https://api.github.com/")) {
+        throw new Error("ETIMEDOUT");
+      }
+      if (str === "https://blushapi.com/blushhub-update.json" || str === "https://blushapi.com/downloads/blushhub.json") {
+        return new Response("<!doctype html><html><body>SPA</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html; charset=utf-8" },
+        });
+      }
+      if (str === "https://fastly.jsdelivr.net/gh/1z1z0/BlushHub@main/installers/blushhub-web.json") {
+        return new Response(
+          JSON.stringify({
+            version: "v0.2.5",
+            updated_at: "2026-12-28",
+            setup_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.2.5/BlushHub-Setup-0.2.5.exe",
+            setup_mirror_url: "https://cdn.blushapi.com/BlushHub-Setup-0.2.5.exe",
+            setup_size_bytes: payload.byteLength,
+            setup_sha256: validSha,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (str === "https://cdn.blushapi.com/BlushHub-Setup-0.2.5.exe") {
+        return new Response("mirror unavailable", { status: 503 });
+      }
+      if (str === "https://github.com/1z1z0/BlushHub/releases/download/v0.2.5/BlushHub-Setup-0.2.5.exe") {
+        return new Response(payload, {
+          status: 200,
+          headers: { "Content-Length": String(payload.byteLength) },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    quitAndInstall: async (exePath, args) => {
+      spawned = { exePath, args };
+    },
+  });
+
+  const checked = await updater.checkForUpdates();
+  assert.equal(checked.ok, true);
+  assert.equal(checked.hasUpdate, true);
+  assert.equal(checked.status.source, "mirror");
+  assert.equal(checked.status.latestVersion, "0.2.5");
+  assert.ok(visited.includes("https://blushapi.com/blushhub-update.json"));
+  assert.ok(visited.includes("https://blushapi.com/downloads/blushhub.json"));
+  assert.ok(visited.includes("https://fastly.jsdelivr.net/gh/1z1z0/BlushHub@main/installers/blushhub-web.json"));
+
+  if (process.platform === "win32") {
+    const dl = await updater.downloadAndInstall();
+    assert.equal(dl.ok, true);
+    assert.ok(spawned);
+    assert.deepEqual(spawned.args, ["/S", "--updated", "--force-run"]);
+  }
+});

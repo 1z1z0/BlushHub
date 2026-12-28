@@ -10,6 +10,8 @@ const DEFAULT_WINDOW_HEIGHT = 680;
 const MIN_WINDOW_WIDTH = 420;
 const MIN_WINDOW_HEIGHT = 540;
 const DEFAULT_TITLE = "BlushHub 扫码支付";
+// Balance checkout and card checkout have separate controllers. Never reuse partitions.
+let partitionSeq = 0;
 
 export function buildFormLoadRequest(target) {
   const params = new URLSearchParams();
@@ -40,7 +42,6 @@ export function createPaymentWindowController({
 }) {
   let activeWindow = null;
   let activeOrderId = null;
-  let partitionSeq = 0;
 
   function isAlive(win) {
     return Boolean(win && (typeof win.isDestroyed !== "function" || !win.isDestroyed()));
@@ -57,7 +58,8 @@ export function createPaymentWindowController({
     activeOrderId = null;
     if (isAlive(targetWindow)) {
       try {
-        targetWindow.close();
+        if (targetWindow.destroy) targetWindow.destroy();
+        else targetWindow.close();
       } catch {
         // Ignore teardown races.
       }

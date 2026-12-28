@@ -15,6 +15,8 @@ import {
 } from "../ui/RechargePanel";
 import {
   formatDateTime,
+  formatBalance,
+  type BalanceUnit,
   type RechargeCheckoutInfoRaw,
   type RechargeOrderRaw,
   type RechargePlanRaw,
@@ -168,13 +170,13 @@ function projectCatalog(info: RechargeCheckoutInfoRaw, enabled: boolean): Rechar
   };
 }
 
-function projectOrder(raw: RechargeOrderRaw, methodLabels: ReadonlyMap<string, string>): RechargeOrderSummary {
+function projectOrder(raw: RechargeOrderRaw, methodLabels: ReadonlyMap<string, string>, unit: BalanceUnit): RechargeOrderSummary {
   const orderType = raw.orderType === "subscription" ? "subscription" : "balance";
   const amount = typeof raw.amount === "number" && Number.isFinite(raw.amount) ? raw.amount : 0;
   const title =
     orderType === "subscription"
       ? raw.planName || (raw.planId ? `订阅套餐 #${raw.planId}` : "订阅套餐")
-      : `余额充值 $${amount.toFixed(2)}`;
+      : `余额充值 ${formatBalance(amount, unit)}`;
   const paymentType = raw.paymentType || "unknown";
   return {
     id: raw.orderId,
@@ -196,13 +198,13 @@ function projectOrder(raw: RechargeOrderRaw, methodLabels: ReadonlyMap<string, s
   };
 }
 
-function projectRedeemRecord(item: RedeemRecordRaw, index: number): RedeemHistoryEntry {
+function projectRedeemRecord(item: RedeemRecordRaw, index: number, unit: BalanceUnit): RedeemHistoryEntry {
   const isSub = item.type === "subscription";
   const amountLabel =
     typeof item.value === "number"
       ? isSub
         ? `${item.value} ${item.validityUnit === "months" ? "个月" : "天"}`
-        : `${item.value >= 0 ? "+" : ""}$${item.value.toFixed(2)}`
+        : `${item.value >= 0 ? "+" : ""}${formatBalance(item.value, unit)}`
       : item.name || "已核销";
   const detailParts = [
     item.groupName ? `分组：${item.groupName}` : "",
@@ -219,6 +221,7 @@ function projectRedeemRecord(item: RedeemRecordRaw, index: number): RedeemHistor
 }
 
 interface BillingViewProps {
+  unit: BalanceUnit;
   hidden?: boolean;
   user: UserProfile | null;
   accountKey: string;
@@ -228,6 +231,7 @@ interface BillingViewProps {
 }
 
 export function BillingView({
+  unit,
   hidden = false,
   user,
   accountKey,
@@ -252,7 +256,8 @@ export function BillingView({
 
   const [redeeming, setRedeeming] = useState(false);
   const [redeemNotice, setRedeemNotice] = useState<{ tone: "ok" | "danger"; text: string } | undefined>(undefined);
-  const [redeemHistory, setRedeemHistory] = useState<RedeemHistoryEntry[]>([]);
+  const [redeemRaw, setRedeemHistory] = useState<RedeemRecordRaw[]>([]);
+  const redeemHistory = useMemo(() => redeemRaw.map((item, i) => projectRedeemRecord(item, i, unit)), [redeemRaw, unit]);
   const [redeemHistoryLoading, setRedeemHistoryLoading] = useState(false);
 
   const [ordersRaw, setOrdersRaw] = useState<RechargeOrderRaw[]>([]);
@@ -285,20 +290,22 @@ export function BillingView({
     return map;
   }, [catalogRaw]);
 
+  const unitRef = useRef(unit);
+  unitRef.current = unit;
   const methodLabelsRef = useRef(methodLabels);
   methodLabelsRef.current = methodLabels;
 
   const orders = useMemo(
-    () => ordersRaw.map((item) => projectOrder(item, methodLabels)),
-    [ordersRaw, methodLabels],
+    () => ordersRaw.map((item) => projectOrder(item, methodLabels, unit)),
+    [ordersRaw, methodLabels, unit],
   );
 
   // Enrich pendingOrder's friendly payment label once catalog methods arrive without re-fetching.
   useEffect(() => {
     if (!pendingOrderRaw) return;
-    const projected = projectOrder(pendingOrderRaw, methodLabels);
+    const projected = projectOrder(pendingOrderRaw, methodLabels, unit);
     setPendingOrder((prev) => mergeOrderMonotonic(prev, projected));
-  }, [methodLabels, pendingOrderRaw]);
+  }, [methodLabels, pendingOrderRaw, unit]);
 
   const catalog = useMemo<RechargeCatalogSnapshot | undefined>(() => {
     if (!catalogRaw) {
@@ -388,7 +395,7 @@ export function BillingView({
       const res = await window.blushHub.listRedeemHistory({ page: 1, pageSize: HISTORY_PAGE_SIZE });
       if (ownerRef.current !== currentOwner) return false;
       if (res?.ok) {
-        setRedeemHistory((res.items ?? []).map(projectRedeemRecord));
+        setRedeemHistory(res.items ?? []);
         return true;
       }
       return false;
@@ -480,7 +487,7 @@ export function BillingView({
       }
 
       const mergedRaw = mergeRawOrderSparse(pendingOrderRawRef.current, incomingRaw);
-      const mergedSummary = projectOrder(mergedRaw, methodLabelsRef.current);
+      const mergedSummary = projectOrder(mergedRaw, methodLabelsRef.current, unitRef.current);
       setPendingOrderRaw(mergedRaw);
       setPendingOrder((prev) => mergeOrderMonotonic(prev, mergedSummary));
 
@@ -631,7 +638,7 @@ export function BillingView({
         idempotencyRef.current = null;
         bumpSelectionGen();
         activeOrderIdRef.current = res.order.orderId;
-        const created = projectOrder(res.order, methodLabelsRef.current);
+        const created = projectOrder(res.order, methodLabelsRef.current, unitRef.current);
         setPendingOrderRaw(res.order);
         setPendingOrder(created);
         if (created.status === "completed") {
@@ -699,7 +706,7 @@ export function BillingView({
         });
         const verifiedStatus = normalizeOrderStatus(res.order.status);
         if (!isActive && verifiedStatus === "completed") {
-          const summary = projectOrder(res.order, methodLabelsRef.current);
+          const summary = projectOrder(res.order, methodLabelsRef.current, unitRef.current);
           void handleOrderCompleted(summary, { showCompletionToast: true, profileAlreadySynced });
         } else if (isActive && verifiedStatus === "pending") {
           setOrderNotice({ tone: "info", text: "暂未收到支付完成回调，如刚完成付款请稍等几秒再试。" });
@@ -819,7 +826,7 @@ export function BillingView({
           receipt && typeof receipt.value === "number"
             ? receipt.type === "subscription"
               ? `（+${receipt.value} 天订阅）`
-              : `（+$${receipt.value}）`
+              : `（${receipt.value >= 0 ? "+" : ""}${formatBalance(receipt.value, unitRef.current)}）`
             : "";
         const synced = res.profileSynced !== false;
         setRedeemNotice({
@@ -899,6 +906,7 @@ export function BillingView({
       )}
 
       <RechargePanel
+        unit={unit}
         key={`${accountKey}-${tabTriggerKey}`}
         initialTab={initialTab}
         balance={user?.balance}
