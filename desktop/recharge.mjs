@@ -138,7 +138,10 @@ export function isDesktopSupportedPaymentType(type) {
   return typeof type === "string" && type.length > 0 && !DESKTOP_WEB_ONLY_PAYMENT_TYPE_RE.test(type);
 }
 
-export function validateSafePaymentUrl(rawUrl, { allowLoopbackHttp = false, gatewayOrigin = null } = {}) {
+export function validateSafePaymentUrl(
+  rawUrl,
+  { allowLoopbackHttp = false, gatewayOrigin = null, restrictToTrustedHosts = false } = {},
+) {
   const trimmed = optionalText(rawUrl, MAX_PAYMENT_URL_LENGTH);
   if (!trimmed) return null;
   try {
@@ -152,7 +155,7 @@ export function validateSafePaymentUrl(rawUrl, { allowLoopbackHttp = false, gate
     if (isLoopbackHost) return allowLoopbackHttp ? parsed.href : null;
     if (parsed.port && parsed.port !== "443") return null;
     if (isPrivateOrReservedHost(parsed.hostname)) return null;
-    if (gatewayOrigin) {
+    if (restrictToTrustedHosts && gatewayOrigin) {
       const gatewayHost = new URL(gatewayOrigin).hostname;
       const trustedByGateway = matchesDomainSuffix(parsed.hostname, gatewayHost);
       const trustedByProvider = KNOWN_PAYMENT_HOST_SUFFIXES.some((suffix) => matchesDomainSuffix(parsed.hostname, suffix));
@@ -331,7 +334,11 @@ function normalizeCheckoutInfo(data, { allowLoopbackHttp = false, gatewayOrigin 
     rechargeFeeRate: optionalNumber(data.recharge_fee_rate) ?? 0,
     methodFees,
     helpText: optionalText(data.help_text, 1024),
-    helpImageUrl: validateSafePaymentUrl(data.help_image_url, { allowLoopbackHttp, gatewayOrigin }),
+    helpImageUrl: validateSafePaymentUrl(data.help_image_url, {
+      allowLoopbackHttp,
+      gatewayOrigin,
+      restrictToTrustedHosts: true,
+    }),
   };
 }
 
@@ -343,11 +350,17 @@ function normalizeOrder(data, { allowLoopbackHttp = false, gatewayOrigin = null,
   const outTradeNo = outTradeNoField.found ? optionalText(outTradeNoField.value, 128) : null;
   if (!orderId && !outTradeNo) return null;
 
-  const payUrlField = firstOwnValue(data, ["pay_url", "payUrl", "payment_url", "paymentUrl", "checkout_url", "checkoutUrl"]);
+  const clientSecretField = firstOwnValue(data, ["client_secret", "clientSecret"]);
+  const jsapiField = firstOwnValue(data, ["jsapi", "jsapi_payload", "jsapiPayload"]);
+  const hasWebOnlyPayload = Boolean(clientSecretField.value || jsapiField.value);
+  const payUrlField = firstOwnValue(data, [
+    "pay_url", "payUrl", "payment_url", "paymentUrl", "checkout_url", "checkoutUrl",
+    ...(hasWebOnlyPayload ? [] : ["invoice_url", "invoiceUrl"]),
+  ]);
   const formHtmlField = firstOwnValue(data, ["form_html", "formHtml", "pay_form", "payForm", "html_form", "htmlForm"]);
   const qrCodeField = firstOwnValue(data, ["qr_code", "qrCode", "qrcode", "code_url", "codeUrl", "qr_url", "qrUrl"]);
 
-  const hasPayTargetInput = payUrlField.found || formHtmlField.found;
+  const hasPayTargetInput = payUrlField.found || formHtmlField.found || clientSecretField.found || jsapiField.found;
   let payTarget = null;
   if (payUrlField.found && typeof payUrlField.value === "string") {
     const validatedUrl = validateSafePaymentUrl(payUrlField.value, { allowLoopbackHttp, gatewayOrigin });
@@ -360,6 +373,7 @@ function normalizeOrder(data, { allowLoopbackHttp = false, gatewayOrigin = null,
   if (!payTarget && formHtmlField.found && typeof formHtmlField.value === "string") {
     payTarget = parseSafePaymentForm(formHtmlField.value, { allowLoopbackHttp, gatewayOrigin });
   }
+  const webOnly = !payTarget && hasWebOnlyPayload;
   const payUrl = payTarget?.kind === "url" ? payTarget.url : null;
   const qrCode = qrCodeField.found ? validateSafeQrCode(qrCodeField.value) : null;
 
@@ -427,6 +441,7 @@ function normalizeOrder(data, { allowLoopbackHttp = false, gatewayOrigin = null,
     normalized.payUrl = payUrl;
     normalized.hasExternalPayment = Boolean(payUrl);
     normalized.hasPaymentWindow = Boolean(payTarget);
+    normalized.webOnly = webOnly;
     if (payTarget) normalized._payTarget = payTarget;
   }
   if (!isStatusPoll || qrCodeField.found) {

@@ -100,6 +100,7 @@ function mergeOrderMonotonic(
     status: keepPreviousStatus ? previous.status : incoming.status,
     qrCode: incoming.qrCode ?? previous.qrCode,
     hasPaymentWindow: incoming.hasPaymentWindow || previous.hasPaymentWindow,
+    webOnly: incoming.webOnly ?? previous.webOnly,
     expiresAt: incoming.expiresAt ?? previous.expiresAt,
     paymentLabel: incoming.paymentLabel ?? previous.paymentLabel,
   };
@@ -193,6 +194,7 @@ function projectOrder(raw: RechargeOrderRaw, methodLabels: ReadonlyMap<string, s
     createdAt: raw.createdAt ?? undefined,
     expiresAt: raw.expiresAt ?? undefined,
     hasPaymentWindow: Boolean(raw.hasPaymentWindow || raw.hasExternalPayment),
+    webOnly: Boolean(raw.webOnly),
     payUrl: raw.payUrl ?? undefined,
     qrCode: raw.qrCode ?? undefined,
   };
@@ -645,17 +647,28 @@ export function BillingView({
           void handleOrderCompleted(created, { showCompletionToast: true });
           return;
         }
-        setOrderNotice({ tone: "info", text: "订单已创建，每 3 秒自动同步入账状态。" });
-        void loadOrders(1);
         if (created.status === "pending" && !created.qrCode && created.hasPaymentWindow) {
+          setOrderNotice({ tone: "info", text: "订单已创建，正在打开独立支付窗口，每 3 秒自动同步入账状态。" });
+          void loadOrders(1);
           void window.blushHub.openPaymentWindow(created.id).then((winRes) => {
             if (!winRes?.ok && ownerRef.current === currentOwner) {
               setOrderNotice({
                 tone: "info",
-                text: "订单已创建，请点击「打开独立支付窗」完成付款。",
+                text: winRes?.error || "订单已创建，请点击「打开独立支付窗」完成付款。",
               });
             }
           });
+        } else if (created.status === "pending" && !created.qrCode && !created.hasPaymentWindow) {
+          setOrderNotice({
+            tone: "info",
+            text: created.webOnly
+              ? "该支付方式需在网页端完成结算，请点击「前往网页支付」。"
+              : "订单已创建，当前通道未返回桌面端收银台入口，请点击「前往网页支付」完成付款。",
+          });
+          void loadOrders(1);
+        } else {
+          setOrderNotice({ tone: "info", text: "订单已创建，请扫码支付，每 3 秒自动同步入账状态。" });
+          void loadOrders(1);
         }
       } finally {
         if (ownerRef.current === currentOwner) setCreatingOrder(false);
@@ -925,6 +938,7 @@ export function BillingView({
         onCreateBalanceOrder={handleCreateBalanceOrder}
         onCreatePlanOrder={handleCreatePlanOrder}
         onOpenPaymentWindow={handleOpenPaymentWindowSync}
+        onOpenWebCheckout={() => void window.blushHub.openWebConsole("/purchase")}
         onVerifyOrder={handleVerifyOrderSync}
         onCancelOrder={handleCancelOrderSync}
         onOrderExpired={handleVerifyOrderSync}

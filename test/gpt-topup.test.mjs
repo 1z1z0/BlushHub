@@ -288,7 +288,10 @@ test("only pending approved cashiers open, isolated window closes on logout, no 
   controller.onSessionChanged();
   assert.ok(destroyed);
   assert.equal((await call("pay", { number })).ok, false);
-  data = { ...order, pay_url: "https://untrusted.example/", qr_code: "data:text/html,unsafe" };
+  data = { ...order, pay_url: "https://pay.easypay-gateway.cn/submit.php?pid=1&type=alipay", qr_code: null };
+  const easypay = await call("order", { number });
+  assert.equal(easypay.data.hasPaymentWindow, true);
+  data = { ...order, pay_url: "http://untrusted.example/", qr_code: "data:text/html,unsafe" };
   const blocked = await call("order", { number });
   assert.equal(blocked.data.hasPaymentWindow, false);
   assert.equal(blocked.data.qr_code, null);

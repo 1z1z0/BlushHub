@@ -73,6 +73,7 @@ export type RechargeOrderSummary = {
   createdAt?: string // ISO creation timestamp
   expiresAt?: string // ISO payment deadline timestamp
   hasPaymentWindow?: boolean // True when main process holds an isolated payment window target
+  webOnly?: boolean // True when provider requires web SDK checkout (e.g. Stripe/Airwallex client_secret)
   payUrl?: string // Optional isolated payment window URL (gallery previews)
   payHtml?: string // Optional Alipay form HTML handled by main process only
   qrCode?: string // Optional payment URI rendered locally as pure SVG or validated data:image URI
@@ -127,6 +128,7 @@ export type RechargePanelProps = {
   onCreateBalanceOrder?: (input: { amount: number, paymentType: string }) => void // Submit balance top-up
   onCreatePlanOrder?: (input: { planId: string, paymentType: string }) => void // Submit subscription order
   onOpenPaymentWindow?: (order: RechargeOrderSummary) => void // Launch isolated payment window
+  onOpenWebCheckout?: () => void // Fallback to web purchase center when desktop checkout target is unavailable
   onVerifyOrder?: (order: RechargeOrderSummary) => void // Verify payment status with BlushAPI
   onCancelOrder?: (order: RechargeOrderSummary) => void // Cancel a pending order
   onOrderExpired?: (order: RechargeOrderSummary) => void // Triggered once when countdown reaches zero
@@ -324,6 +326,7 @@ function PendingOrderCard({
   verifying,
   cancelling,
   onOpenWindow,
+  onOpenWebCheckout,
   onVerify,
   onCancel,
   onExpired,
@@ -332,11 +335,12 @@ function PendingOrderCard({
   verifying?: boolean // Verify request in flight
   cancelling?: boolean // Cancel request in flight
   onOpenWindow?: (order: RechargeOrderSummary) => void // Launch isolated payment window
+  onOpenWebCheckout?: () => void // Fallback to web purchase center
   onVerify?: (order: RechargeOrderSummary) => void // Verify order status
   onCancel?: (order: RechargeOrderSummary) => void // Cancel order
   onExpired?: (order: RechargeOrderSummary) => void // Called once on deadline expiry
 }) {
-  const [showQr, setShowQr] = useState(false)
+  const [showQr, setShowQr] = useState(true)
   const [now, setNow] = useState(() => Date.now())
   const expiredNotified = useRef<string | undefined>(undefined)
   const deadline = order.expiresAt ? Date.parse(order.expiresAt) : Number.NaN
@@ -346,7 +350,7 @@ function PendingOrderCard({
   const qrSvg = useMemo(() => order.qrCode && !isDataImageQr ? encodeQrSvg(order.qrCode) : null, [isDataImageQr, order.qrCode])
 
   useEffect(() => {
-    setShowQr(false)
+    setShowQr(true)
   }, [order.id])
 
   useEffect(() => {
@@ -408,6 +412,11 @@ function PendingOrderCard({
           {canOpenWindow && order.status === 'pending' && <Button size="1" onClick={() => onOpenWindow(order)}>
             <ExternalLink size={13}/>打开独立支付窗
           </Button>}
+          {!canOpenWindow && !canShowQr && order.status === 'pending' && onOpenWebCheckout && (
+            <Button size="1" onClick={onOpenWebCheckout}>
+              <ExternalLink size={13}/>前往网页支付
+            </Button>
+          )}
           {canShowQr && order.status === 'pending' && <Button size="1" variant="soft" color="gray"
             onClick={() => setShowQr(open => !open)}>
             <QrIcon size={13}/>{showQr ? '收起二维码' : '查看二维码'}
@@ -472,6 +481,7 @@ export function RechargePanel({
   onCreateBalanceOrder,
   onCreatePlanOrder,
   onOpenPaymentWindow,
+  onOpenWebCheckout,
   onVerifyOrder,
   onCancelOrder,
   onOrderExpired,
@@ -832,6 +842,7 @@ export function RechargePanel({
         verifying={verifyingOrder}
         cancelling={cancellingOrderId === pendingOrder.id}
         onOpenWindow={onOpenPaymentWindow}
+        onOpenWebCheckout={onOpenWebCheckout}
         onVerify={onVerifyOrder}
         onCancel={onCancelOrder}
         onExpired={onOrderExpired}

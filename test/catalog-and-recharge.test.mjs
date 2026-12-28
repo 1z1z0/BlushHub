@@ -489,7 +489,7 @@ test("Round 1 adversarial regressions: catalog object errors, Codex responses re
     await rm(dir, { recursive: true, force: true });
   }
 
-  // 5. Recharge enforces gatewayOrigin on pay_url and preserves metadata on sparse status polls
+  // 5. Recharge rejects unsafe/SSRF pay_url, allows third-party HTTPS EasyPay cashiers, and preserves metadata on sparse status polls
   const rc = createRechargeClient({
     getGateway: () => ({
       origin: "https://blushapi.com",
@@ -511,7 +511,7 @@ test("Round 1 adversarial regressions: catalog object errors, Codex responses re
             pay_amount: 99,
             currency: "CNY",
             status: "PENDING",
-            pay_url: "https://evil-untrusted-host.example/phish",
+            pay_url: "http://evil-cleartext-host.example/phish",
           },
         });
       }
@@ -523,7 +523,15 @@ test("Round 1 adversarial regressions: catalog object errors, Codex responses re
   });
   const created = await rc.createOrder({ orderType: "subscription", planId: 9, paymentType: "alipay" });
   assert.equal(created.ok, true);
-  assert.equal(created.order.payUrl, null, "untrusted third-party pay_url must be blocked");
+  assert.equal(created.order.payUrl, null, "unsafe cleartext http pay_url must be blocked");
+  assert.equal(
+    validateSafePaymentUrl("https://evil-untrusted-host.example/phish", {
+      gatewayOrigin: "https://blushapi.com",
+      restrictToTrustedHosts: true,
+    }),
+    null,
+    "strict trusted-host mode must block unrelated third-party hosts",
+  );
   assert.equal(created.order.outTradeNo, null, "missing outTradeNo must remain null");
   const polled = await rc.getOrder("500");
   assert.equal(polled.ok, true);
@@ -737,4 +745,132 @@ test("Round 2 regressions: revoked refresh no-deadlock, empty accountId key isol
   assert.equal(verified.order.orderId, "500", "tradeNo-only verify must map back to canonical orderId");
   const protoErr = await recharge.getOrder("bad");
   assert.equal(typeof protoErr.error, "string");
+});
+
+test("EasyPay third-party HTTPS cashier URLs open in isolated payment window, survive ERR_ABORTED redirects, and flag webOnly client_secret orders", async () => {
+  const { createPaymentWindowController } = await import("../desktop/payment-window.mjs");
+  const easypayUrl = "https://pay.easypay-cashier.cn/submit.php?pid=1001&type=alipay&out_trade_no=tr_20261228test";
+
+  let orderPayload = {
+    order_id: 901,
+    out_trade_no: "tr_20261228test",
+    order_type: "balance",
+    amount: 500,
+    pay_amount: 50,
+    currency: "CNY",
+    payment_type: "alipay",
+    status: "PENDING",
+    pay_url: easypayUrl,
+    expires_at: new Date(Date.now() + 1800_000).toISOString(),
+  };
+
+  const client = createRechargeClient({
+    getGateway: () => ({
+      origin: "https://blushapi.com",
+      baseUrl: "https://blushapi.com/v1",
+      credentialKind: "web_jwt",
+      apiKey: "jwt-easypay",
+      accountId: "42",
+      sessionGeneration: 1,
+    }),
+    fetcher: async (url, init) => {
+      const p = new URL(String(url)).pathname;
+      if (p === "/api/v1/payment/orders" && init?.method === "POST") {
+        return jsonResponse(200, { code: 0, data: orderPayload });
+      }
+      return jsonResponse(404, {});
+    },
+  });
+
+  // 1. Third-party EasyPay HTTPS pay_url is accepted and produces a valid payment window target
+  const res = await client.createOrder({ orderType: "balance", amount: 50, paymentType: "alipay" });
+  assert.equal(res.ok, true);
+  assert.equal(res.order.payUrl, easypayUrl);
+  assert.equal(res.order.hasPaymentWindow, true);
+  assert.equal(res.order.hasExternalPayment, true);
+  assert.equal(client.getOrderPaymentUrl("901"), easypayUrl);
+
+  // 2. Payment window opens EasyPay URL, survives ERR_ABORTED form/JS redirects, and guards unsafe navigations
+  const listeners = new Map();
+  let destroyed = false;
+  let windowOpenHandler = null;
+  let loadedUrl = null;
+  const controller = createPaymentWindowController({
+    createBrowserWindow: () => ({
+      isDestroyed: () => destroyed,
+      destroy: () => { destroyed = true; },
+      setMenuBarVisibility: () => {},
+      setTitle: () => {},
+      on: () => {},
+      webContents: {
+        session: { setPermissionRequestHandler: () => {}, clearStorageData: async () => {} },
+        setWindowOpenHandler: (fn) => { windowOpenHandler = fn; },
+        on: (event, fn) => { listeners.set(event, fn); },
+      },
+      loadURL: async (url) => {
+        loadedUrl = url;
+        const err = new Error("ERR_ABORTED (-3) loading");
+        err.code = "ERR_ABORTED";
+        err.errno = -3;
+        throw err;
+      },
+    }),
+    getParentWindow: () => null,
+    getPaymentTarget: (orderId) => client.getOrderPaymentTarget(orderId),
+  });
+
+  const openRes = await controller.open("901");
+  assert.equal(openRes.ok, true, "ERR_ABORTED from EasyPay submit.php redirect must not fail or close checkout window");
+  assert.equal(loadedUrl, easypayUrl);
+  assert.equal(destroyed, false);
+  assert.equal(controller.getActiveOrderId(), "901");
+
+  // Navigation guard allows public HTTPS upstream redirects & blocks unsafe/private URLs
+  const navHandler = listeners.get("will-navigate");
+  const redirectHandler = listeners.get("will-redirect");
+  assert.equal(typeof navHandler, "function");
+  assert.equal(typeof redirectHandler, "function");
+
+  let prevented = false;
+  redirectHandler({ preventDefault: () => { prevented = true; } }, "https://upstream.alipay-gateway.cn/pay/123");
+  assert.equal(prevented, false, "public HTTPS cashier redirect must be allowed");
+
+  prevented = false;
+  navHandler({ preventDefault: () => { prevented = true; } }, "alipays://platformapi/startapp?saId=10000007");
+  assert.equal(prevented, true, "custom app URI schemes must be blocked inside desktop checkout window");
+
+  prevented = false;
+  navHandler({ preventDefault: () => { prevented = true; } }, "https://192.168.1.10/admin");
+  assert.equal(prevented, true, "private LAN IPs must remain blocked");
+
+  prevented = false;
+  navHandler({ preventDefault: () => { prevented = true; } }, "http://pay.easypay-cashier.cn/downgrade");
+  assert.equal(prevented, true, "cleartext HTTP downgrade must remain blocked");
+
+  assert.deepEqual(windowOpenHandler({ url: "https://127.0.0.1/ssrf" }), { action: "deny" });
+
+  // 3. client_secret orders are marked webOnly without leaking the secret
+  orderPayload = {
+    order_id: 902,
+    out_trade_no: "tr_20261228stripe",
+    order_type: "balance",
+    amount: 500,
+    pay_amount: 50,
+    currency: "CNY",
+    payment_type: "alipay",
+    status: "PENDING",
+    client_secret: "pi_secret_do_not_expose",
+    expires_at: new Date(Date.now() + 1800_000).toISOString(),
+  };
+  const webOnlyRes = await client.createOrder({ orderType: "balance", amount: 50, paymentType: "alipay" });
+  assert.equal(webOnlyRes.ok, true);
+  assert.equal(webOnlyRes.order.webOnly, true);
+  assert.equal(webOnlyRes.order.hasPaymentWindow, false);
+  assert.doesNotMatch(JSON.stringify(webOnlyRes), /pi_secret_do_not_expose/);
+
+  // 4. SSRF / credentialed / non-443 payment URLs remain strictly rejected
+  assert.equal(validateSafePaymentUrl("https://user:pass@pay.easypay-cashier.cn/submit.php", { gatewayOrigin: "https://blushapi.com" }), null);
+  assert.equal(validateSafePaymentUrl("https://pay.easypay-cashier.cn:8443/submit.php", { gatewayOrigin: "https://blushapi.com" }), null);
+  assert.equal(validateSafePaymentUrl("https://10.0.0.5/submit.php", { gatewayOrigin: "https://blushapi.com" }), null);
+  assert.equal(validateSafePaymentUrl("https://service.local/submit.php", { gatewayOrigin: "https://blushapi.com" }), null);
 });

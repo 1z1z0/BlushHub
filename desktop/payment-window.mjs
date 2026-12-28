@@ -5,13 +5,22 @@
  */
 import { validateSafePaymentUrl } from "./recharge.mjs";
 
-const DEFAULT_WINDOW_WIDTH = 520;
-const DEFAULT_WINDOW_HEIGHT = 680;
-const MIN_WINDOW_WIDTH = 420;
-const MIN_WINDOW_HEIGHT = 540;
+const DEFAULT_WINDOW_WIDTH = 860;
+const DEFAULT_WINDOW_HEIGHT = 720;
+const MIN_WINDOW_WIDTH = 460;
+const MIN_WINDOW_HEIGHT = 560;
 const DEFAULT_TITLE = "BlushHub 扫码支付";
 // Balance checkout and card checkout have separate controllers. Never reuse partitions.
 let partitionSeq = 0;
+
+function formatCheckoutTitle(rawUrl) {
+  try {
+    const host = new URL(rawUrl).hostname;
+    return host ? `${DEFAULT_TITLE} · ${host}` : DEFAULT_TITLE;
+  } catch {
+    return DEFAULT_TITLE;
+  }
+}
 
 export function buildFormLoadRequest(target) {
   const params = new URLSearchParams();
@@ -86,7 +95,7 @@ export function createPaymentWindowController({
       Boolean(isSafeNavigationUrl(candidate, { allowLoopbackHttp, gatewayOrigin }));
 
     if (!allowUrl(target.url)) {
-      return { ok: false, error: "支付收银台域名不在受信任支付渠道白名单内，已拦截打开。" };
+      return { ok: false, error: "支付收银台链接未通过安全校验（需公网 HTTPS），已拦截打开。" };
     }
 
     const parent = getParentWindow?.();
@@ -96,7 +105,7 @@ export function createPaymentWindowController({
       height: DEFAULT_WINDOW_HEIGHT,
       minWidth: MIN_WINDOW_WIDTH,
       minHeight: MIN_WINDOW_HEIGHT,
-      title: DEFAULT_TITLE,
+      title: formatCheckoutTitle(target.url),
       autoHideMenuBar: true,
       show: true,
       webPreferences: {
@@ -128,6 +137,9 @@ export function createPaymentWindowController({
     webContents?.on?.("will-redirect", (event, url) => {
       if (!allowUrl(url)) event.preventDefault();
     });
+    webContents?.on?.("did-navigate", (_event, url) => {
+      if (isAlive(win)) win.setTitle?.(formatCheckoutTitle(url));
+    });
 
     win.on?.("closed", () => {
       if (activeWindow === win) {
@@ -149,8 +161,13 @@ export function createPaymentWindowController({
         await win.loadURL(target.url);
       }
       return { ok: true, reused: false };
-    } catch {
+    } catch (error) {
       if (!isAlive(win)) return { ok: true, closed: true };
+      // EasyPay submit.php and hosted cashiers commonly trigger an immediate JS/form redirect
+      // before did-finish-load settles, which makes Electron reject loadURL with ERR_ABORTED (-3).
+      if (error?.code === "ERR_ABORTED" || error?.errno === -3) {
+        return { ok: true, reused: false, redirected: true };
+      }
       closeWindow(target.orderId);
       return { ok: false, error: "无法加载桌面端支付小窗，请尝试在系统浏览器打开。" };
     }

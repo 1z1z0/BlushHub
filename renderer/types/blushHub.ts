@@ -366,6 +366,7 @@ export interface RechargeOrderRaw {
   payUrl?: string | null;
   hasExternalPayment?: boolean;
   hasPaymentWindow?: boolean;
+  webOnly?: boolean;
   qrCode?: string | null;
 }
 
