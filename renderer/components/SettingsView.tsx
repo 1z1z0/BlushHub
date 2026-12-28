@@ -55,6 +55,7 @@ export function SettingsView({
     };
   }, []);
 
+  const activeSignedOrigin = auth.state === "signed-in" && auth.origin ? auth.origin : null;
   const effectiveOrigin = settingsMeta?.effectiveAuthOrigin || "https://blushapi.com";
   const themeValue: ThemePreference = settings?.theme ?? "dark";
 
@@ -86,10 +87,12 @@ export function SettingsView({
     setSavingKey(true);
     try {
       const res = await window.blushHub.updateSettings({ customApiKey: "" });
-      if (res?.ok) {
-        setCustomKeyDraft("");
-        onShowToast({ message: "已清除自定义密钥，恢复自动签发模式。" });
+      if (!res?.ok) {
+        onShowToast({ heading: "清除失败", message: res?.error || "无法清除自定义密钥，请重试。", tone: "error" });
+        return;
       }
+      setCustomKeyDraft("");
+      onShowToast({ message: "已清除自定义密钥，恢复自动签发模式。" });
     } finally {
       setSavingKey(false);
     }
@@ -295,9 +298,13 @@ export function SettingsView({
             <div className={s.rowCopy}>
               <span className={s.rowTitle}>自定义持久 API Key（可选）</span>
               <span className={s.rowDesc}>
-                {settings?.hasCustomApiKey
-                  ? `当前已配置自定义持久密钥：${settings.customApiKeyMasked}（一键导入时将优先使用该密钥）。`
-                  : "默认留空即可：导入时会自动签发或复用该分组专属的永久密钥（未升级后端时自动回退至桌面复合密钥）。"}
+                {settings?.customApiKeyStorageError
+                  ? "当前系统加密存储暂不可用，无法解密已保存的自定义密钥（原有密文已保留，可重新保存或清除）。"
+                  : settings?.hasCustomApiKey
+                    ? `当前账号已绑定加密自定义密钥：${settings.customApiKeyMasked}（仅限当前站点与当前账号使用）。`
+                    : settings?.customApiKeyScopeMismatch
+                      ? "已检测到其他站点或账号保存的自定义密钥，为防止跨站/跨号泄露已对当前账号自动禁用；如需在当前账号使用请重新保存或清除。"
+                      : "默认留空即可：导入时会自动签发或复用该分组专属的永久密钥（未升级后端时自动回退至桌面复合密钥）。"}
               </span>
             </div>
             <div className={s.rowControls}>
@@ -320,7 +327,7 @@ export function SettingsView({
                 <KeyRound size={14} />
                 保存密钥
               </Button>
-              {settings?.hasCustomApiKey && (
+              {(settings?.hasCustomApiKey || settings?.hasStoredCustomApiKey) && (
                 <Button
                   type="button"
                   variant="ghost"
@@ -339,7 +346,10 @@ export function SettingsView({
             <div className={s.rowCopy}>
               <span className={s.rowTitle}>中转站服务地址</span>
               <span className={s.rowDesc}>
-                当前生效地址：{effectiveOrigin}
+                当前生效地址：{activeSignedOrigin || effectiveOrigin}
+                {activeSignedOrigin && activeSignedOrigin !== effectiveOrigin
+                  ? `（已保存待生效地址：${effectiveOrigin}，退出重登录后切换）`
+                  : ""}
                 {settingsMeta?.authOriginSource === "env" ? "（由环境变量锁定）" : ""}
               </span>
             </div>

@@ -1,12 +1,15 @@
 /**
  * auth.mjs manages BlushHub's BlushAPI authentication with dual-mode support:
  * 1. Built-in Web Session Login (`credentialKind: "web_jwt"`): signs in inside
- *    an isolated BrowserWindow (`/login`), supports automatic token refresh via
- *    `/api/v1/auth/refresh`, and works even if `/api/v1/desktop/token` hits
- *    server-side composite key DB constraints.
+ *    an isolated BrowserWindow (`/login`), supports automatic single-flight
+ *    token refresh via `/api/v1/auth/refresh`, and distinguishes definitive
+ *    revocation (401/403) from transient 5xx/network outages.
  * 2. Browser PKCE Authorization (`credentialKind: "desktop_api_key"`): standard
  *    `/cli/authorize` loopback flow with automatic fallback to Built-in Web
  *    Login if `/api/v1/desktop/token` returns a 5xx server error.
+ *
+ * All credential store mutations are serialized and fenced by `sessionGeneration`
+ * so an in-flight profile refresh can never resurrect credentials after sign-out.
  */
 import { createHash, randomBytes } from "node:crypto";
 import { readFile, rm } from "node:fs/promises";
@@ -134,12 +137,15 @@ function recordFrom(origin, apiKey, payload, extra = {}) {
   if (Date.parse(expiresAt) <= Date.now()) {
     throw new DesktopAuthError("AUTH_EXPIRED", "登录凭证已过期，请重新登录。");
   }
-  const accountId =
+  const rawAccountId =
     Number.isSafeInteger(userId) && userId > 0
       ? String(userId)
-      : typeof userId === "string" && /^[1-9]\d{0,18}$/.test(userId)
-        ? userId
-        : undefined;
+      : typeof userId === "string" && /^[A-Za-z0-9._:@-]{1,128}$/.test(userId.trim())
+        ? userId.trim()
+        : typeof payload?.user?.email === "string" && payload.user.email.trim()
+          ? `email:${payload.user.email.trim().toLowerCase()}`
+          : undefined;
+  const accountId = rawAccountId;
   return {
     origin,
     credentialKind,
@@ -224,10 +230,23 @@ export function createDesktopAuth({
   let origin = initialOrigin;
   let status = { state: "checking", origin: origin ?? null, revision: 0 };
   let session;
+  let sessionGeneration = 0;
   let expiryTimer;
   let operation;
   let pendingAuthorizeUrl = null;
   let closed = false;
+
+  // Serialize all encrypted-session-store mutations so a delayed refresh save can never resurrect a cleared session.
+  let storeQueue = Promise.resolve();
+  function serializeStore(fn) {
+    const run = storeQueue.then(fn, fn);
+    storeQueue = run.catch(() => {});
+    return run;
+  }
+
+  // Single-flight refresh state so concurrent refreshes share one request and signOut can abort/drain it.
+  let activeRefresh = null;
+  let pendingLocalClear = Promise.resolve();
 
   const canceled = () => new DesktopAuthError("AUTH_CANCELED", "已取消本次登录。");
 
@@ -241,7 +260,8 @@ export function createDesktopAuth({
     return status;
   }
 
-  function publishSession(record) {
+  function publishSession(record, { bumpGeneration = true, reason = "sign-in" } = {}) {
+    if (bumpGeneration) sessionGeneration += 1;
     session = record;
     pendingAuthorizeUrl = null;
     scheduleExpiry(record);
@@ -255,6 +275,8 @@ export function createDesktopAuth({
       user: record.user ?? null,
       capabilities: record.capabilities,
       groupSwitchRequired: Boolean(record.groupSwitchRequired),
+      sessionGeneration,
+      transitionReason: reason,
     });
   }
 
@@ -277,9 +299,21 @@ export function createDesktopAuth({
   }
 
   function forgetSession() {
+    sessionGeneration += 1;
     session = undefined;
     pendingAuthorizeUrl = null;
     clearTimeout(expiryTimer);
+  }
+
+  async function abortAndDrainRefresh(excludeController = null) {
+    const currentRefresh = activeRefresh;
+    if (!currentRefresh) return;
+    if (excludeController && currentRefresh.controller === excludeController) {
+      activeRefresh = null;
+      return;
+    }
+    currentRefresh.controller.abort();
+    await currentRefresh.promise.catch(() => {});
   }
 
   async function run(action) {
@@ -294,12 +328,12 @@ export function createDesktopAuth({
   }
 
   async function requestApi(fullPath, options = {}) {
-    const { signal, ...init } = options;
-    if (!origin) throw new DesktopAuthError("AUTH_ORIGIN", "站点地址无效。");
+    const { signal, targetOrigin = origin, ...init } = options;
+    if (!targetOrigin) throw new DesktopAuthError("AUTH_ORIGIN", "站点地址无效。");
     const deadline = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
     const requestSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
     try {
-      return await fetcher(new URL(fullPath, origin), {
+      return await fetcher(new URL(fullPath, targetOrigin), {
         ...init,
         cache: "no-store",
         redirect: "error",
@@ -324,42 +358,79 @@ export function createDesktopAuth({
     return body.data;
   }
 
-  async function tryRotateWebJwt(refreshToken, signal) {
-    if (!refreshToken) return null;
-    const res = await requestApi("/api/v1/auth/refresh", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ refresh_token: refreshToken }),
-      signal,
-    });
-    if (!res.ok) return null;
-    const data = await responseData(res).catch(() => null);
-    if (!data || typeof data.access_token !== "string" || !data.access_token.trim()) return null;
+  async function tryRotateWebJwt(refreshToken, targetOrigin, signal) {
+    if (!refreshToken) return { status: "none" };
+    let res;
+    try {
+      res = await requestApi("/api/v1/auth/refresh", {
+        targetOrigin,
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: refreshToken }),
+        signal,
+      });
+    } catch (err) {
+      if (err instanceof DesktopAuthError && err.code === "AUTH_CANCELED") throw err;
+      return { status: "transient" };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { status: "revoked" };
+    }
+    if (!res.ok) {
+      return { status: "transient" };
+    }
+    let data;
+    try {
+      data = await responseData(res);
+    } catch {
+      return { status: "transient" };
+    }
+    if (!data || typeof data.access_token !== "string" || !data.access_token.trim()) {
+      return { status: "transient" };
+    }
     return {
+      status: "rotated",
       accessToken: data.access_token.trim(),
-      refreshToken: typeof data.refresh_token === "string" && data.refresh_token.trim()
-        ? data.refresh_token.trim()
-        : refreshToken,
+      refreshToken:
+        typeof data.refresh_token === "string" && data.refresh_token.trim()
+          ? data.refresh_token.trim()
+          : refreshToken,
     };
   }
 
-  async function validateWebJwtSession(savedRecord, signal) {
+  async function validateWebJwtSession(savedRecord, signal, { onRotated = null } = {}) {
+    const pinnedOrigin = savedRecord.origin || origin;
     let accessToken = savedRecord.apiKey;
     let refreshToken = savedRecord.refreshToken || "";
     let rotated = false;
 
     let meRes = await requestApi("/api/v1/auth/me", {
+      targetOrigin: pinnedOrigin,
       headers: { Authorization: `Bearer ${accessToken}` },
       signal,
     });
 
     if (meRes.status === 401 && refreshToken) {
-      const nextPair = await tryRotateWebJwt(refreshToken, signal);
-      if (nextPair) {
-        accessToken = nextPair.accessToken;
-        refreshToken = nextPair.refreshToken;
+      const rotation = await tryRotateWebJwt(refreshToken, pinnedOrigin, signal);
+      if (rotation.status === "transient") {
+        throw new DesktopAuthError("AUTH_UNAVAILABLE", "刷新登录会话时服务暂时不可用，请稍后重试。");
+      }
+      if (rotation.status === "rotated") {
+        accessToken = rotation.accessToken;
+        refreshToken = rotation.refreshToken;
         rotated = true;
+        // Persist rotated tokens IMMEDIATELY before second /me so a transient 503 on /me never loses a spent refresh token.
+        if (typeof onRotated === "function") {
+          await onRotated({
+            ...savedRecord,
+            origin: pinnedOrigin,
+            apiKey: accessToken,
+            refreshToken,
+            expiresAt: new Date(Date.now() + WEB_SESSION_DEFAULT_TTL_MS).toISOString(),
+          });
+        }
         meRes = await requestApi("/api/v1/auth/me", {
+          targetOrigin: pinnedOrigin,
           headers: { Authorization: `Bearer ${accessToken}` },
           signal,
         });
@@ -379,7 +450,7 @@ export function createDesktopAuth({
       : savedRecord.expiresAt || new Date(Date.now() + 24 * 3600_000).toISOString();
 
     const record = recordFrom(
-      origin,
+      pinnedOrigin,
       accessToken,
       {
         model_id: "default",
@@ -396,17 +467,16 @@ export function createDesktopAuth({
       },
       { credentialKind: "web_jwt", refreshToken },
     );
-    if (rotated) {
-      await store.save(record).catch(() => {});
-    }
-    return record;
+    return { record, rotated };
   }
 
-  async function validate(record, signal) {
+  async function validate(record, signal, options = {}) {
     if (record.credentialKind === "web_jwt") {
-      return validateWebJwtSession(record, signal);
+      return validateWebJwtSession(record, signal, options);
     }
+    const pinnedOrigin = record.origin || origin;
     const response = await requestDesktop("session", {
+      targetOrigin: pinnedOrigin,
       headers: { Authorization: `Bearer ${record.apiKey}` },
       signal,
     });
@@ -417,9 +487,21 @@ export function createDesktopAuth({
       throw new DesktopAuthError("AUTH_UNAVAILABLE", "暂时无法验证登录状态，请稍后重试。");
     }
     const details = await responseData(response);
-    return recordFrom(origin, record.apiKey, {
-      ...details,
-      user_id: details.user_id ?? record.accountId,
+    return {
+      record: recordFrom(pinnedOrigin, record.apiKey, {
+        ...details,
+        user_id: details.user_id ?? record.accountId,
+      }),
+      rotated: false,
+    };
+  }
+
+  async function saveGuarded(record, expectedGeneration, signal) {
+    return serializeStore(async () => {
+      if (closed || signal?.aborted) return false;
+      if (expectedGeneration !== null && sessionGeneration !== expectedGeneration) return false;
+      await store.save(record);
+      return true;
     });
   }
 
@@ -427,6 +509,7 @@ export function createDesktopAuth({
     if (record.credentialKind === "web_jwt") {
       if (record.refreshToken) {
         await requestApi("/api/v1/auth/logout", {
+          targetOrigin: record.origin || origin,
           method: "POST",
           headers: {
             Authorization: `Bearer ${record.apiKey}`,
@@ -440,6 +523,7 @@ export function createDesktopAuth({
       return;
     }
     const response = await requestDesktop("session", {
+      targetOrigin: record.origin || origin,
       method: "DELETE",
       headers: { Authorization: `Bearer ${record.apiKey}` },
       signal,
@@ -451,12 +535,14 @@ export function createDesktopAuth({
   }
 
   async function clearStored(message) {
-    try {
-      await store.clear();
-      return message;
-    } catch {
-      return "无法清理本机加密凭证，请检查应用数据目录。";
-    }
+    return serializeStore(async () => {
+      try {
+        await store.clear();
+        return message;
+      } catch {
+        return "无法清理本机加密凭证，请检查应用数据目录。";
+      }
+    });
   }
 
   function publicMessage(error, fallback) {
@@ -469,7 +555,7 @@ export function createDesktopAuth({
       publish("checking");
       let saved;
       try {
-        saved = await store.load();
+        saved = await serializeStore(() => store.load());
       } catch {
         return publish("signed-out", { message: await clearStored("无法读取本机加密凭证，请重新登录。") });
       }
@@ -484,14 +570,24 @@ export function createDesktopAuth({
           { model_id: saved.modelId || "default", expires_at: saved.expiresAt },
           { credentialKind: saved.credentialKind, refreshToken: saved.refreshToken },
         );
-        const record = await validate(saved, signal);
+        const { record, rotated } = await validate(saved, signal, {
+          onRotated: async (staged) => {
+            await saveGuarded(staged, null, signal).catch(() => {});
+          },
+        });
         if (signal.aborted || closed) return status;
-        return publishSession(record);
+        if (rotated) {
+          await saveGuarded(record, null, signal).catch(() => {});
+        }
+        return publishSession(record, { bumpGeneration: true, reason: "restore" });
       } catch (error) {
         if (signal.aborted || closed) return status;
         const message = publicMessage(error, "暂时无法验证登录状态，请重试。");
         if (error instanceof DesktopAuthError && ["AUTH_NETWORK", "AUTH_RESPONSE", "AUTH_UNAVAILABLE"].includes(error.code)) {
           return publish("signed-out", { message, canRetrySaved: true });
+        }
+        if (saved.credentialKind === "web_jwt") {
+          await webLoginWindow?.clearWebSession?.().catch(() => {});
         }
         return publish("signed-out", { message: await clearStored(message) });
       }
@@ -502,32 +598,56 @@ export function createDesktopAuth({
     if (!webLoginWindow) {
       throw new DesktopAuthError("AUTH_UNAVAILABLE", "当前环境不支持内置登录窗口。");
     }
-    publish("waiting-browser", { loginMode: "web-window" });
-    let tokens;
-    try {
-      tokens = await webLoginWindow.openAndWaitForTokens({ origin, signal });
-    } catch (err) {
-      if (err && err.code === "AUTH_CANCELED") throw canceled();
-      if (err && err.code === "AUTH_NETWORK") throw new DesktopAuthError("AUTH_NETWORK", err.message);
-      throw new DesktopAuthError("AUTH_CANCELED", err instanceof Error ? err.message : "登录窗口已关闭。");
+    const rejectedTokens = new Set();
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      publish("waiting-browser", { loginMode: "web-window" });
+      let tokens;
+      try {
+        tokens = await webLoginWindow.openAndWaitForTokens({
+          origin,
+          signal,
+          timeoutMs,
+          ephemeral: attempt > 0,
+          rejectTokens: rejectedTokens.size > 0 ? rejectedTokens : null,
+        });
+      } catch (err) {
+        if (err && err.code === "AUTH_CANCELED") throw canceled();
+        if (err && err.code === "AUTH_TIMEOUT") throw new DesktopAuthError("AUTH_TIMEOUT", err.message);
+        if (err && err.code === "AUTH_NETWORK") throw new DesktopAuthError("AUTH_NETWORK", err.message);
+        throw new DesktopAuthError("AUTH_CANCELED", err instanceof Error ? err.message : "登录窗口已关闭。");
+      }
+
+      publish("exchanging");
+      const expiresAt = tokens.refreshToken
+        ? new Date(Date.now() + WEB_SESSION_DEFAULT_TTL_MS).toISOString()
+        : new Date(tokens.expiresAtMs || Date.now() + 24 * 3600_000).toISOString();
+
+      try {
+        const { record: validated } = await validateWebJwtSession(
+          {
+            origin,
+            credentialKind: "web_jwt",
+            apiKey: tokens.accessToken,
+            refreshToken: tokens.refreshToken,
+            expiresAt,
+          },
+          signal,
+        );
+        if (signal.aborted) throw canceled();
+        await saveGuarded(validated, null, signal);
+        return validated;
+      } catch (err) {
+        if (err instanceof DesktopAuthError && err.code === "AUTH_EXPIRED" && attempt === 0) {
+          // Stale localStorage token in persistent web partition — clear it and immediately let user sign in cleanly.
+          rejectedTokens.add(tokens.accessToken);
+          await webLoginWindow.clearWebSession?.().catch(() => {});
+          continue;
+        }
+        throw err;
+      }
     }
-    publish("exchanging");
-    const expiresAt = tokens.refreshToken
-      ? new Date(Date.now() + WEB_SESSION_DEFAULT_TTL_MS).toISOString()
-      : new Date(tokens.expiresAtMs || Date.now() + 24 * 3600_000).toISOString();
-    const validated = await validateWebJwtSession(
-      {
-        origin,
-        credentialKind: "web_jwt",
-        apiKey: tokens.accessToken,
-        refreshToken: tokens.refreshToken,
-        expiresAt,
-      },
-      signal,
-    );
-    if (signal.aborted) throw canceled();
-    await store.save(validated);
-    return validated;
+    throw new DesktopAuthError("AUTH_EXPIRED", "登录会话已失效，请重新登录。");
   }
 
   function signInWeb() {
@@ -539,7 +659,7 @@ export function createDesktopAuth({
       try {
         const record = await performWebWindowLogin(signal);
         if (closed) return status;
-        return publishSession(record);
+        return publishSession(record, { bumpGeneration: true, reason: "sign-in" });
       } catch (error) {
         if (closed) return status;
         return publish("signed-out", {
@@ -561,7 +681,7 @@ export function createDesktopAuth({
         if (configuration.status === 404) {
           if (webLoginWindow) {
             const record = await performWebWindowLogin(signal);
-            return closed ? status : publishSession(record);
+            return closed ? status : publishSession(record, { bumpGeneration: true, reason: "sign-in" });
           }
           throw new DesktopAuthError("AUTH_NOT_ENABLED", "该站点尚未开通桌面授权。");
         }
@@ -612,9 +732,7 @@ export function createDesktopAuth({
               });
               if (!tokenRes.ok) {
                 const errBody = await tokenRes.json().catch(() => null);
-                onDiagnosticLog(
-                  `PKCE token exchange failed: HTTP ${tokenRes.status} reason=${errBody?.reason || ""} message=${errBody?.message || ""}`,
-                );
+                onDiagnosticLog(`PKCE token exchange failed: HTTP ${tokenRes.status}`);
                 if (tokenRes.status === 403 && errBody?.message === DESKTOP_GROUP_FORBIDDEN_MESSAGE) {
                   throw new DesktopAuthError("AUTH_GROUP_NOT_ALLOWED", "当前账号暂无可用的模型分组权限，请联系管理员。");
                 }
@@ -622,16 +740,16 @@ export function createDesktopAuth({
                   shouldFallbackToWebWindow = true;
                 }
                 const serverDetail = typeof errBody?.message === "string" && errBody.message.trim()
-                  ? errBody.message.trim()
+                  ? errBody.message.trim().slice(0, 160)
                   : `HTTP ${tokenRes.status}`;
                 throw new DesktopAuthError("AUTH_EXCHANGE", `授权码兑换未完成（${serverDetail}）。`);
               }
               const payload = await responseData(tokenRes);
               const record = recordFrom(origin, payload.api_key, payload, { credentialKind: "desktop_api_key" });
               if (exchangeSignal.aborted) throw canceled();
-              await store.save(record);
+              await saveGuarded(record, null, exchangeSignal);
               if (exchangeSignal.aborted) {
-                await store.clear();
+                await clearStored("");
                 throw canceled();
               }
               return record;
@@ -643,12 +761,21 @@ export function createDesktopAuth({
               },
               (err) => {
                 if (isSettled()) return;
-                sendOAuthCallbackHtml(
-                  response,
-                  400,
-                  "已切换至客户端内置登录",
-                  "服务端桌面令牌接口返回异常，请切回 BlushHub 窗口完成登录。",
-                );
+                if (shouldFallbackToWebWindow) {
+                  sendOAuthCallbackHtml(
+                    response,
+                    400,
+                    "已切换至客户端内置登录",
+                    "服务端桌面令牌接口返回异常，请切回 BlushHub 窗口完成登录。",
+                  );
+                } else {
+                  sendOAuthCallbackHtml(
+                    response,
+                    400,
+                    "登录授权未完成",
+                    publicMessage(err, "请返回 BlushHub 重试登录。"),
+                  );
+                }
                 settle(err);
               },
             );
@@ -673,7 +800,7 @@ export function createDesktopAuth({
         });
         const record = await callback.done;
         if (closed) return status;
-        return publishSession(record);
+        return publishSession(record, { bumpGeneration: true, reason: "sign-in" });
       } catch (error) {
         callback?.close();
         callback = undefined;
@@ -682,7 +809,7 @@ export function createDesktopAuth({
         if (shouldFallbackToWebWindow && webLoginWindow && !signal.aborted) {
           try {
             const fallbackRecord = await performWebWindowLogin(signal);
-            return closed ? status : publishSession(fallbackRecord);
+            return closed ? status : publishSession(fallbackRecord, { bumpGeneration: true, reason: "sign-in" });
           } catch (fallbackErr) {
             return publish("signed-out", {
               message: publicMessage(fallbackErr, "登录未完成，请重试。"),
@@ -701,7 +828,6 @@ export function createDesktopAuth({
   }
 
   function signIn() {
-    // Prefer built-in web window login when available so users sign in reliably in one window without browser redirects or composite-key DB constraint failures.
     if (webLoginWindow) return signInWeb();
     return signInPkce();
   }
@@ -718,41 +844,128 @@ export function createDesktopAuth({
     }
   }
 
-  async function endSession({ revokeServer, message }) {
+  async function endSession({ revokeServer, message, excludeRefreshController = null }) {
     return run(async (signal) => {
       const current = session;
       forgetSession();
+      await abortAndDrainRefresh(excludeRefreshController);
       publish("checking");
-      const localPromise = clearStored(message);
-      if (revokeServer && current) {
-        await endServerSession(current, signal).catch(() => {});
-      }
-      const resultMessage = await localPromise;
+      // Immediately clear local credentials & web partition in parallel with bounded remote revocation so quitting during slow network never leaves credentials on disk.
+      const localCleanup = (async () => {
+        if (current?.credentialKind === "web_jwt") {
+          await webLoginWindow?.clearWebSession?.().catch(() => {});
+        }
+        return await clearStored(message);
+      })();
+      pendingLocalClear = localCleanup.then(() => {}, () => {});
+
+      const remoteCleanup =
+        revokeServer && current
+          ? Promise.race([
+              endServerSession(current, signal).catch(() => {}),
+              new Promise((r) => {
+                const t = setTimeout(r, 3_500);
+                t.unref?.();
+              }),
+            ])
+          : Promise.resolve();
+
+      const [resultMessage] = await Promise.all([localCleanup, remoteCleanup]);
       return publish("signed-out", { message: resultMessage, notice: revokeServer });
     });
   }
 
   async function refreshProfile() {
     const previous = session;
-    if (!previous) return status;
-    try {
-      const refreshed = await validate(previous);
-      if (closed || session !== previous) return status;
-      return publishSession(refreshed);
-    } catch (error) {
-      if (closed || session !== previous) return status;
-      if (error instanceof DesktopAuthError && error.code === "AUTH_EXPIRED") {
-        return endSession({ revokeServer: false, message: error.message });
-      }
-      return status;
+    if (!previous || closed) {
+      return { ...status, ok: false, syncError: "当前未登录。" };
     }
+    const expectedGeneration = sessionGeneration;
+    if (activeRefresh && activeRefresh.generation === expectedGeneration) {
+      return activeRefresh.promise;
+    }
+
+    const controller = new AbortController();
+    const promise = (async () => {
+      let stagedSession = previous;
+      try {
+        const { record: refreshed, rotated } = await validate(previous, controller.signal, {
+          onRotated: async (staged) => {
+            if (closed || controller.signal.aborted || sessionGeneration !== expectedGeneration) return;
+            stagedSession = staged;
+            if (session === previous || session === stagedSession) {
+              session = staged;
+            }
+            await saveGuarded(staged, expectedGeneration, controller.signal).catch(() => {});
+          },
+        });
+        if (
+          closed ||
+          controller.signal.aborted ||
+          sessionGeneration !== expectedGeneration ||
+          (session !== previous && session !== stagedSession)
+        ) {
+          return { ...status, ok: false, stale: true };
+        }
+        // Reject silent account/subject switch during routine profile refresh!
+        const prevSub = previous.accountId || (previous.user?.id ? String(previous.user.id) : null);
+        const nextSub = refreshed.accountId || (refreshed.user?.id ? String(refreshed.user.id) : null);
+        if (prevSub && nextSub && prevSub !== nextSub) {
+          if (activeRefresh?.controller === controller) activeRefresh = null;
+          const nextStatus = await endSession({
+            revokeServer: false,
+            message: "检测到服务端登录账号发生变化，已自动退出当前会话，请重新登录。",
+            excludeRefreshController: controller,
+          });
+          return { ...nextStatus, ok: false, syncError: "账号身份已变更，请重新登录。" };
+        }
+        if (rotated) {
+          await saveGuarded(refreshed, expectedGeneration, controller.signal).catch(() => {});
+          if (closed || sessionGeneration !== expectedGeneration) {
+            return { ...status, ok: false, stale: true };
+          }
+        }
+        const nextStatus = publishSession(refreshed, { bumpGeneration: false, reason: "refresh" });
+        return { ...nextStatus, ok: true };
+      } catch (error) {
+        if (
+          closed ||
+          controller.signal.aborted ||
+          sessionGeneration !== expectedGeneration ||
+          (session !== previous && session !== stagedSession)
+        ) {
+          return { ...status, ok: false, stale: true };
+        }
+        if (error instanceof DesktopAuthError && error.code === "AUTH_EXPIRED") {
+          // Detach THIS refresh before invoking endSession so endSession never deadlocks waiting on itself!
+          if (activeRefresh?.controller === controller) activeRefresh = null;
+          const nextStatus = await endSession({
+            revokeServer: false,
+            message: error.message,
+            excludeRefreshController: controller,
+          });
+          return { ...nextStatus, ok: false, syncError: error.message };
+        }
+        const syncError = publicMessage(error, "暂时无法同步账号信息，请稍后重试。");
+        return { ...status, ok: false, syncError };
+      } finally {
+        if (activeRefresh?.controller === controller) {
+          activeRefresh = null;
+        }
+      }
+    })();
+
+    activeRefresh = { generation: expectedGeneration, controller, promise };
+    return promise;
   }
 
   return {
     getStatus: () => status,
     getOrigin: () => origin ?? null,
+    getSessionGeneration: () => sessionGeneration,
     setOrigin(nextOrigin) {
       if (closed || session || operation) return false;
+      sessionGeneration += 1;
       origin = nextOrigin || DEFAULT_AUTH_ORIGIN;
       if (status.state === "signed-out") {
         publish("signed-out", {
@@ -770,6 +983,8 @@ export function createDesktopAuth({
         credentialKind: session.credentialKind || "desktop_api_key",
         apiKey: session.apiKey,
         modelId: session.modelId,
+        accountId: session.accountId ?? (session.user?.id ? String(session.user.id) : null),
+        sessionGeneration,
         capabilities: session.capabilities,
         user: session.user,
       };
@@ -789,9 +1004,12 @@ export function createDesktopAuth({
       return status;
     },
     signOut: () => endSession({ revokeServer: true, message: "已退出当前客户端账号。" }),
+    drainLocalCleanup: () => pendingLocalClear,
     close() {
       closed = true;
+      sessionGeneration += 1;
       clearTimeout(expiryTimer);
+      activeRefresh?.controller.abort();
       webLoginWindow?.close?.();
       operation?.abort();
     },

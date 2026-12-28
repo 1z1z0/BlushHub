@@ -3,16 +3,16 @@
  *
  * It serves the sandboxed renderer over the privileged `blushhub://app`
  * custom protocol, validates IPC sender identity on every channel, coordinates
- * BlushAPI PKCE authentication, loads model catalogs, runs allowlisted tool
- * installations, writes & restores CLI/IDE configs, and manages built-in
- * balance recharge and redeem-code flows.
+ * BlushAPI authentication, loads model catalogs, runs allowlisted tool
+ * installations, writes & restores CLI/IDE configs with session-generation
+ * fencing, and manages built-in balance recharge, GPT top-up, and self-updates.
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
 import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createDesktopAuth, createEncryptedSessionStore } from "./auth.mjs";
-import { createAppUpdater } from "./app-updater.mjs";
+import { createAppUpdater, DEFAULT_UPDATE_MIRROR_ORIGIN } from "./app-updater.mjs";
 import { CHATGPT_SESSION_URL, parseChatGptSessionJson } from "./chatgpt-session.mjs";
 import { loadFullCatalog, modelMatchesClient, resolveClientCredential } from "./catalog.mjs";
 import { createClaudeDesktopProxy } from "./claude-desktop-proxy.mjs";
@@ -154,7 +154,7 @@ async function startBlushHub() {
   });
 
   const userData = app.getPath("userData");
-  const settingsStore = createSettingsStore(join(userData, "settings.json"));
+  const settingsStore = createSettingsStore(join(userData, "settings.json"), { safeStorage });
   await settingsStore.load();
 
   function settingsMeta(current = settingsStore.get()) {
@@ -167,6 +167,7 @@ async function startBlushHub() {
   const window = openMainWindow();
   let closing = false;
   let cachedCatalog = null;
+  let cachedCatalogGen = -1;
 
   const claudeDesktopProxy = createClaudeDesktopProxy({
     stateFilePath: join(userData, "claude-desktop-proxy.json"),
@@ -204,12 +205,38 @@ async function startBlushHub() {
 
   let recharge;
   let paymentWindow;
+  let gptTopup;
 
   const webLoginWindow = createWebLoginWindowController({
     createBrowserWindow: (opts) => new BrowserWindow(opts),
     getParentWindow: () => window,
     sessionFromPartition: (part) => session.fromPartition(part),
   });
+
+  function getActiveKeyScope() {
+    const gw = auth?.getGateway?.();
+    if (!gw) return null;
+    return {
+      origin: gw.origin,
+      accountId: gw.accountId || (gw.user?.id ? String(gw.user.id) : ""),
+    };
+  }
+
+  function getActiveOwnerKey() {
+    const gw = auth?.getGateway?.();
+    if (!gw) return "signed-out";
+    const id = gw.accountId || (gw.user?.id ? String(gw.user.id) : "");
+    return `${gw.origin}\0${id || `session:${gw.sessionGeneration ?? 0}`}`;
+  }
+
+  function emitSettingsUpdate() {
+    if (!closing && !window.isDestroyed()) {
+      window.webContents.send("blushhub:settings-change", {
+        settings: settingsStore.getPublic(getActiveKeyScope()),
+        meta: settingsMeta(),
+      });
+    }
+  }
 
   const auth = createDesktopAuth({
     origin: settingsMeta().effectiveAuthOrigin,
@@ -220,12 +247,15 @@ async function startBlushHub() {
     notify(status) {
       if (status.state !== "signed-in") {
         cachedCatalog = null;
+        cachedCatalogGen = -1;
         recharge?.clear();
         paymentWindow?.close();
+        gptTopup?.onSessionChanged?.();
       }
       if (!closing && !window.isDestroyed()) {
         window.webContents.send("blushhub:auth-status", status);
-        if (status.state === "signed-in") {
+        emitSettingsUpdate();
+        if (status.state === "signed-in" && status.transitionReason === "sign-in") {
           if (window.isMinimized()) window.restore();
           window.focus();
         }
@@ -244,19 +274,21 @@ async function startBlushHub() {
     getPaymentTarget: (orderId) => recharge.getOrderPaymentTarget(orderId),
   });
 
-  const gptTopup = createGptTopupController({
+  gptTopup = createGptTopupController({
     ordersFilePath: join(userData, "gpt-topup-orders.json"),
     createBrowserWindow: (opts) => new BrowserWindow(opts),
     getParentWindow: () => window,
     openExternal: (url) => shell.openExternal(url),
     fetcher: (url, init) => net.fetch(url, init),
     getGatewayOrigin: () => auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
+    getOwnerKey: () => getActiveOwnerKey(),
+    sessionFromPartition: (part) => session.fromPartition(part),
   });
 
   const appUpdater = createAppUpdater({
     currentVersion: app.getVersion(),
     fetcher: (url, init) => net.fetch(url, init),
-    getGatewayOrigin: () => auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin,
+    getGatewayOrigin: () => process.env.BLUSHHUB_UPDATE_MIRROR_ORIGIN || DEFAULT_UPDATE_MIRROR_ORIGIN,
     openExternal: (url) => shell.openExternal(url),
     onAppQuit: () => app.quit(),
     onStatusChange(status) {
@@ -267,12 +299,7 @@ async function startBlushHub() {
   });
 
   settingsStore.onChange(() => {
-    if (!closing && !window.isDestroyed()) {
-      window.webContents.send("blushhub:settings-change", {
-        settings: settingsStore.getPublic(),
-        meta: settingsMeta(),
-      });
-    }
+    emitSettingsUpdate();
   });
 
   function isTrusted(event) {
@@ -302,6 +329,16 @@ async function startBlushHub() {
       return !auth.setOrigin(nextOrigin);
     }
     return false;
+  }
+
+  // Per-client serialization lock in main process covering both import and restore (including async key lookups).
+  const ipcClientLocks = new Map();
+  function withIpcClientLock(clientId, fn) {
+    const key = normalizeClientId(clientId);
+    const prev = ipcClientLocks.get(key) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    ipcClientLocks.set(key, next.catch(() => {}));
+    return next;
   }
 
   // Window IPC
@@ -349,16 +386,21 @@ async function startBlushHub() {
     return { ok: true };
   });
 
-  // Catalog IPC
+  // Catalog IPC (fenced by sessionGeneration)
   handleTrusted("blushhub:get-catalog", async () => {
     const gateway = auth.getGateway();
     if (!gateway) return { ok: false, code: "NOT_SIGNED_IN", error: "请先登录 BlushHub。" };
+    const expectedGen = gateway.sessionGeneration;
     const loaded = await loadFullCatalog(gateway);
+    if (auth.getSessionGeneration() !== expectedGen) {
+      return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，请重试。" };
+    }
     if (!loaded.ok) {
       if (loaded.code === "UNAUTHORIZED") void auth.revalidate();
       return loaded;
     }
     cachedCatalog = loaded.catalog;
+    cachedCatalogGen = expectedGen;
     return loaded;
   });
 
@@ -391,10 +433,12 @@ async function startBlushHub() {
 
   handleTrusted("blushhub:claude-desktop-proxy-toggle", async (action) => {
     if (action === "stop") {
-      return await claudeDesktopProxy.stop({ disablePersistence: true });
+      const res = await claudeDesktopProxy.stop({ disablePersistence: true });
+      return { ok: res.ok, error: res.error, status: claudeDesktopProxy.getPublicStatus() };
     }
     if (action === "start") {
-      return await claudeDesktopProxy.start({ allowPortFallback: false });
+      const res = await claudeDesktopProxy.start({ allowPortFallback: false });
+      return { ok: res.ok, error: res.error, status: claudeDesktopProxy.getPublicStatus() };
     }
     return { ok: false, error: "不支持的本地路由操作。" };
   });
@@ -432,228 +476,272 @@ async function startBlushHub() {
   handleTrusted("blushhub:cancel-install", () => installer.cancelActiveInstall());
 
   handleTrusted("blushhub:import-tool-config", async (payload) => {
-    const gateway = auth.getGateway();
-    if (!gateway) return { ok: false, error: "请先登录 BlushAPI 账号后再一键导入。" };
     const rawClientId = payload?.clientId;
     if (!VALID_CLIENT_IDS.has(rawClientId)) {
       return { ok: false, error: "不支持的客户端类型。" };
     }
     const clientId = normalizeClientId(rawClientId);
-    const groupId = Number(payload?.groupId);
-    const wireProtocol = payload?.wireProtocol === "openai" ? "openai" : "genai";
-    const primaryModelId =
-      typeof payload?.modelId === "string" && payload.modelId.trim()
-        ? payload.modelId.trim()
-        : typeof payload?.sonnetModelId === "string"
-          ? payload.sonnetModelId.trim()
-          : "";
 
-    if (!Number.isSafeInteger(groupId) || groupId <= 0 || !primaryModelId) {
-      return { ok: false, error: "请先选择要导入的分组和模型。" };
-    }
+    return withIpcClientLock(clientId, async () => {
+      const gateway = auth.getGateway();
+      if (!gateway) return { ok: false, error: "请先登录 BlushAPI 账号后再一键导入。" };
+      const expectedGen = gateway.sessionGeneration;
+      const activeScope = getActiveKeyScope();
 
-    if (!cachedCatalog) {
-      const loaded = await loadFullCatalog(gateway);
-      if (loaded.ok) cachedCatalog = loaded.catalog;
-    }
-    const group = cachedCatalog?.groups?.find((g) => g.id === groupId);
-    if (!group) {
-      return { ok: false, error: "所选分组不存在或当前账号无权访问，请刷新模型目录。" };
-    }
+      const groupId = Number(payload?.groupId);
+      const wireProtocol = payload?.wireProtocol === "openai" ? "openai" : "genai";
+      const primaryModelId =
+        typeof payload?.modelId === "string" && payload.modelId.trim()
+          ? payload.modelId.trim()
+          : typeof payload?.sonnetModelId === "string"
+            ? payload.sonnetModelId.trim()
+            : "";
 
-    const compatibleModelMap = new Map(
-      group.models
-        .filter((m) => modelMatchesClient(m, clientId, { wireProtocol }))
-        .map((m) => [m.id, m]),
-    );
-    if (!compatibleModelMap.has(primaryModelId)) {
-      return { ok: false, error: "所选主模型不支持当前客户端的通信协议，请重新选择。" };
-    }
+      if (!Number.isSafeInteger(groupId) || groupId <= 0 || !primaryModelId) {
+        return { ok: false, error: "请先选择要导入的分组和模型。" };
+      }
 
-    const filterCompatible = (id) => {
-      const clean = typeof id === "string" ? id.trim() : "";
-      return clean && compatibleModelMap.has(clean) ? clean : "";
-    };
-    const filterCompatibleList = (arr) =>
-      Array.isArray(arr)
-        ? arr
-            .map((item) => (typeof item === "string" ? item.trim() : ""))
-            .filter((id) => id && compatibleModelMap.has(id))
-            .map((id) => compatibleModelMap.get(id))
-        : [];
+      if (!cachedCatalog || cachedCatalogGen !== expectedGen) {
+        const loaded = await loadFullCatalog(gateway);
+        if (auth.getSessionGeneration() !== expectedGen) {
+          return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，导入已取消。" };
+        }
+        if (loaded.ok) {
+          cachedCatalog = loaded.catalog;
+          cachedCatalogGen = expectedGen;
+        }
+      }
+      const group = cachedCatalog?.groups?.find((g) => g.id === groupId);
+      if (!group) {
+        return { ok: false, error: "所选分组不存在或当前账号无权访问，请刷新模型目录。" };
+      }
 
-    const currentSettings = settingsStore.get();
-    const cred = await resolveClientCredential(gateway, {
-      client: clientId,
-      groupId,
-      groupName: group.name,
-      customApiKey: currentSettings.customApiKey,
-    });
-    if (!cred.ok) {
-      if (cred.code === "UNAUTHORIZED") void auth.revalidate();
-      return cred;
-    }
+      const compatibleModelMap = new Map(
+        group.models
+          .filter((m) => modelMatchesClient(m, clientId, { wireProtocol }))
+          .map((m) => [m.id, m]),
+      );
+      if (!compatibleModelMap.has(primaryModelId)) {
+        return { ok: false, error: "所选主模型不支持当前客户端的通信协议，请重新选择。" };
+      }
 
-    const sonnetModelId = filterCompatible(payload?.sonnetModelId);
-    const opusModelId = filterCompatible(payload?.opusModelId);
-    const fableModelId = filterCompatible(payload?.fableModelId);
-    const haikuModelId = filterCompatible(payload?.haikuModelId);
-    const cleanLabel = (v) => (typeof v === "string" ? v.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 160) : "");
-    const sonnetModelName = cleanLabel(payload?.sonnetModelName);
-    const opusModelName = cleanLabel(payload?.opusModelName);
-    const fableModelName = cleanLabel(payload?.fableModelName);
-    const haikuModelName = cleanLabel(payload?.haikuModelName);
-    const sonnetLabel = cleanLabel(payload?.sonnetLabel);
-    const opusLabel = cleanLabel(payload?.opusLabel);
-    const fableLabel = cleanLabel(payload?.fableLabel);
-    const haikuLabel = cleanLabel(payload?.haikuLabel);
-    const subagentModelId = filterCompatible(payload?.subagentModelId);
-    const reviewModelId = filterCompatible(payload?.reviewModelId);
-    const reasoningEffort = typeof payload?.reasoningEffort === "string" ? payload.reasoningEffort.trim() : "";
-    const planModeReasoningEffort =
-      typeof payload?.planModeReasoningEffort === "string" ? payload.planModeReasoningEffort.trim() : "";
-    const claudeDesktopMode =
-      payload?.claudeDesktopMode === "direct" || payload?.claudeDesktopMode === "proxy"
-        ? payload.claudeDesktopMode
-        : "auto";
-    const generateEffortVariants = payload?.generateEffortVariants !== false;
+      const filterCompatible = (id) => {
+        const clean = typeof id === "string" ? id.trim() : "";
+        return clean && compatibleModelMap.has(clean) ? clean : "";
+      };
+      const filterCompatibleList = (arr) =>
+        Array.isArray(arr)
+          ? arr
+              .map((item) => (typeof item === "string" ? item.trim() : ""))
+              .filter((id) => id && compatibleModelMap.has(id))
+              .map((id) => compatibleModelMap.get(id))
+          : [];
 
-    const catalogModelItems = filterCompatibleList(payload?.catalogModels);
-    const selectedModelItems = filterCompatibleList(payload?.selectedModels);
+      const scopedCustomKey = settingsStore.getScopedCustomApiKey(activeScope);
+      const cred = await resolveClientCredential(gateway, {
+        client: clientId,
+        groupId,
+        groupName: group.name,
+        customApiKey: scopedCustomKey,
+      });
+      if (auth.getSessionGeneration() !== expectedGen) {
+        return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，已中止写入旧账号密钥。" };
+      }
+      if (!cred.ok) {
+        if (cred.code === "UNAUTHORIZED") void auth.revalidate();
+        return cred;
+      }
 
-    let codexImageApiKey = cred.apiKey;
-    let codexImageGroupHeader = cred.groupHeader;
-    let codexDefaultImageModel = DEFAULT_CODEX_IMAGE_MODEL;
+      const sonnetModelId = filterCompatible(payload?.sonnetModelId);
+      const opusModelId = filterCompatible(payload?.opusModelId);
+      const fableModelId = filterCompatible(payload?.fableModelId);
+      const haikuModelId = filterCompatible(payload?.haikuModelId);
+      const cleanLabel = (v) => (typeof v === "string" ? v.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 160) : "");
+      const sonnetModelName = cleanLabel(payload?.sonnetModelName);
+      const opusModelName = cleanLabel(payload?.opusModelName);
+      const fableModelName = cleanLabel(payload?.fableModelName);
+      const haikuModelName = cleanLabel(payload?.haikuModelName);
+      const sonnetLabel = cleanLabel(payload?.sonnetLabel);
+      const opusLabel = cleanLabel(payload?.opusLabel);
+      const fableLabel = cleanLabel(payload?.fableLabel);
+      const haikuLabel = cleanLabel(payload?.haikuLabel);
+      const subagentModelId = filterCompatible(payload?.subagentModelId);
+      const reviewModelId = filterCompatible(payload?.reviewModelId);
+      const reasoningEffort = typeof payload?.reasoningEffort === "string" ? payload.reasoningEffort.trim() : "";
+      const planModeReasoningEffort =
+        typeof payload?.planModeReasoningEffort === "string" ? payload.planModeReasoningEffort.trim() : "";
+      const claudeDesktopMode =
+        payload?.claudeDesktopMode === "direct" || payload?.claudeDesktopMode === "proxy"
+          ? payload.claudeDesktopMode
+          : "auto";
+      const generateEffortVariants = payload?.generateEffortVariants !== false;
 
-    if (clientId === "codex") {
-      const imageGroup = findBestOpenAIImageGroup(cachedCatalog?.groups);
-      if (imageGroup) {
-        codexDefaultImageModel = imageGroup.defaultImageModel || DEFAULT_CODEX_IMAGE_MODEL;
-        if (imageGroup.groupId !== groupId && !currentSettings.customApiKey) {
-          const imgCred = await resolveClientCredential(gateway, {
-            client: "codex-image",
-            groupId: imageGroup.groupId,
-            groupName: imageGroup.groupName,
-          }).catch(() => null);
-          if (imgCred?.ok && imgCred.apiKey) {
-            codexImageApiKey = imgCred.apiKey;
-            codexImageGroupHeader = imgCred.groupHeader;
+      const catalogModelItems = filterCompatibleList(payload?.catalogModels);
+      const selectedModelItems = filterCompatibleList(payload?.selectedModels);
+
+      let codexImageApiKey = "";
+      let codexImageGroupHeader = null;
+      let codexDefaultImageModel = DEFAULT_CODEX_IMAGE_MODEL;
+      let codexImageWarning = "";
+
+      if (clientId === "codex") {
+        const imageGroup = findBestOpenAIImageGroup(cachedCatalog?.groups);
+        if (imageGroup) {
+          codexDefaultImageModel = imageGroup.defaultImageModel || DEFAULT_CODEX_IMAGE_MODEL;
+          if (imageGroup.groupId === groupId || scopedCustomKey) {
+            codexImageApiKey = cred.apiKey;
+            codexImageGroupHeader = cred.groupHeader;
+          } else {
+            const imgCred = await resolveClientCredential(gateway, {
+              client: "codex-image",
+              groupId: imageGroup.groupId,
+              groupName: imageGroup.groupName,
+            }).catch(() => null);
+            if (auth.getSessionGeneration() !== expectedGen) {
+              return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，已中止写入配置。" };
+            }
+            if (imgCred?.ok && imgCred.apiKey) {
+              codexImageApiKey = imgCred.apiKey;
+              codexImageGroupHeader = imgCred.groupHeader;
+            } else {
+              // Do NOT silently fall back to incompatible text-group key for a separate image group.
+              codexImageWarning = "（生图分组密钥签发未成功，已仅导入对话模型配置）";
+            }
           }
         }
       }
-    }
 
-    const imported = await configManager.importConfig(clientId, {
-      origin: gateway.origin,
-      apiKey: cred.apiKey,
-      imageApiKey: codexImageApiKey,
-      imageGroupHeader: codexImageGroupHeader,
-      defaultImageModel: codexDefaultImageModel,
-      groupId,
-      groupName: group.name,
-      modelId: primaryModelId,
-      reviewModelId,
-      reasoningEffort,
-      planModeReasoningEffort,
-      subagentModelId,
-      catalogModels: catalogModelItems.length > 0 ? catalogModelItems : [compatibleModelMap.get(primaryModelId)],
-      sonnetModelId: sonnetModelId || primaryModelId,
-      opusModelId,
-      fableModelId,
-      haikuModelId,
-      sonnetModelName,
-      opusModelName,
-      fableModelName,
-      haikuModelName,
-      sonnetLabel,
-      opusLabel,
-      fableLabel,
-      haikuLabel,
-      useAntigravityRoute: clientId === "claude-code" && Boolean(payload?.useAntigravityRoute),
-      claudeDesktopMode,
-      wireProtocol,
-      selectedModels: selectedModelItems.length > 0 ? selectedModelItems : [compatibleModelMap.get(primaryModelId)],
-      generateEffortVariants,
-      groupHeader: cred.groupHeader,
+      if (auth.getSessionGeneration() !== expectedGen) {
+        return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，已中止写入配置。" };
+      }
+
+      const imported = await configManager.importConfig(clientId, {
+        origin: gateway.origin,
+        apiKey: cred.apiKey,
+        enableImageGen: clientId === "codex" ? Boolean(codexImageApiKey) : false,
+        imageApiKey: codexImageApiKey,
+        imageGroupHeader: codexImageGroupHeader,
+        defaultImageModel: codexDefaultImageModel,
+        groupId,
+        groupName: group.name,
+        modelId: primaryModelId,
+        reviewModelId,
+        reasoningEffort,
+        planModeReasoningEffort,
+        subagentModelId,
+        catalogModels: catalogModelItems.length > 0 ? catalogModelItems : [compatibleModelMap.get(primaryModelId)],
+        sonnetModelId: sonnetModelId || primaryModelId,
+        opusModelId,
+        fableModelId,
+        haikuModelId,
+        sonnetModelName,
+        opusModelName,
+        fableModelName,
+        haikuModelName,
+        sonnetLabel,
+        opusLabel,
+        fableLabel,
+        haikuLabel,
+        useAntigravityRoute: clientId === "claude-code" && Boolean(payload?.useAntigravityRoute),
+        claudeDesktopMode,
+        wireProtocol,
+        selectedModels: selectedModelItems.length > 0 ? selectedModelItems : [compatibleModelMap.get(primaryModelId)],
+        generateEffortVariants,
+        groupHeader: cred.groupHeader,
+      });
+      if (!imported.ok) return imported;
+
+      // Persist user's group & model slot preferences without turning a preference-save failure into an import failure.
+      let prefRes = { ok: true };
+      if (clientId === "codex") {
+        prefRes = await settingsStore.update(
+          {
+            toolSelections: {
+              codex: {
+                groupId,
+                modelId: primaryModelId,
+                reviewModelId,
+                reasoningEffort,
+                planModeReasoningEffort,
+                subagentModelId,
+                catalogModels: catalogModelItems.map((m) => m.id),
+              },
+            },
+          },
+          { activeScope },
+        );
+      } else if (clientId === "claude-code") {
+        prefRes = await settingsStore.update(
+          {
+            claudeUseAntigravityRoute: Boolean(payload?.useAntigravityRoute),
+            toolSelections: {
+              "claude-code": {
+                groupId,
+                modelId: primaryModelId,
+                sonnetModelId,
+                opusModelId,
+                fableModelId,
+                haikuModelId,
+                sonnetModelName,
+                opusModelName,
+                fableModelName,
+                haikuModelName,
+                subagentModelId,
+                useAntigravityRoute: Boolean(payload?.useAntigravityRoute),
+              },
+            },
+          },
+          { activeScope },
+        );
+      } else if (clientId === "claude-desktop") {
+        prefRes = await settingsStore.update(
+          {
+            toolSelections: {
+              "claude-desktop": {
+                groupId,
+                mode: claudeDesktopMode,
+                sonnetModelId: sonnetModelId || primaryModelId,
+                opusModelId,
+                fableModelId,
+                haikuModelId,
+                sonnetLabel,
+                opusLabel,
+                fableLabel,
+                haikuLabel,
+              },
+            },
+          },
+          { activeScope },
+        );
+      } else if (clientId === "antigravity") {
+        prefRes = await settingsStore.update(
+          {
+            toolSelections: {
+              antigravity: {
+                groupId,
+                wireProtocol,
+                modelId: primaryModelId,
+                selectedModels: selectedModelItems.map((m) => m.id),
+                generateEffortVariants,
+              },
+            },
+          },
+          { activeScope },
+        );
+      }
+
+      return {
+        ok: true,
+        keyMode: cred.mode,
+        keyName: cred.keyName,
+        effectiveMode: imported.effectiveMode,
+        requiresRestart: Boolean(imported.requiresRestart),
+        restartHint: `${imported.restartHint || ""}${codexImageWarning}`,
+        ...(prefRes && !prefRes.ok ? { preferencesWarning: prefRes.error || "本地偏好记忆保存失败，不影响本次导入。" } : {}),
+        filesWritten: imported.filesWritten,
+        configStatus: imported.status,
+      };
     });
-    if (!imported.ok) return imported;
-
-    // Persist user's group & model slot preferences for this harness.
-    if (clientId === "codex") {
-      await settingsStore.update({
-        toolSelections: {
-          codex: {
-            groupId,
-            modelId: primaryModelId,
-            reviewModelId,
-            reasoningEffort,
-            planModeReasoningEffort,
-            subagentModelId,
-            catalogModels: catalogModelItems.map((m) => m.id),
-          },
-        },
-      });
-    } else if (clientId === "claude-code") {
-      await settingsStore.update({
-        claudeUseAntigravityRoute: Boolean(payload?.useAntigravityRoute),
-        toolSelections: {
-          "claude-code": {
-            groupId,
-            modelId: primaryModelId,
-            sonnetModelId,
-            opusModelId,
-            fableModelId,
-            haikuModelId,
-            sonnetModelName,
-            opusModelName,
-            fableModelName,
-            haikuModelName,
-            subagentModelId,
-            useAntigravityRoute: Boolean(payload?.useAntigravityRoute),
-          },
-        },
-      });
-    } else if (clientId === "claude-desktop") {
-      await settingsStore.update({
-        toolSelections: {
-          "claude-desktop": {
-            groupId,
-            mode: claudeDesktopMode,
-            sonnetModelId: sonnetModelId || primaryModelId,
-            opusModelId,
-            fableModelId,
-            haikuModelId,
-            sonnetLabel,
-            opusLabel,
-            fableLabel,
-            haikuLabel,
-          },
-        },
-      });
-    } else if (clientId === "antigravity") {
-      await settingsStore.update({
-        toolSelections: {
-          antigravity: {
-            groupId,
-            wireProtocol,
-            modelId: primaryModelId,
-            selectedModels: selectedModelItems.map((m) => m.id),
-            generateEffortVariants,
-          },
-        },
-      });
-    }
-
-    return {
-      ok: true,
-      keyMode: cred.mode,
-      keyName: cred.keyName,
-      effectiveMode: imported.effectiveMode,
-      requiresRestart: Boolean(imported.requiresRestart),
-      restartHint: imported.restartHint || "",
-      filesWritten: imported.filesWritten,
-      configStatus: imported.status,
-    };
   });
 
   handleTrusted("blushhub:restore-tool-config", async (rawClientId) => {
@@ -661,8 +749,10 @@ async function startBlushHub() {
       return { ok: false, error: "不支持的客户端类型。" };
     }
     const clientId = normalizeClientId(rawClientId);
-    const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
-    return await configManager.restoreConfig(clientId, expectedOrigin);
+    return withIpcClientLock(clientId, async () => {
+      const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
+      return await configManager.restoreConfig(clientId, expectedOrigin);
+    });
   });
 
   handleTrusted("blushhub:launch-tool", async (rawTarget) => {
@@ -717,6 +807,7 @@ async function startBlushHub() {
     gptTopup.openBuy({
       planId: typeof payload?.planId === "string" ? payload.planId : "",
       external: Boolean(payload?.external),
+      configRevision: typeof payload?.configRevision === "number" ? payload.configRevision : undefined,
     }),
   );
 
@@ -727,6 +818,7 @@ async function startBlushHub() {
       rawSessionJson: typeof payload?.rawSessionJson === "string" ? payload.rawSessionJson : "",
       external: Boolean(payload?.external),
       recordOrder: payload?.recordOrder !== false,
+      configRevision: typeof payload?.configRevision === "number" ? payload.configRevision : undefined,
     }),
   );
 
@@ -741,49 +833,66 @@ async function startBlushHub() {
   // Recharge & Redeem IPC
   handleTrusted("blushhub:recharge-info", () => recharge.getInfo());
   handleTrusted("blushhub:recharge-create-order", (payload) => recharge.createOrder(payload));
-  handleTrusted("blushhub:recharge-get-order", (orderId) => recharge.getOrder(orderId));
+  handleTrusted("blushhub:recharge-get-order", async (orderId) => {
+    const res = await recharge.getOrder(orderId);
+    if (res.ok && res.order?.status === "COMPLETED") {
+      paymentWindow.close(res.order.orderId);
+      const profileSync = await auth.refreshProfile();
+      return { ...res, profileSynced: Boolean(profileSync?.ok) };
+    }
+    return res;
+  });
   handleTrusted("blushhub:recharge-verify-order", async (outTradeNo) => {
     const res = await recharge.verifyOrder(outTradeNo);
     if (res.ok && res.order?.status === "COMPLETED") {
       paymentWindow.close(res.order.orderId);
-      void auth.refreshProfile();
+      const profileSync = await auth.refreshProfile();
+      return { ...res, profileSynced: Boolean(profileSync?.ok) };
     }
     return res;
   });
   handleTrusted("blushhub:recharge-cancel-order", async (orderId) => {
     paymentWindow.close(orderId);
     const res = await recharge.cancelOrder(orderId);
-    if (res.ok && res.alreadyPaid) void auth.refreshProfile();
+    if (res.ok && res.alreadyPaid) {
+      const profileSync = await auth.refreshProfile();
+      return { ...res, profileSynced: Boolean(profileSync?.ok) };
+    }
     return res;
   });
   handleTrusted("blushhub:recharge-list-orders", (params) => recharge.listOrders(params));
   handleTrusted("blushhub:recharge-open-window", (orderId) => paymentWindow.open(orderId));
   handleTrusted("blushhub:recharge-open-external", async (orderId) => {
     const url = recharge.getOrderPaymentUrl(orderId);
-    if (!url) return { ok: false, error: "该订单没有可在外部浏览器打开的支付链接。" };
+    if (!url) return { ok: false, error: "该订单没有通过安全校验的外部支付链接。" };
     await shell.openExternal(url);
     return { ok: true };
   });
   handleTrusted("blushhub:recharge-redeem", async (code) => {
     const res = await recharge.redeemCode(code);
-    if (res.ok) await auth.refreshProfile();
+    if (res.ok) {
+      const profileSync = await auth.refreshProfile();
+      return { ...res, profileSynced: Boolean(profileSync?.ok) };
+    }
     return res;
   });
   handleTrusted("blushhub:recharge-redeem-history", (params) => recharge.listRedeemHistory(params));
 
   // Settings IPC
   handleTrusted("blushhub:get-settings", () => ({
-    settings: settingsStore.getPublic(),
+    settings: settingsStore.getPublic(getActiveKeyScope()),
     meta: settingsMeta(),
   }));
   handleTrusted("blushhub:update-settings", async (patch) => {
-    const res = await settingsStore.update(patch);
+    const activeScope = getActiveKeyScope();
+    const res = await settingsStore.update(patch, { activeScope });
     if (!res.ok) return res;
     const requiresReauth = syncOriginIfSignedOut();
     return { ...res, meta: settingsMeta(), ...(requiresReauth ? { requiresReauth: true } : {}) };
   });
   handleTrusted("blushhub:reset-settings", async () => {
-    const res = await settingsStore.reset();
+    const res = await settingsStore.reset({ activeScope: getActiveKeyScope() });
+    if (!res.ok) return res;
     const requiresReauth = syncOriginIfSignedOut();
     return { ...res, meta: settingsMeta(), ...(requiresReauth ? { requiresReauth: true } : {}) };
   });
@@ -798,39 +907,62 @@ async function startBlushHub() {
   handleTrusted("blushhub:update-open-release", () => appUpdater.openReleasePage());
 
   app.on("second-instance", () => {
+    if (closing || window.isDestroyed()) return;
     if (window.isMinimized()) window.restore();
     window.focus();
   });
 
-  window.on("close", () => {
+  app.on("before-quit", () => {
     closing = true;
-    installer.cancelActiveInstall();
-    appUpdater.cancelDownload();
     paymentWindow.close();
     gptTopup.close();
+    webLoginWindow.close();
+    installer.cancelActiveInstall();
     auth.close();
+    void auth.drainLocalCleanup?.();
     void claudeDesktopProxy.close().catch(() => {});
   });
-  window.on("closed", () => app.quit());
 
-  void auth.restore();
+  app.on("window-all-closed", () => {
+    app.quit();
+  });
+
+  if (process.env.BLUSHHUB_SMOKE_TEST !== "1") {
+    void auth.restore();
+    setTimeout(() => {
+      if (!closing) void appUpdater.checkForUpdates().catch(() => {});
+    }, 3_500);
+  }
 }
 
 function logFatalStartup(message) {
   try {
-    const dir = app.getPath("userData");
-    mkdirSync(dir, { recursive: true });
-    appendFileSync(join(dir, "startup.log"), `[${new Date().toISOString()}] ${message}\n`, "utf8");
-  } catch {}
-  process.stderr.write(`${message}\n`);
+    const logDir = app.getPath("userData");
+    mkdirSync(logDir, { recursive: true });
+    appendFileSync(join(logDir, "blushhub-startup.log"), `[${new Date().toISOString()}] ${message}\n`, "utf8");
+  } catch {
+    // Ignore logging errors before userData is available.
+  }
 }
 
-if (app.requestSingleInstanceLock()) {
-  void app.whenReady().then(startBlushHub).catch((err) => {
-    logFatalStartup(`无法启动 BlushHub 桌面应用: ${err instanceof Error ? err.stack || err.message : String(err)}`);
+process.on("uncaughtException", (err) => {
+  logFatalStartup(`uncaughtException: ${err?.stack || err}`);
+});
+
+process.on("unhandledRejection", (reason) => {
+  logFatalStartup(`unhandledRejection: ${reason instanceof Error ? reason.stack : String(reason)}`);
+});
+
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.whenReady().then(startBlushHub).catch((err) => {
+    const msg = err instanceof Error ? err.stack || err.message : String(err);
+    logFatalStartup(`startBlushHub failed: ${msg}`);
+    process.stderr.write(`BlushHub 启动失败: ${msg}\n`);
+    try {
+      dialog.showErrorBox("BlushHub 启动失败", `${err instanceof Error ? err.message : String(err)}\n\n详细日志已写入应用数据目录 blushhub-startup.log`);
+    } catch {}
     app.exit(1);
   });
-} else {
-  logFatalStartup("检测到已有实例运行或无法创建单实例锁文件 (requestSingleInstanceLock=false)，当前进程退出。");
-  app.quit();
 }

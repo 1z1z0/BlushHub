@@ -59,7 +59,7 @@ export type RechargeOrderStatus = 'pending' | 'paid' | 'completed' | 'cancelled'
 /** RechargeOrderSummary captures one checkout order for verification or history display. */
 export type RechargeOrderSummary = {
   id: string // Numeric or string order ID for GET/cancel
-  outTradeNo: string // Merchant trade number for POST /orders/verify
+  outTradeNo?: string // Merchant trade number for POST /orders/verify (nullable when server omits it)
   orderType: 'balance' | 'subscription' // Order category
   title: string // Concise Chinese summary such as 余额充值 $20.00
   amount: number // Credited USD balance (balance orders) or listed plan price (subscriptions)
@@ -350,6 +350,12 @@ function PendingOrderCard({
   }, [order.id])
 
   useEffect(() => {
+    if (order.status !== 'pending') {
+      setShowQr(false)
+    }
+  }, [order.status])
+
+  useEffect(() => {
     if (!hasDeadline || order.status !== 'pending') return
     if (Date.now() >= deadline) {
       if (expiredNotified.current !== order.id) {
@@ -376,13 +382,18 @@ function PendingOrderCard({
   const payable = order.payAmount !== undefined
     ? formatPayable(order.payAmount, order.currency)
     : usdCompact.format(order.amount)
+  const qrModuleScale = qrSvg
+    ? (qrSvg.viewSize <= 49 ? 4 : qrSvg.viewSize <= 85 ? 3 : 2)
+    : 2
+  const qrDisplayPx = qrSvg ? qrSvg.viewSize * qrModuleScale : 192
+  const displayOrderNo = order.outTradeNo || order.id
 
-  return <div className={s.group} data-pending-order={order.outTradeNo}>
+  return <div className={s.group} data-pending-order={displayOrderNo}>
     <div className={r.stackRow}>
       <div className={r.inlineRow}>
         <div>
           <strong>{order.title}</strong>
-          <small>订单号 {order.outTradeNo} · {channelName} · 实付 {payable}</small>
+          <small>订单号 {displayOrderNo} · {channelName} · 实付 {payable}</small>
         </div>
         <span className={r.badge} data-tone={meta.tone}>
           <Clock3 size={12}/>
@@ -411,10 +422,17 @@ function PendingOrderCard({
           </Button>}
         </div>
       </div>
-      {showQr && (qrSvg || isDataImageQr) && <div className={r.qrWrap}>
+      {showQr && order.status === 'pending' && (qrSvg || isDataImageQr) && <div className={r.qrWrap}>
         <div className={r.qrBox}>
           {qrSvg ? (
-            <svg viewBox={`0 0 ${qrSvg.viewSize} ${qrSvg.viewSize}`} role="img" aria-label="支付二维码" shapeRendering="crispEdges">
+            <svg
+              width={qrDisplayPx}
+              height={qrDisplayPx}
+              viewBox={`0 0 ${qrSvg.viewSize} ${qrSvg.viewSize}`}
+              role="img"
+              aria-label="支付二维码"
+              shapeRendering="crispEdges"
+            >
               <rect x="0" y="0" width={qrSvg.viewSize} height={qrSvg.viewSize} fill="#ffffff"/>
               <path d={qrSvg.path} fill="#191b21"/>
             </svg>
@@ -424,8 +442,8 @@ function PendingOrderCard({
         </div>
         <div className={r.qrInfo}>
           <strong>使用 {channelName} 扫码支付</strong>
-          <small>实付 {payable} · 订单号 {order.outTradeNo}</small>
-          <small>二维码由本机直接生成，不访问外部图片服务。扫码完成后请点击「核验到账」或等待自动同步。</small>
+          <small>实付 {payable} · 订单号 {displayOrderNo}</small>
+          <small>二维码由本机按整数像素比例直接生成，不访问外部图片服务。扫码完成后请点击「核验到账」或等待自动同步。</small>
         </div>
       </div>}
     </div>

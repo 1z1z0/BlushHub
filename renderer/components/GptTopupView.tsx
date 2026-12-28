@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, TextField } from "@radix-ui/themes";
 import {
   CheckCircle2,
@@ -92,11 +92,21 @@ const PLAN_TYPE_LABELS: Record<ChatGptSessionInspection["planType"], string> = {
 };
 
 interface GptTopupViewProps {
+  accountKey: string;
   onShowToast: (toast: ToastInput) => void;
 }
 
-export function GptTopupView({ onShowToast }: GptTopupViewProps) {
+function safeHostOf(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return "";
+  }
+}
+
+export function GptTopupView({ accountKey, onShowToast }: GptTopupViewProps) {
   const [config, setConfig] = useState<GptTopupConfig>(FALLBACK_CONFIG);
+  const [configRevision, setConfigRevision] = useState<number>(1);
   const [orders, setOrders] = useState<GptTopupOrderRecord[]>([]);
   const [selectedPlanId, setSelectedPlanId] = useState<string>("plus_1m");
   const [loadingConfig, setLoadingConfig] = useState(false);
@@ -111,12 +121,16 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
   const [openingBuy, setOpeningBuy] = useState(false);
   const [startingRedeem, setStartingRedeem] = useState(false);
   const [verifyingOrderId, setVerifyingOrderId] = useState<string | null>(null);
+  const ownerRef = useRef(accountKey);
+  ownerRef.current = accountKey;
 
   const loadTopupState = useCallback(
-    async (refresh = false) => {
+    async (refresh = false, showToastFeedback = false) => {
+      const currentOwner = ownerRef.current;
       if (refresh) setLoadingConfig(true);
       try {
         const res = await window.blushHub.getGptTopupState({ refresh });
+        if (ownerRef.current !== currentOwner) return;
         if (res?.ok) {
           if (res.config) {
             setConfig(res.config);
@@ -124,23 +138,32 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
               res.config!.plans.some((p) => p.id === prev) ? prev : (res.config!.plans[0]?.id ?? "plus_1m"),
             );
           }
+          if (typeof res.configRevision === "number") {
+            setConfigRevision(res.configRevision);
+          }
           if (Array.isArray(res.orders)) {
             setOrders(res.orders);
           }
-          if (refresh) {
+          if (showToastFeedback) {
             onShowToast({ message: "代充套餐与通道配置已同步。", duration: 2_200 });
           }
         }
       } finally {
-        if (refresh) setLoadingConfig(false);
+        if (refresh && ownerRef.current === currentOwner) setLoadingConfig(false);
       }
     },
     [onShowToast],
   );
 
+  // Reset sensitive inputs & reload partitioned orders whenever the logged-in BlushHub account changes.
   useEffect(() => {
-    void loadTopupState(false);
-  }, [loadTopupState]);
+    setSessionInfo(null);
+    setSessionError("");
+    setManualSessionText("");
+    setCdkCode("");
+    setOrders([]);
+    void loadTopupState(true, false);
+  }, [accountKey, loadTopupState]);
 
   const activePlan = useMemo(
     () => config.plans.find((item) => item.id === selectedPlanId) ?? config.plans[0] ?? FALLBACK_CONFIG.plans[0],
@@ -192,9 +215,11 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
   }
 
   async function handleReadFromClipboard() {
+    const currentOwner = ownerRef.current;
     setInspectingSession(true);
     try {
       const res = await window.blushHub.inspectChatGptSession({ fromClipboard: true });
+      if (ownerRef.current !== currentOwner) return;
       if (!res?.ok || !res.session) {
         setSessionInfo(null);
         setSessionError(res?.error || "未能从剪贴板识别有效的 ChatGPT 会话 JSON。");
@@ -214,14 +239,16 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
         tone: "success",
       });
     } finally {
-      setInspectingSession(false);
+      if (ownerRef.current === currentOwner) setInspectingSession(false);
     }
   }
 
   async function handleParseManualText() {
+    const currentOwner = ownerRef.current;
     setInspectingSession(true);
     try {
       const res = await window.blushHub.inspectChatGptSession({ rawText: manualSessionText });
+      if (ownerRef.current !== currentOwner) return;
       if (!res?.ok || !res.session) {
         setSessionInfo(null);
         setSessionError(res?.error || "粘贴的 Session JSON 格式无效。");
@@ -241,7 +268,7 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
         tone: "success",
       });
     } finally {
-      setInspectingSession(false);
+      if (ownerRef.current === currentOwner) setInspectingSession(false);
     }
   }
 
@@ -291,14 +318,29 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
       const res = await window.blushHub.openGptTopupBuy({
         planId: activePlan.id,
         external,
+        configRevision,
       });
+      if (res?.staleConfig && res.config) {
+        setConfig(res.config);
+        if (typeof res.configRevision === "number") setConfigRevision(res.configRevision);
+        setSelectedPlanId((prev) =>
+          res.config!.plans.some((p) => p.id === prev) ? prev : (res.config!.plans[0]?.id ?? "plus_1m"),
+        );
+        onShowToast({
+          heading: "代充套餐配置已更新",
+          message: res.error || "价格或渠道链接已同步最新配置，请确认后再次点击购买。",
+          tone: "info",
+        });
+        return;
+      }
       if (!res?.ok) {
         onShowToast({ heading: "无法打开购卡页", message: res?.error || "请稍后重试。", tone: "error" });
         return;
       }
+      const host = safeHostOf(res.url || activePlan.buyUrl);
       onShowToast({
         heading: external ? "已在浏览器打开购卡页" : "已打开内置微信 / 支付宝购卡窗口",
-        message: "付款成功后复制自动发放的卡密（CDK），回到本页第 3 步填入即可一键激活开通。",
+        message: `目标站点：${host || "代充渠道"}。付款后复制自动发放的卡密（CDK），回到本页第 3 步填入即可。`,
       });
     } finally {
       setOpeningBuy(false);
@@ -307,6 +349,14 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
 
   async function handleStartActivation(external = false) {
     const cleanCdk = cdkCode.trim();
+    if (cleanCdk && cleanCdk.startsWith("{") && cleanCdk.includes("accessToken")) {
+      onShowToast({
+        heading: "卡密输入框不能填入 Session JSON",
+        message: "请在此处填入购买到的卡密兑换码（CDK），而非 ChatGPT 会话 JSON。",
+        tone: "error",
+      });
+      return;
+    }
     if (!cleanCdk && !sessionInfo) {
       onShowToast({
         heading: "请先识别待充账号或填入卡密",
@@ -326,11 +376,12 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
 
     setStartingRedeem(true);
     try {
-      // Pre-copy CDK first if available (Step 1 of activation portal asks for CDK!), else pre-copy Session JSON
+      // Only auto-copy CDK (never auto-copy raw ChatGPT Session JSON / accessToken into OS clipboard without explicit user click).
       if (cleanCdk) {
-        await window.blushHub.writeClipboardText(cleanCdk);
-      } else if (sessionInfo?.normalizedJson) {
-        await window.blushHub.writeClipboardText(sessionInfo.normalizedJson);
+        const copyRes = await window.blushHub.writeClipboardText(cleanCdk);
+        if (!copyRes?.ok) {
+          onShowToast({ message: copyRes?.error || "自动复制卡密失败，可手动复制后粘贴。", tone: "info" });
+        }
       }
 
       const res = await window.blushHub.startGptTopupRedeem({
@@ -339,7 +390,22 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
         rawSessionJson: sessionInfo?.normalizedJson || "",
         external,
         recordOrder: Boolean(cleanCdk || sessionInfo),
+        configRevision,
       });
+
+      if (res?.staleConfig && res.config) {
+        setConfig(res.config);
+        if (typeof res.configRevision === "number") setConfigRevision(res.configRevision);
+        setSelectedPlanId((prev) =>
+          res.config!.plans.some((p) => p.id === prev) ? prev : (res.config!.plans[0]?.id ?? "plus_1m"),
+        );
+        onShowToast({
+          heading: "代充套餐配置已更新",
+          message: res.error || "渠道配置刚刚更新，请确认目标站点与套餐后再重新启动。",
+          tone: "info",
+        });
+        return;
+      }
 
       if (!res?.ok) {
         onShowToast({ heading: "启动充值激活台未完成", message: res?.error || "请重试。", tone: "error" });
@@ -347,11 +413,12 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
       }
       if (Array.isArray(res.orders)) setOrders(res.orders);
 
+      const redeemHost = safeHostOf(res.url || activePlan.redeemUrl);
       onShowToast({
         heading: external ? "已在浏览器打开自动充值激活台" : "已唤起内置自动充值激活台",
         message: cleanCdk
-          ? "已自动帮您复制「卡密」到剪贴板：在窗口第 1 步按 Ctrl+V 验证卡密后，点下方「复制 Session 凭证」粘贴到第 2 步即可自动开通！"
-          : "在激活窗口依次粘贴您的卡密与 Session 凭证即可在 1~3 分钟内全自动完成升级。",
+          ? `已连接第三方激活台（${redeemHost}），并帮您复制卡密。请确认站点后按需手动点击下方「复制 Session 凭证」完成激活。`
+          : `已连接第三方激活台（${redeemHost}）。请确认目标站点后按需手动复制卡密与 Session 凭证完成升级。`,
         tone: "success",
         duration: 6_500,
       });
@@ -378,10 +445,17 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
         });
         return;
       }
-      // Wipe temporary session from renderer memory once verified upgraded!
-      setSessionInfo(null);
-      setManualSessionText("");
-      setCdkCode("");
+      // Wipe temporary session from renderer memory only if it matches the verified order's account.
+      const matchedOrder = orders.find((o) => o.id === orderId);
+      if (
+        !matchedOrder?.email ||
+        !sessionInfo?.email ||
+        matchedOrder.email.toLowerCase() === sessionInfo.email.toLowerCase()
+      ) {
+        setSessionInfo(null);
+        setManualSessionText("");
+        setCdkCode("");
+      }
       onShowToast({
         heading: `已核验到账（${(res.verifiedPlan || "PLUS").toUpperCase()} 生效中）`,
         message: "恭喜！您的 ChatGPT 官方订阅已激活生效，本机内存中的临时会话凭证已自动清除。",
@@ -397,11 +471,10 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
     if (res?.ok && Array.isArray(res.orders)) {
       setOrders(res.orders);
       if (action === "complete") {
-        setSessionInfo(null);
-        setManualSessionText("");
-        setCdkCode("");
-        onShowToast({ message: "已标记订单完成并清理本机临时会话凭证。", tone: "success" });
+        onShowToast({ message: "已手动标记该记录完成（未通过官方 Session 自动核验）。", tone: "success" });
       }
+    } else if (!res?.ok) {
+      onShowToast({ message: res?.error || "更新代充记录失败。", tone: "error" });
     }
   }
 
@@ -425,7 +498,7 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
             variant="soft"
             color="gray"
             disabled={loadingConfig}
-            onClick={() => void loadTopupState(true)}
+            onClick={() => void loadTopupState(true, true)}
           >
             <RefreshCw size={14} />
             刷新通道
@@ -537,7 +610,10 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
                 className={s.sessionTextarea}
                 placeholder='{"user":{"id":"user-...","email":"you@example.com"},"expires":"...","accessToken":"eyJ..."}'
                 value={manualSessionText}
-                onChange={(event) => setManualSessionText(event.target.value)}
+                onChange={(event) => {
+                  setManualSessionText(event.target.value);
+                  setSessionInfo(null);
+                }}
               />
               <div className={s.rowControls}>
                 <Button
@@ -717,7 +793,7 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
           <div className={s.groupRow}>
             <div className={s.rowCopy}>
               <span className={s.rowDesc}>
-                激活窗口快捷粘贴助手：在弹出的激活窗口第 1 步粘贴「卡密」，第 2 步粘贴「Session 凭证」，全程无需输入密码。
+                激活窗口快捷粘贴助手（目标第三方服务商：<strong>{safeHostOf(activePlan.redeemUrl) || config.providerName}</strong>）：仅在您主动点击下方按钮时才会将临时 Session 写入剪贴板，请确认服务商域名无误后再粘贴。
               </span>
             </div>
             <div className={s.rowControls}>
@@ -779,7 +855,9 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
           <h2 className={s.sectionHeading}>最近代充记录与到账核验</h2>
           <div className={s.group}>
             {orders.map((order) => {
-              const isCompleted = order.status === "completed";
+              const isVerifiedCompleted = order.status === "completed";
+              const isManualCompleted = order.status === "manual_completed";
+              const isDone = isVerifiedCompleted || isManualCompleted;
               const isVerifying = verifyingOrderId === order.id;
               return (
                 <div key={order.id} className={s.groupRow}>
@@ -789,9 +867,15 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
                       <span className={s.statusChip}>
                         <span
                           className={s.statusDot}
-                          data-tone={isCompleted ? "ok" : "warn"}
+                          data-tone={isDone ? "ok" : "warn"}
                         />
-                        <span>{isCompleted ? "已到账生效" : "充值激活中"}</span>
+                        <span>
+                          {isVerifiedCompleted
+                            ? "已核验到账生效"
+                            : isManualCompleted
+                              ? "已手动标记完成"
+                              : "充值激活中"}
+                        </span>
                       </span>
                       <span className={s.codeBadge}>{order.cdkMasked}</span>
                     </div>
@@ -802,7 +886,7 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
                     </span>
                   </div>
                   <div className={s.rowControls}>
-                    {!isCompleted && (
+                    {!isDone && (
                       <>
                         <Button
                           type="button"
@@ -827,6 +911,7 @@ export function GptTopupView({ onShowToast }: GptTopupViewProps) {
                       type="button"
                       variant="ghost"
                       color="gray"
+                      aria-label="删除此代充记录"
                       onClick={() => void handleOrderAction(order.id, "delete")}
                     >
                       <Trash2 size={13} />

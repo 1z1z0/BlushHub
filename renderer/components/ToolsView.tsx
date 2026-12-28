@@ -61,24 +61,29 @@ export interface InstallDrawerState {
   lines: string[];
 }
 
+export type ClientBusyAction = "importing" | "restoring";
+
 interface ToolsViewProps {
   user: UserProfile | null;
   catalog: CatalogData | null;
   catalogError: string;
   inspection: ToolsInspectionResult | null;
+  inspectionError: string;
   claudeDesktopProxy: ClaudeDesktopProxyStatus | null;
   refreshing: boolean;
   installingTarget: InstallerTarget | null;
   installDrawer: InstallDrawerState;
   drafts: ToolSelectionsMap;
+  busyClients: Partial<Record<ClientId, ClientBusyAction>>;
   onUpdateDraft: <K extends ClientId>(clientId: K, patch: Partial<ToolSelectionsMap[K]>) => void;
+  onImportClient: (payload: ImportToolConfigPayload, title: string) => Promise<void>;
+  onRestoreClient: (clientId: ClientId, title: string) => Promise<void>;
   onRefreshAll: () => void;
-  onRefreshToolsOnly: () => Promise<void>;
   onTriggerInstall: (target: InstallerTarget, title: string) => void;
   onInstallLocalFile: (target: InstallerTarget, title: string) => void;
   onCancelInstall: () => void;
   onHideInstallDrawer: () => void;
-  onToggleClaudeDesktopProxy: (action: "start" | "stop") => void;
+  onToggleClaudeDesktopProxy: (action: "start" | "stop") => Promise<void>;
   onGotoRecharge: (tab: "recharge" | "redeem") => void;
   onShowToast: (toast: ToastInput) => void;
 }
@@ -114,14 +119,17 @@ export function ToolsView({
   catalog,
   catalogError,
   inspection,
+  inspectionError,
   claudeDesktopProxy,
   refreshing,
   installingTarget,
   installDrawer,
   drafts,
+  busyClients,
   onUpdateDraft,
+  onImportClient,
+  onRestoreClient,
   onRefreshAll,
-  onRefreshToolsOnly,
   onTriggerInstall,
   onInstallLocalFile,
   onCancelInstall,
@@ -130,8 +138,6 @@ export function ToolsView({
   onGotoRecharge,
   onShowToast,
 }: ToolsViewProps) {
-  const [importingId, setImportingId] = useState<ClientId | null>(null);
-  const [restoringId, setRestoringId] = useState<ClientId | null>(null);
   const [togglingProxy, setTogglingProxy] = useState(false);
   const logPreRef = useRef<HTMLPreElement>(null);
 
@@ -141,78 +147,21 @@ export function ToolsView({
   }, [installDrawer.lines]);
 
   const subsCount = Array.isArray(user?.activeSubscriptions) ? user.activeSubscriptions.length : 0;
-  let catalogSummary = "正在同步可用模型分组…";
+  const safeCatalogError = typeof catalogError === "string" ? catalogError : "";
+  let catalogSummary = refreshing ? "正在同步可用模型分组…" : "暂未获取到模型分组";
   if (catalog?.groups?.length) {
     const totalModels = new Set(catalog.groups.flatMap((g) => g.models.map((m) => m.id))).size;
-    catalogSummary = `已同步 ${catalog.groups.length} 个可用模型分组 · 共 ${totalModels} 款模型可供一键导入`;
-  } else if (catalogError) {
-    catalogSummary = catalogError;
+    catalogSummary = safeCatalogError
+      ? `上次刷新失败（${safeCatalogError}），当前显示缓存的 ${catalog.groups.length} 个分组 · ${totalModels} 款模型`
+      : `已同步 ${catalog.groups.length} 个可用模型分组 · 共 ${totalModels} 款模型可供一键导入`;
+  } else if (safeCatalogError) {
+    catalogSummary = safeCatalogError;
   }
 
   async function handleLaunch(target: InstallerTarget) {
     const res = await window.blushHub.launchTool(target);
     if (!res?.ok) {
       onShowToast({ message: res?.error || "打开客户端失败。", tone: "error" });
-    }
-  }
-
-  async function handleRestore(clientId: ClientId, title: string) {
-    setRestoringId(clientId);
-    try {
-      const res = await window.blushHub.restoreToolConfig(clientId);
-      if (!res?.ok) {
-        onShowToast({
-          heading: "还原失败",
-          message: res?.error || "无法恢复配置。",
-          tone: "error",
-        });
-        return;
-      }
-      await onRefreshToolsOnly();
-      const message =
-        clientId === "claude-desktop"
-          ? "已将 Claude 桌面端切回官方 1p 模式并清理代理凭据，重启桌面端后生效。"
-          : clientId === "antigravity"
-            ? "已清除 Antigravity 原生网关配置并切回官方 Google 登录，重启桌面端后生效。"
-            : `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`;
-      onShowToast({
-        heading: `已还原 ${title} 配置`,
-        message,
-        tone: "success",
-      });
-    } finally {
-      setRestoringId(null);
-    }
-  }
-
-  async function handleImport(payload: ImportToolConfigPayload, title: string) {
-    setImportingId(payload.clientId);
-    try {
-      const res = await window.blushHub.importToolConfig(payload);
-      if (!res?.ok) {
-        onShowToast({
-          heading: "配置导入未完成",
-          message: res?.error || "请检查网络或分组权限。",
-          tone: "error",
-        });
-        return;
-      }
-      await onRefreshToolsOnly();
-      const keyHint =
-        res.keyMode === "dedicated_key"
-          ? `已签发/复用专属持久密钥（${res.keyName}）`
-          : res.keyMode === "custom_key"
-            ? "已使用自定义持久 API Key"
-            : "已自动适配桌面复合密钥与分组头路由";
-      const extraHint = res.restartHint || `重启或新建终端即可直接使用 ${payload.modelId}。`;
-      onShowToast({
-        heading: `${title} 配置导入成功`,
-        message: `${keyHint}。${extraHint}`,
-        tone: "success",
-        duration: 5_500,
-      });
-    } finally {
-      setImportingId(null);
     }
   }
 
@@ -311,9 +260,11 @@ export function ToolsView({
               ? "离线安装"
               : "一键下载";
 
-        const installTone = !toolData ? undefined : toolData.installed ? "ok" : "warn";
+        const installTone = !toolData ? (inspectionError ? "warn" : undefined) : toolData.installed ? "ok" : "warn";
         const installLabel = !toolData
-          ? "正在检测…"
+          ? inspectionError
+            ? "检测失败，请点击刷新重试"
+            : "正在检测…"
           : toolData.installed
             ? `桌面版已安装${toolData.version ? ` v${toolData.version}` : ""}`
             : "未检测到桌面客户端";
@@ -1305,24 +1256,24 @@ export function ToolsView({
                     type="button"
                     variant="soft"
                     color="gray"
-                    disabled={restoringId === clientId}
-                    onClick={() => void handleRestore(clientId, spec.title)}
+                    disabled={Boolean(busyClients[clientId])}
+                    onClick={() => void onRestoreClient(clientId, spec.title)}
                   >
                     <RotateCcw size={14} />
-                    {restoringId === clientId ? "正在还原…" : spec.restoreLabel}
+                    {busyClients[clientId] === "restoring" ? "正在还原…" : spec.restoreLabel}
                   </Button>
                 )}
 
                 <Button
                   type="button"
-                  disabled={!canSubmit || importingId === clientId}
+                  disabled={!canSubmit || Boolean(busyClients[clientId])}
                   onClick={() => {
                     const payload = buildPayload();
-                    if (payload) void handleImport(payload, spec.title);
+                    if (payload) void onImportClient(payload, spec.title);
                   }}
                 >
                   <Sparkles size={14} />
-                  {importingId === clientId
+                  {busyClients[clientId] === "importing"
                     ? "正在写入配置…"
                     : cfg?.configured
                       ? "更新导入配置"

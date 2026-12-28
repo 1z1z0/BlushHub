@@ -2,22 +2,17 @@
 /**
  * tools/sync-installers.mjs fetches the latest official desktop client metadata
  * (version, official download URL, and official SHA-256) via `winget show`,
- * optionally downloads and verifies the installer binaries into `./installers/`,
- * scans any locally staged `OpenAI.Codex*.msix` package, and outputs a
- * ready-to-publish `installers.json` manifest.
- *
- * Usage examples:
- *   1. Generate manifest for domestic OSS / COS (without downloading binaries):
- *      npm run sync:installers -- --base-url https://your-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub
- *
- *   2. Download & verify official installers locally (for uploading to OSS or making an offline bundle):
- *      npm run sync:installers -- --download --base-url https://your-bucket.oss-cn-hangzhou.aliyuncs.com/blushhub
+ * optionally downloads and verifies the installer binaries into `./installers/`
+ * via atomic temporary files (never leaving partial `.msix`/`.exe` files), and
+ * outputs a ready-to-publish `installers.json` manifest.
  */
-import { createHash } from "node:crypto";
-import { createWriteStream } from "node:fs";
-import { mkdir, readdir, writeFile } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { createReadStream, createWriteStream } from "node:fs";
+import { mkdir, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { fileExists } from "../desktop/app-file.mjs";
 import {
@@ -27,6 +22,7 @@ import {
 } from "../desktop/tool-installer.mjs";
 
 const PROJECT_ROOT = fileURLToPath(new URL("..", import.meta.url));
+const DOWNLOAD_IDLE_TIMEOUT_MS = 45_000;
 
 function parseArgs(argv) {
   const opts = {
@@ -51,7 +47,6 @@ function parseArgs(argv) {
 }
 
 async function computeFileSha256(filePath) {
-  const { createReadStream } = await import("node:fs");
   const hash = createHash("sha256");
   await new Promise((res, rej) => {
     const rs = createReadStream(filePath);
@@ -64,50 +59,80 @@ async function computeFileSha256(filePath) {
 
 async function downloadAndVerify(url, destPath, expectedSha256) {
   if (await fileExists(destPath)) {
-    const check = await verifyFileSha256(destPath, expectedSha256);
-    if (check.ok) {
-      console.log(`  [已缓存且 SHA-256 校验通过] ${basename(destPath)}`);
-      return;
+    if (expectedSha256) {
+      const check = await verifyFileSha256(destPath, expectedSha256);
+      if (check.ok) {
+        console.log(`  [已缓存且 SHA-256 校验通过] ${basename(destPath)}`);
+        return;
+      }
+      await rm(destPath, { force: true }).catch(() => {});
     }
   }
 
   console.log(`  [开始下载] ${url}`);
-  const res = await fetch(url, { redirect: "follow" });
-  if (!res.ok || !res.body) {
-    throw new Error(`HTTP ${res.status} when downloading ${url}`);
-  }
-  const total = Number(res.headers.get("content-length")) || 0;
-  const hash = createHash("sha256");
-  const ws = createWriteStream(destPath);
-  const reader = res.body.getReader();
-  let received = 0;
-  let lastPrint = 0;
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (!value?.byteLength) continue;
-    const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-    hash.update(buf);
-    received += buf.byteLength;
-    if (!ws.write(buf)) {
-      await new Promise((r) => ws.once("drain", r));
+  const ctrl = new AbortController();
+  let idleTimer = null;
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => ctrl.abort(), DOWNLOAD_IDLE_TIMEOUT_MS);
+    idleTimer.unref?.();
+  };
+  const clearIdle = () => {
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = null;
     }
-    const now = Date.now();
-    if (now - lastPrint >= 500) {
-      lastPrint = now;
-      const pct = total > 0 ? `${Math.round((received / total) * 100)}%` : `${(received / 1048576).toFixed(1)} MB`;
-      process.stdout.write(`\r  进度: ${pct} (${(received / 1048576).toFixed(1)} MB)   `);
-    }
-  }
-  await new Promise((r, rej) => ws.end((err) => (err ? rej(err) : r())));
-  process.stdout.write("\n");
+  };
 
-  const actual = hash.digest("hex").toLowerCase();
-  if (expectedSha256 && actual !== expectedSha256.toLowerCase()) {
-    throw new Error(`SHA-256 mismatch for ${basename(destPath)}: expected ${expectedSha256}, got ${actual}`);
+  // Write to a non-discoverable sibling temporary suffix so interrupted downloads can never be scanned or published.
+  const tmpPath = `${destPath}.downloading-${process.pid}-${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    resetIdle();
+    const res = await fetch(url, { redirect: "follow", signal: ctrl.signal });
+    resetIdle();
+    if (!res.ok || !res.body) {
+      throw new Error(`HTTP ${res.status} when downloading ${url}`);
+    }
+    const total = Number(res.headers.get("content-length")) || 0;
+    const hash = createHash("sha256");
+    let received = 0;
+    let lastPrint = 0;
+
+    const inspector = new Transform({
+      transform(chunk, _encoding, callback) {
+        resetIdle();
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        hash.update(buf);
+        received += buf.byteLength;
+        const now = Date.now();
+        if (now - lastPrint >= 500) {
+          lastPrint = now;
+          const pct = total > 0 ? `${Math.round((received / total) * 100)}%` : `${(received / 1048576).toFixed(1)} MB`;
+          process.stdout.write(`\r  进度: ${pct} (${(received / 1048576).toFixed(1)} MB)   `);
+        }
+        callback(null, buf);
+      },
+    });
+
+    const ws = createWriteStream(tmpPath, { flags: "wx" });
+    await pipeline(Readable.fromWeb(res.body), inspector, ws, { signal: ctrl.signal });
+    clearIdle();
+    process.stdout.write("\n");
+
+    if (total > 0 && received !== total) {
+      throw new Error(`Incomplete download for ${basename(destPath)}: expected ${total} bytes, got ${received}`);
+    }
+    const actual = hash.digest("hex").toLowerCase();
+    if (expectedSha256 && actual !== expectedSha256.toLowerCase()) {
+      throw new Error(`SHA-256 mismatch for ${basename(destPath)}: expected ${expectedSha256}, got ${actual}`);
+    }
+    await rename(tmpPath, destPath);
+    console.log(`  [下载完成并校验通过] ${basename(destPath)} (SHA-256: ${actual})`);
+  } catch (err) {
+    clearIdle();
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
   }
-  console.log(`  [下载完成并校验通过] ${basename(destPath)} (SHA-256: ${actual})`);
 }
 
 async function main() {
@@ -154,12 +179,10 @@ async function main() {
     };
   }
 
-  // Also scan outDir for any locally downloaded OpenAI.Codex `.msix` / `.msixbundle` / `.exe`,
-  // or probe OpenAI's official direct MSIX endpoint if not cached locally.
   const CODEX_OFFICIAL_MSIX_URL = "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix";
   let codexRemoteVersion = "";
   try {
-    const head = await fetch(CODEX_OFFICIAL_MSIX_URL, { method: "HEAD" });
+    const head = await fetch(CODEX_OFFICIAL_MSIX_URL, { method: "HEAD", signal: AbortSignal.timeout(10_000) });
     if (head.ok) {
       codexRemoteVersion = (head.headers.get("x-ms-meta-package_version") || "").trim();
     }
@@ -168,9 +191,7 @@ async function main() {
   if (opts.download) {
     const codexVerTag = (codexRemoteVersion || "latest").replace(/[^0-9a-zA-Z._-]/g, "_");
     const codexDest = join(opts.outDir, `OpenAI.Codex-${codexVerTag}-x64.msix`);
-    if (!(await fileExists(codexDest))) {
-      await downloadAndVerify(CODEX_OFFICIAL_MSIX_URL, codexDest, null);
-    }
+    await downloadAndVerify(CODEX_OFFICIAL_MSIX_URL, codexDest, null);
   }
 
   const files = await readdir(opts.outDir);
@@ -216,9 +237,6 @@ async function main() {
   await writeFile(builtinManifestPath, manifestJson, "utf8");
   console.log(`\n清单已生成: ${manifestPath}`);
   console.log(`内置兜底清单已同步: ${builtinManifestPath}`);
-  if (!opts.baseUrl) {
-    console.log("提示: 部署国内 OSS/COS 时请附加 `--base-url https://你的国内OSS域名/目录`，并将生成的 installers.json 放到服务器 `/opt/sub2api/web/installers.json`。");
-  }
 }
 
 main().catch((err) => {

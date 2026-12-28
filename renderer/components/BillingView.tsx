@@ -63,6 +63,29 @@ function statusRank(status: RechargeOrderStatus): number {
   }
 }
 
+/**
+ * mergeRawOrderSparse merges sparse status poll payloads onto an existing raw
+ * order without clobbering known metadata (amount, orderType, planName, tradeNo).
+ */
+function mergeRawOrderSparse(
+  previous: RechargeOrderRaw | undefined,
+  incoming: RechargeOrderRaw,
+): RechargeOrderRaw {
+  if (!previous || previous.orderId !== incoming.orderId) return incoming;
+  const merged: RechargeOrderRaw = { ...previous };
+  for (const [key, val] of Object.entries(incoming)) {
+    if (val !== undefined) {
+      (merged as unknown as Record<string, unknown>)[key] = val;
+    }
+  }
+  const prevRank = statusRank(normalizeOrderStatus(previous.status));
+  const nextRank = statusRank(normalizeOrderStatus(incoming.status));
+  if (prevRank > nextRank) {
+    merged.status = previous.status;
+  }
+  return merged;
+}
+
 function mergeOrderMonotonic(
   previous: RechargeOrderSummary | undefined,
   incoming: RechargeOrderSummary,
@@ -71,6 +94,7 @@ function mergeOrderMonotonic(
   const keepPreviousStatus = statusRank(previous.status) > statusRank(incoming.status);
   return {
     ...incoming,
+    outTradeNo: incoming.outTradeNo ?? previous.outTradeNo,
     status: keepPreviousStatus ? previous.status : incoming.status,
     qrCode: incoming.qrCode ?? previous.qrCode,
     hasPaymentWindow: incoming.hasPaymentWindow || previous.hasPaymentWindow,
@@ -154,7 +178,8 @@ function projectOrder(raw: RechargeOrderRaw, methodLabels: ReadonlyMap<string, s
   const paymentType = raw.paymentType || "unknown";
   return {
     id: raw.orderId,
-    outTradeNo: raw.outTradeNo || raw.orderId,
+    // Keep missing outTradeNo undefined so verification correctly falls back to GET /orders/:id.
+    outTradeNo: typeof raw.outTradeNo === "string" && raw.outTradeNo.trim() ? raw.outTradeNo.trim() : undefined,
     orderType,
     title,
     amount,
@@ -236,8 +261,20 @@ export function BillingView({
   const [ordersLoading, setOrdersLoading] = useState(false);
 
   const ownerRef = useRef(accountKey);
+  const activeOrderIdRef = useRef<string | undefined>(undefined);
+  const [selectionGen, setSelectionGen] = useState(0);
+  const selectionGenRef = useRef(0);
+  selectionGenRef.current = selectionGen;
+  const bumpSelectionGen = useCallback(() => {
+    selectionGenRef.current += 1;
+    setSelectionGen(selectionGenRef.current);
+  }, []);
+  const pendingOrderRawRef = useRef<RechargeOrderRaw | undefined>(undefined);
+  pendingOrderRawRef.current = pendingOrderRaw;
+
   const idempotencyRef = useRef<{ signature: string; key: string } | null>(null);
   const pollTimerRef = useRef<number | undefined>(undefined);
+  const pollingOrderIdRef = useRef<string | undefined>(undefined);
   const pollTicksRef = useRef(0);
   const ordersPageRef = useRef(ordersPage);
   ordersPageRef.current = ordersPage;
@@ -292,38 +329,43 @@ export function BillingView({
     });
   }, [user]);
 
-  const stopPolling = useCallback(() => {
+  const stopPolling = useCallback((onlyOrderId?: string) => {
+    if (onlyOrderId && pollingOrderIdRef.current && pollingOrderIdRef.current !== onlyOrderId) {
+      return;
+    }
     if (pollTimerRef.current !== undefined) {
-      window.clearInterval(pollTimerRef.current);
+      window.clearTimeout(pollTimerRef.current);
       pollTimerRef.current = undefined;
     }
+    pollingOrderIdRef.current = undefined;
     pollTicksRef.current = 0;
   }, []);
 
-  const loadCatalog = useCallback(async () => {
+  const loadCatalog = useCallback(async (): Promise<boolean> => {
     const currentOwner = ownerRef.current;
     setCatalogLoading(true);
     setCatalogError(undefined);
     try {
       const res = await window.blushHub.getRechargeInfo();
-      if (ownerRef.current !== currentOwner) return;
+      if (ownerRef.current !== currentOwner) return false;
       if (!res?.ok) {
-        setCatalogError(res?.error || "无法加载充值配置，请稍后重试。");
-        return;
+        setCatalogError(typeof res?.error === "string" ? res.error : "无法加载充值配置，请稍后重试。");
+        return false;
       }
       setSupported(Boolean(res.supported));
       setCatalogRaw(res.info ?? null);
+      return true;
     } finally {
       if (ownerRef.current === currentOwner) setCatalogLoading(false);
     }
   }, []);
 
-  const loadOrders = useCallback(async (page: number) => {
+  const loadOrders = useCallback(async (page: number): Promise<boolean> => {
     const currentOwner = ownerRef.current;
     setOrdersLoading(true);
     try {
       const res = await window.blushHub.listRechargeOrders({ page, pageSize: HISTORY_PAGE_SIZE });
-      if (ownerRef.current !== currentOwner) return;
+      if (ownerRef.current !== currentOwner) return false;
       if (res?.ok) {
         const items = res.items ?? [];
         setOrdersRaw(items);
@@ -331,21 +373,25 @@ export function BillingView({
         const total = res.total ?? items.length;
         const pageSize = res.pageSize && res.pageSize > 0 ? res.pageSize : HISTORY_PAGE_SIZE;
         setOrdersTotalPages(Math.max(1, Math.ceil(total / pageSize)));
+        return true;
       }
+      return false;
     } finally {
       if (ownerRef.current === currentOwner) setOrdersLoading(false);
     }
   }, []);
 
-  const loadRedeemHistory = useCallback(async () => {
+  const loadRedeemHistory = useCallback(async (): Promise<boolean> => {
     const currentOwner = ownerRef.current;
     setRedeemHistoryLoading(true);
     try {
       const res = await window.blushHub.listRedeemHistory({ page: 1, pageSize: HISTORY_PAGE_SIZE });
-      if (ownerRef.current !== currentOwner) return;
+      if (ownerRef.current !== currentOwner) return false;
       if (res?.ok) {
         setRedeemHistory((res.items ?? []).map(projectRedeemRecord));
+        return true;
       }
+      return false;
     } finally {
       if (ownerRef.current === currentOwner) setRedeemHistoryLoading(false);
     }
@@ -354,6 +400,8 @@ export function BillingView({
   // Reset and load strictly on mount or account switch.
   useEffect(() => {
     ownerRef.current = accountKey;
+    bumpSelectionGen();
+    activeOrderIdRef.current = undefined;
     stopPolling();
     idempotencyRef.current = null;
     setPendingOrderRaw(undefined);
@@ -365,35 +413,92 @@ export function BillingView({
     setOrdersRaw([]);
     setRedeemHistory([]);
     void Promise.all([loadCatalog(), loadOrders(1), loadRedeemHistory()]);
-    return stopPolling;
+    return () => stopPolling();
   }, [accountKey, loadCatalog, loadOrders, loadRedeemHistory, stopPolling]);
 
-  const applyUpdatedOrder = useCallback(
-    (incomingRaw: RechargeOrderRaw, showCompletionToast = false) => {
-      const incoming = projectOrder(incomingRaw, methodLabelsRef.current);
-      setPendingOrderRaw(incomingRaw);
-      setPendingOrder((prev) => mergeOrderMonotonic(prev, incoming));
-      setOrdersRaw((prev) =>
-        prev.map((row) => (row.orderId === incomingRaw.orderId ? { ...row, ...incomingRaw } : row)),
-      );
-
-      if (incoming.status === "completed") {
-        stopPolling();
-        setOrderNotice({ tone: "ok", text: "支付已确认，账户余额与订阅已自动更新。" });
-        void window.blushHub.refreshProfile();
-        void loadOrders(1);
-        if (showCompletionToast) {
-          onShowToast({ heading: "充值到账", message: `${incoming.title} 已完成入账。`, tone: "success" });
-        }
-      } else if (incoming.status === "cancelled" || incoming.status === "expired" || incoming.status === "failed") {
-        stopPolling();
-        void loadOrders(ordersPageRef.current);
+  const handleOrderCompleted = useCallback(
+    async (
+      completedSummary: RechargeOrderSummary,
+      { showCompletionToast, profileAlreadySynced }: { showCompletionToast: boolean; profileAlreadySynced?: boolean },
+    ) => {
+      const currentOwner = ownerRef.current;
+      stopPolling(completedSummary.id);
+      let synced = Boolean(profileAlreadySynced);
+      if (!synced) {
+        const prof = await window.blushHub.refreshProfile();
+        synced = Boolean(prof?.ok);
+      }
+      if (ownerRef.current !== currentOwner) return;
+      if (activeOrderIdRef.current === completedSummary.id) {
+        setOrderNotice({
+          tone: "ok",
+          text: synced
+            ? "支付已确认，账户余额与订阅已自动更新。"
+            : "支付已确认到账，但同步最新余额失败，请稍后点击「刷新」查看最新余额。",
+        });
+      }
+      void loadOrders(1);
+      if (showCompletionToast) {
+        onShowToast({
+          heading: "充值到账",
+          message: synced
+            ? `${completedSummary.title} 已完成入账。`
+            : `${completedSummary.title} 已确认支付，请点击刷新以更新余额显示。`,
+          tone: "success",
+        });
       }
     },
     [loadOrders, onShowToast, stopPolling],
   );
 
-  // Bounded 3-second polling while active pendingOrder is pending or paid
+  const applyUpdatedOrder = useCallback(
+    (
+      incomingRaw: RechargeOrderRaw,
+      {
+        showCompletionToast = false,
+        expectedOrderId,
+        expectedGen,
+        profileAlreadySynced,
+      }: {
+        showCompletionToast?: boolean;
+        expectedOrderId?: string;
+        expectedGen?: number;
+        profileAlreadySynced?: boolean;
+      } = {},
+    ) => {
+      // Always update matching history row with sparse-preserving merge.
+      setOrdersRaw((prev) =>
+        prev.map((row) => (row.orderId === incomingRaw.orderId ? mergeRawOrderSparse(row, incomingRaw) : row)),
+      );
+
+      // Guard active order card against stale polls/verifications from a previously selected order!
+      const matchesActiveOrder = activeOrderIdRef.current === incomingRaw.orderId;
+      const matchesExpected = !expectedOrderId || expectedOrderId === incomingRaw.orderId;
+      const matchesGen = expectedGen === undefined || expectedGen === selectionGenRef.current;
+      if (!matchesActiveOrder || !matchesExpected || !matchesGen) {
+        return;
+      }
+
+      const mergedRaw = mergeRawOrderSparse(pendingOrderRawRef.current, incomingRaw);
+      const mergedSummary = projectOrder(mergedRaw, methodLabelsRef.current);
+      setPendingOrderRaw(mergedRaw);
+      setPendingOrder((prev) => mergeOrderMonotonic(prev, mergedSummary));
+
+      if (mergedSummary.status === "completed") {
+        void handleOrderCompleted(mergedSummary, { showCompletionToast, profileAlreadySynced });
+      } else if (
+        mergedSummary.status === "cancelled" ||
+        mergedSummary.status === "expired" ||
+        mergedSummary.status === "failed"
+      ) {
+        stopPolling(mergedSummary.id);
+        void loadOrders(ordersPageRef.current);
+      }
+    },
+    [handleOrderCompleted, loadOrders, stopPolling],
+  );
+
+  // Serialized, bounded 3-second polling bound to exact (owner, orderId, selectionGeneration).
   useEffect(() => {
     stopPolling();
     if (!pendingOrder || (pendingOrder.status !== "pending" && pendingOrder.status !== "paid")) {
@@ -401,29 +506,58 @@ export function BillingView({
     }
     const targetOrderId = pendingOrder.id;
     const currentOwner = ownerRef.current;
+    const currentGen = selectionGenRef.current;
+    pollingOrderIdRef.current = targetOrderId;
+    pollTicksRef.current = 0;
+    let cancelled = false;
 
-    pollTimerRef.current = window.setInterval(() => {
-      if (ownerRef.current !== currentOwner) {
-        stopPolling();
-        return;
-      }
-      pollTicksRef.current += 1;
-      if (pollTicksRef.current > MAX_ORDER_POLL_TICKS) {
-        stopPolling();
-        setOrderNotice({
-          tone: "info",
-          text: "自动查询已暂停，如已完成付款请点击「我已支付，立即核验」。",
-        });
-        return;
-      }
-      void window.blushHub.getRechargeOrder(targetOrderId).then((res) => {
-        if (ownerRef.current !== currentOwner || !res?.ok || !res.order) return;
-        applyUpdatedOrder(res.order, true);
-      });
-    }, ORDER_POLL_INTERVAL_MS);
+    const scheduleNext = () => {
+      if (cancelled || ownerRef.current !== currentOwner || selectionGenRef.current !== currentGen) return;
+      pollTimerRef.current = window.setTimeout(async () => {
+        if (cancelled || ownerRef.current !== currentOwner || selectionGenRef.current !== currentGen) {
+          stopPolling(targetOrderId);
+          return;
+        }
+        pollTicksRef.current += 1;
+        if (pollTicksRef.current > MAX_ORDER_POLL_TICKS) {
+          stopPolling(targetOrderId);
+          if (activeOrderIdRef.current === targetOrderId) {
+            setOrderNotice({
+              tone: "info",
+              text: "自动查询已暂停，如已完成付款请点击「核验到账」。",
+            });
+          }
+          return;
+        }
+        let res;
+        try {
+          res = await window.blushHub.getRechargeOrder(targetOrderId);
+        } catch {
+          res = null;
+        }
+        if (cancelled || ownerRef.current !== currentOwner || selectionGenRef.current !== currentGen) return;
+        if (res?.ok && res.order) {
+          applyUpdatedOrder(res.order, {
+            showCompletionToast: true,
+            expectedOrderId: targetOrderId,
+            expectedGen: currentGen,
+            profileAlreadySynced: "profileSynced" in res ? Boolean(res.profileSynced) : false,
+          });
+          const nextStatus = normalizeOrderStatus(res.order.status);
+          if (nextStatus !== "pending" && nextStatus !== "paid") {
+            return;
+          }
+        }
+        scheduleNext();
+      }, ORDER_POLL_INTERVAL_MS);
+    };
 
-    return stopPolling;
-  }, [applyUpdatedOrder, pendingOrder?.id, pendingOrder?.status, stopPolling]);
+    scheduleNext();
+    return () => {
+      cancelled = true;
+      stopPolling(targetOrderId);
+    };
+  }, [applyUpdatedOrder, pendingOrder?.id, pendingOrder?.status, selectionGen, stopPolling]);
 
   function nextIdempotencyKey(signature: string): string {
     if (idempotencyRef.current?.signature === signature) {
@@ -442,13 +576,24 @@ export function BillingView({
   const handleRefreshAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      await Promise.all([
+      const [profileRes, catalogOk, ordersOk, redeemOk] = await Promise.all([
         window.blushHub.refreshProfile(),
         loadCatalog(),
         loadOrders(ordersPageRef.current),
         loadRedeemHistory(),
       ]);
-      onShowToast({ message: "已刷新账户余额与充值信息。", duration: 2400 });
+      const profileOk = Boolean(profileRes?.ok);
+      if (profileOk && catalogOk && ordersOk && redeemOk) {
+        onShowToast({ message: "已刷新账户余额与充值信息。", duration: 2400 });
+      } else if (!profileOk) {
+        onShowToast({
+          heading: "余额同步未完成",
+          message: profileRes?.syncError || "网络异常，当前显示的可能为旧余额，请稍后重试。",
+          tone: "error",
+        });
+      } else {
+        onShowToast({ message: "部分充值数据刷新未完成，请检查网络连接。", tone: "info" });
+      }
     } finally {
       setRefreshing(false);
     }
@@ -478,22 +623,38 @@ export function BillingView({
         if (ownerRef.current !== currentOwner) return;
         if (!res?.ok || !res.order) {
           setOrderNotice({ tone: "danger", text: res?.error || "下单未完成，请检查金额或稍后重试。" });
+          if (res?.code === "PAYMENT_CREATE_UNCONFIRMED") {
+            void loadOrders(1);
+          }
           return;
         }
         idempotencyRef.current = null;
+        bumpSelectionGen();
+        activeOrderIdRef.current = res.order.orderId;
         const created = projectOrder(res.order, methodLabelsRef.current);
         setPendingOrderRaw(res.order);
         setPendingOrder(created);
+        if (created.status === "completed") {
+          void handleOrderCompleted(created, { showCompletionToast: true });
+          return;
+        }
         setOrderNotice({ tone: "info", text: "订单已创建，每 3 秒自动同步入账状态。" });
         void loadOrders(1);
         if (created.status === "pending" && !created.qrCode && created.hasPaymentWindow) {
-          void window.blushHub.openPaymentWindow(created.id);
+          void window.blushHub.openPaymentWindow(created.id).then((winRes) => {
+            if (!winRes?.ok && ownerRef.current === currentOwner) {
+              setOrderNotice({
+                tone: "info",
+                text: "订单已创建，请点击「打开独立支付窗」完成付款。",
+              });
+            }
+          });
         }
       } finally {
         if (ownerRef.current === currentOwner) setCreatingOrder(false);
       }
     },
-    [loadOrders],
+    [handleOrderCompleted, loadOrders],
   );
 
   const handleCreateBalanceOrder = useCallback(
@@ -513,6 +674,7 @@ export function BillingView({
   const handleVerifyOrder = useCallback(
     async (order: RechargeOrderSummary) => {
       const currentOwner = ownerRef.current;
+      const currentGen = selectionGenRef.current;
       setVerifyingOrder(true);
       try {
         const res = order.outTradeNo
@@ -520,18 +682,35 @@ export function BillingView({
           : await window.blushHub.getRechargeOrder(order.id);
         if (ownerRef.current !== currentOwner) return;
         if (!res?.ok || !res.order) {
-          setOrderNotice({ tone: "danger", text: res?.error || "暂时无法确认订单状态，请稍后重试。" });
+          if (activeOrderIdRef.current === order.id) {
+            setOrderNotice({ tone: "danger", text: res?.error || "暂时无法确认订单状态，请稍后重试。" });
+          } else {
+            onShowToast({ message: res?.error || "暂时无法确认历史订单状态，请稍后重试。", tone: "error" });
+          }
           return;
         }
-        applyUpdatedOrder(res.order, true);
-        if (normalizeOrderStatus(res.order.status) === "pending") {
+        const profileAlreadySynced = "profileSynced" in res ? Boolean(res.profileSynced) : false;
+        const isActive = activeOrderIdRef.current === order.id && selectionGenRef.current === currentGen;
+        applyUpdatedOrder(res.order, {
+          showCompletionToast: true,
+          expectedOrderId: order.id,
+          expectedGen: currentGen,
+          profileAlreadySynced,
+        });
+        const verifiedStatus = normalizeOrderStatus(res.order.status);
+        if (!isActive && verifiedStatus === "completed") {
+          const summary = projectOrder(res.order, methodLabelsRef.current);
+          void handleOrderCompleted(summary, { showCompletionToast: true, profileAlreadySynced });
+        } else if (isActive && verifiedStatus === "pending") {
           setOrderNotice({ tone: "info", text: "暂未收到支付完成回调，如刚完成付款请稍等几秒再试。" });
+        } else if (!isActive && verifiedStatus === "pending") {
+          onShowToast({ message: "暂未收到该订单的支付完成回调，请稍后重试。", tone: "info" });
         }
       } finally {
         if (ownerRef.current === currentOwner) setVerifyingOrder(false);
       }
     },
-    [applyUpdatedOrder],
+    [applyUpdatedOrder, handleOrderCompleted, onShowToast],
   );
 
   const handleVerifyOrderSync = useCallback(
@@ -548,25 +727,43 @@ export function BillingView({
       try {
         const res = await window.blushHub.cancelRechargeOrder(order.id);
         if (ownerRef.current !== currentOwner) return;
+        const isActive = activeOrderIdRef.current === order.id;
         if (!res?.ok) {
-          setOrderNotice({ tone: "danger", text: res?.error || "取消订单失败。" });
+          if (isActive) {
+            setOrderNotice({ tone: "danger", text: res?.error || "取消订单失败。" });
+          } else {
+            onShowToast({ message: res?.error || "取消历史订单失败。", tone: "error" });
+          }
           return;
         }
         if (res.alreadyPaid) {
-          setOrderNotice({ tone: "ok", text: res.message || "该订单已完成支付，正在同步入账状态。" });
-          void handleVerifyOrder(order);
+          if (isActive) {
+            setOrderNotice({ tone: "ok", text: res.message || "该订单已完成支付，正在同步入账状态。" });
+            void handleVerifyOrder(order);
+          } else {
+            onShowToast({ message: res.message || "该订单已完成支付，正在刷新订单列表。", tone: "success" });
+            void loadOrders(ordersPageRef.current);
+          }
           return;
         }
-        stopPolling();
-        setPendingOrderRaw((prev) => (prev && prev.orderId === order.id ? { ...prev, status: "CANCELLED" } : prev));
-        setPendingOrder((prev) => (prev && prev.id === order.id ? { ...prev, status: "cancelled" } : prev));
-        setOrderNotice({ tone: "info", text: res.message || "订单已取消。" });
+        // Only stop polling and update active card notice when cancelling the CURRENTLY active order!
+        stopPolling(order.id);
+        setOrdersRaw((prev) =>
+          prev.map((row) => (row.orderId === order.id ? { ...row, status: "CANCELLED" } : row)),
+        );
+        if (isActive) {
+          setPendingOrderRaw((prev) => (prev && prev.orderId === order.id ? { ...prev, status: "CANCELLED" } : prev));
+          setPendingOrder((prev) => (prev && prev.id === order.id ? { ...prev, status: "cancelled" } : prev));
+          setOrderNotice({ tone: "info", text: res.message || "订单已取消。" });
+        } else {
+          onShowToast({ message: res.message || "历史订单已取消。", duration: 2_600 });
+        }
         void loadOrders(ordersPageRef.current);
       } finally {
         if (ownerRef.current === currentOwner) setCancellingOrderId(undefined);
       }
     },
-    [handleVerifyOrder, loadOrders, stopPolling],
+    [handleVerifyOrder, loadOrders, onShowToast, stopPolling],
   );
 
   const handleCancelOrderSync = useCallback(
@@ -597,11 +794,13 @@ export function BillingView({
   );
 
   const handleSelectOrder = useCallback((order: RechargeOrderSummary) => {
+    bumpSelectionGen();
+    activeOrderIdRef.current = order.id;
     const matchedRaw = ordersRawRef.current.find((item) => item.orderId === order.id);
     setPendingOrderRaw(matchedRaw);
     setPendingOrder(order);
     setOrderNotice({ tone: "info", text: "已选中待支付订单，可继续扫码或核验状态。" });
-  }, []);
+  }, [bumpSelectionGen]);
 
   const handleRedeem = useCallback(
     async (code: string) => {
@@ -622,11 +821,20 @@ export function BillingView({
               ? `（+${receipt.value} 天订阅）`
               : `（+$${receipt.value}）`
             : "";
+        const synced = res.profileSynced !== false;
         setRedeemNotice({
           tone: "ok",
-          text: `${res.message || "兑换成功"}${valueDesc}，账户余额与订阅状态已实时更新。`,
+          text: synced
+            ? `${res.message || "兑换成功"}${valueDesc}，账户余额与订阅状态已实时更新。`
+            : `${res.message || "兑换成功"}${valueDesc}，但刷新余额时网络波动，请稍后点「刷新」同步显示。`,
         });
-        onShowToast({ heading: "兑换成功", message: `额度已同步至当前账号${valueDesc}。`, tone: "success" });
+        onShowToast({
+          heading: "兑换成功",
+          message: synced
+            ? `额度已同步至当前账号${valueDesc}。`
+            : `兑换码已核销${valueDesc}，请稍后刷新同步最新余额。`,
+          tone: "success",
+        });
         void loadRedeemHistory();
       } finally {
         if (ownerRef.current === currentOwner) setRedeeming(false);

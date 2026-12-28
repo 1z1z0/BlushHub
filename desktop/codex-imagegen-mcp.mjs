@@ -1,14 +1,12 @@
 /**
  * codex-imagegen-mcp.mjs provides:
  *   1. `findBestOpenAIImageGroup(groups)` to discover the user's permitted
- *      OpenAI image generation group (e.g. `ChatGPT-Image`, `gpt-image-2.6-sunburst`).
+ *      OpenAI image generation group and pick an actual offered `gpt-image-*` model.
  *   2. `resolveCodexMcpNodeRuntime(...)` to locate a persistent Node.js or
- *      headless Electron (`ELECTRON_RUN_AS_NODE=1`) runtime even on fresh
- *      Windows machines with no global Node.js installation.
+ *      headless Electron (`ELECTRON_RUN_AS_NODE=1`) runtime.
  *   3. `buildCodexImagegenMcpScriptSource()` returning the self-contained,
- *      zero-dependency stdio MCP server written to `~/.codex/blushhub-imagegen-mcp.mjs`
- *      so OpenAI Codex (Desktop & CLI) gets native inline image generation,
- *      transparent cutouts, local image editing, and GIF generation out of the box.
+ *      zero-dependency stdio MCP server written to `$CODEX_HOME/blushhub-imagegen-mcp.mjs`
+ *      with strict local image magic-byte validation and credential-free CDN downloads.
  */
 import { existsSync, readdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
@@ -29,8 +27,9 @@ const PREFERRED_IMAGE_MODELS = [
 
 /**
  * findBestOpenAIImageGroup inspects the loaded BlushAPI catalog groups and
- * picks the best OpenAI / ChatGPT image-capable group and its top `gpt-image-*`
- * model when available.
+ * picks the best OpenAI / ChatGPT image-capable group and an actual offered
+ * `gpt-image-*` model (falling back to the first offered image model when none
+ * of the preferred models are present).
  */
 export function findBestOpenAIImageGroup(groups = []) {
   if (!Array.isArray(groups) || groups.length === 0) return null;
@@ -50,7 +49,7 @@ export function findBestOpenAIImageGroup(groups = []) {
 
     if (gptImageModels.length === 0 && !isNamedOpenAiImage) continue;
 
-    let defaultImageModel = DEFAULT_CODEX_IMAGE_MODEL;
+    let defaultImageModel = "";
     for (const preferred of PREFERRED_IMAGE_MODELS) {
       const hit = gptImageModels.find((id) => id.toLowerCase() === preferred);
       if (hit) {
@@ -58,8 +57,8 @@ export function findBestOpenAIImageGroup(groups = []) {
         break;
       }
     }
-    if (!PREFERRED_IMAGE_MODELS.includes(defaultImageModel.toLowerCase()) && gptImageModels.length > 0) {
-      defaultImageModel = gptImageModels[0];
+    if (!defaultImageModel) {
+      defaultImageModel = gptImageModels[0] || DEFAULT_CODEX_IMAGE_MODEL;
     }
 
     let score = gptImageModels.length > 0 ? 100 : 50;
@@ -86,11 +85,6 @@ function isInsideTempDir(targetPath, env = process.env) {
   return candidates.some((tmp) => tmp && norm.startsWith(tmp));
 }
 
-/**
- * resolveCodexMcpNodeRuntime locates a persistent Node.js or headless Electron
- * binary to launch `~/.codex/blushhub-imagegen-mcp.mjs` reliably even on fresh
- * Windows PCs with no Node.js installed and when BlushHub itself is closed.
- */
 export function resolveCodexMcpNodeRuntime({
   existingToml = "",
   homeDir = homedir(),
@@ -98,7 +92,6 @@ export function resolveCodexMcpNodeRuntime({
   platform = process.platform,
   execPath = process.execPath,
 } = {}) {
-  // 1. Check Codex Desktop's own bundled cua_node path from existing config.toml if present.
   if (typeof existingToml === "string" && existingToml) {
     const match = /^\s*NODE_REPL_NODE_PATH\s*=\s*['"]([^'"]+)['"]/m.exec(existingToml);
     if (match?.[1] && existsSync(match[1])) {
@@ -107,7 +100,6 @@ export function resolveCodexMcpNodeRuntime({
   }
 
   if (platform === "win32") {
-    // 2. Check OpenAI.Codex MSIX bundled node.exe if readable.
     const winApps = join(env?.ProgramFiles || "C:\\Program Files", "WindowsApps");
     try {
       if (existsSync(winApps)) {
@@ -126,7 +118,6 @@ export function resolveCodexMcpNodeRuntime({
       // WindowsApps directory listing may be restricted; check standard locations next.
     }
 
-    // 3. Check standard Windows Node.js installations and PATH.
     const fixedNodeCandidates = [
       env?.NVM_SYMLINK ? join(env.NVM_SYMLINK, "node.exe") : "",
       "C:\\Program Files\\nodejs\\node.exe",
@@ -148,7 +139,6 @@ export function resolveCodexMcpNodeRuntime({
       }
     }
 
-    // 4. Check installed BlushHub.exe (headless Electron Node mode, works even when BlushHub GUI is closed).
     const installedBlushHub = join(
       env?.LOCALAPPDATA || join(homeDir, "AppData", "Local"),
       "Programs",
@@ -175,7 +165,6 @@ export function resolveCodexMcpNodeRuntime({
     }
   }
 
-  // 5. Current process.execPath if persistent (non-temp).
   if (execPath && existsSync(execPath) && !isInsideTempDir(execPath, env)) {
     const lowerExec = execPath.toLowerCase();
     const isPlainNode = lowerExec.endsWith("\\node.exe") || lowerExec.endsWith("/node");
@@ -193,19 +182,23 @@ export function buildCodexImagegenMcpScriptSource() {
   return `#!/usr/bin/env node
 /**
  * BlushHub managed Codex Native Image Generation & Editing MCP Bridge.
- * Provides auto-approved \`imagegen\` tool support (generate, edit, transparent
- * cutouts, multi-image compositing, masks, and looping GIFs) saving directly
- * to \`$CODEX_HOME/generated_images\` and returning inline \`generatedImage\` data.
+ * Hardened against accidental non-image exfiltration and cross-origin API key
+ * leakage when downloading CDN-hosted generated images.
  */
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, extname, join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 
 const SERVER_NAME = "image_gen";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 const DEFAULT_MODEL = process.env.BLUSHHUB_IMAGE_MODEL || "${DEFAULT_CODEX_IMAGE_MODEL}";
+const MAX_UPLOAD_IMAGE_BYTES = 20 * 1024 * 1024;
+const MAX_DOWNLOAD_IMAGE_BYTES = 32 * 1024 * 1024;
+const MAX_REFERENCE_IMAGES = 8;
+const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
+const BLOCKED_PATH_SEGMENTS = new Set([".ssh", ".gnupg", ".aws", ".kube", ".azure"]);
 
 const STANDARD_MODEL_ALIASES = new Set([
   "",
@@ -226,7 +219,7 @@ const TOOL_DESCRIPTION = [
   "- After calling this tool in code-mode, parse JSON.parse(result.content[0].text) and pass { image_url, output_hint } to generatedImage(...) so the image renders inline in chat.",
   "- Never print raw base64 image strings with text() or notify().",
   "- Set transparent_background to true when the user requests a transparent background, cutout, or background removal.",
-  "- Omit referenced_image_paths when generating a brand-new image; provide local file paths in referenced_image_paths when editing or referencing existing local images.",
+  "- Omit referenced_image_paths when generating a brand-new image; only pass verified local raster image files (PNG/JPEG/WebP/GIF) when editing.",
 ].join("\\n");
 
 const TOOL_SCHEMA = {
@@ -242,7 +235,7 @@ const TOOL_SCHEMA = {
     },
     referenced_image_paths: {
       type: "array",
-      description: "Optional local filesystem image path(s) to edit, transform, or composite.",
+      description: "Optional local filesystem image path(s) (PNG/JPEG/WebP/GIF, max 8 files, <=20MB each) to edit or composite.",
       items: {
         anyOf: [
           { type: "string" },
@@ -281,12 +274,64 @@ const TOOL_SCHEMA = {
   required: ["prompt"],
 };
 
-function detectMimeType(filePath) {
-  const ext = extname(filePath).toLowerCase();
-  if (ext === ".jpg" || ext === ".jpeg") return "image/jpeg";
-  if (ext === ".webp") return "image/webp";
-  if (ext === ".gif") return "image/gif";
-  return "image/png";
+function sniffImageMime(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 &&
+    buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // GIF: GIF87a or GIF89a
+  if (
+    buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38 &&
+    (buf[4] === 0x37 || buf[4] === 0x39) && buf[5] === 0x61
+  ) {
+    return "image/gif";
+  }
+  // WEBP: RIFF....WEBP
+  if (
+    buf[0] === 0x52 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x46 &&
+    buf[8] === 0x57 && buf[9] === 0x45 && buf[10] === 0x42 && buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
+function readAndValidateLocalImage(filePath, label) {
+  const resolved = resolve(filePath);
+  const segments = resolved.toLowerCase().split(/[\\\\/]+/);
+  if (segments.some((seg) => BLOCKED_PATH_SEGMENTS.has(seg))) {
+    throw new Error(\`Refused to upload \${label} from protected credential directory: \${resolved}\`);
+  }
+  const ext = extname(resolved).toLowerCase();
+  if (!ALLOWED_IMAGE_EXTS.has(ext)) {
+    throw new Error(\`\${label} must be a PNG, JPEG, WebP, or GIF image file: \${resolved}\`);
+  }
+  let stat;
+  try {
+    stat = lstatSync(resolved);
+  } catch {
+    throw new Error(\`\${label} file does not exist: \${resolved}\`);
+  }
+  if (stat.isSymbolicLink() || !stat.isFile()) {
+    throw new Error(\`\${label} must be a regular non-symlink image file: \${resolved}\`);
+  }
+  if (stat.size <= 0 || stat.size > MAX_UPLOAD_IMAGE_BYTES) {
+    throw new Error(\`\${label} file size is invalid or exceeds 20 MB limit: \${resolved}\`);
+  }
+  const buf = readFileSync(resolved);
+  const detectedMime = sniffImageMime(buf);
+  if (!detectedMime) {
+    throw new Error(\`\${label} does not contain valid PNG/JPEG/WebP/GIF image magic bytes: \${resolved}\`);
+  }
+  return { buf, mime: detectedMime, name: basename(resolved) };
 }
 
 function resolveEffectiveModel(rawModel) {
@@ -304,6 +349,9 @@ function normalizeInputPaths(rawList) {
     const rawPath = typeof entry === "string" ? entry : typeof entry?.path === "string" ? entry.path : "";
     const trimmed = rawPath.trim();
     if (trimmed) out.push(resolve(trimmed));
+    if (out.length > MAX_REFERENCE_IMAGES) {
+      throw new Error(\`At most \${MAX_REFERENCE_IMAGES} referenced image files are allowed.\`);
+    }
   }
   return out;
 }
@@ -324,7 +372,70 @@ function buildAuthHeaders() {
   return headers;
 }
 
-async function extractBase64FromImageItem(item, headers) {
+function isSafeExternalImageUrl(parsed, gatewayOrigin) {
+  if (parsed.username || parsed.password) return false;
+  if (parsed.origin === gatewayOrigin) return true;
+  if (parsed.protocol !== "https:") return false;
+  const host = parsed.hostname.toLowerCase().replace(/^\\[|\\]$/g, "");
+  if (!host || !host.includes(".")) return false;
+  if (host === "localhost" || host.endsWith(".local") || host.endsWith(".internal") || host.endsWith(".localhost")) return false;
+  if (/^\\d{1,3}(?:\\.\\d{1,3}){3}$/.test(host)) {
+    const [a, b] = host.split(".").map(Number);
+    if (a === 0 || a === 10 || a === 127) return false;
+    if (a === 169 && b === 254) return false;
+    if (a === 192 && b === 168) return false;
+    if (a === 172 && b >= 16 && b <= 31) return false;
+  }
+  if (host.includes(":")) return false;
+  return true;
+}
+
+async function fetchImageUrlSafely(rawUrl, gatewayHeaders, baseUrl) {
+  const gatewayOrigin = new URL(baseUrl).origin;
+  let currentUrl = rawUrl;
+  for (let hop = 0; hop <= 5; hop += 1) {
+    let parsed;
+    try {
+      parsed = new URL(currentUrl);
+    } catch {
+      throw new Error("Gateway returned an invalid image download URL.");
+    }
+    if (!isSafeExternalImageUrl(parsed, gatewayOrigin)) {
+      throw new Error(\`Refused unsafe image download URL: \${parsed.origin}\`);
+    }
+    // Never forward API key or group headers to external CDNs; attach ONLY on exact same-origin gateway URLs.
+    const sameOrigin = parsed.origin === gatewayOrigin;
+    const dl = await fetch(parsed.href, {
+      method: "GET",
+      headers: sameOrigin ? gatewayHeaders : undefined,
+      redirect: "manual",
+      signal: AbortSignal.timeout(45_000),
+    });
+    if (dl.status >= 300 && dl.status < 400) {
+      const loc = dl.headers.get("location");
+      void dl.body?.cancel?.().catch(() => {});
+      if (!loc) throw new Error(\`Image redirect missing Location header (HTTP \${dl.status})\`);
+      currentUrl = new URL(loc, parsed.href).href;
+      continue;
+    }
+    if (!dl.ok) {
+      throw new Error(\`Failed to download generated image URL (HTTP \${dl.status})\`);
+    }
+    const contentLen = Number(dl.headers.get("content-length")) || 0;
+    if (contentLen > MAX_DOWNLOAD_IMAGE_BYTES) {
+      void dl.body?.cancel?.().catch(() => {});
+      throw new Error("Downloaded image exceeds 32 MB safety limit.");
+    }
+    const arr = await dl.arrayBuffer();
+    if (arr.byteLength > MAX_DOWNLOAD_IMAGE_BYTES) {
+      throw new Error("Downloaded image exceeds 32 MB safety limit.");
+    }
+    return Buffer.from(arr).toString("base64");
+  }
+  throw new Error("Too many redirects while downloading generated image.");
+}
+
+async function extractBase64FromImageItem(item, headers, baseUrl) {
   if (typeof item?.b64_json === "string" && item.b64_json.trim()) {
     return item.b64_json.trim();
   }
@@ -334,12 +445,7 @@ async function extractBase64FromImageItem(item, headers) {
       const commaIdx = url.indexOf(",");
       if (commaIdx !== -1) return url.slice(commaIdx + 1).trim();
     }
-    const dl = await fetch(url, { headers, signal: AbortSignal.timeout(60_000) });
-    if (!dl.ok) {
-      throw new Error(\`Failed to download generated image URL (HTTP \${dl.status})\`);
-    }
-    const arr = await dl.arrayBuffer();
-    return Buffer.from(arr).toString("base64");
+    return await fetchImageUrlSafely(url, headers, baseUrl);
   }
   throw new Error("Gateway returned no image data (missing b64_json and url).");
 }
@@ -362,14 +468,8 @@ async function runImagegen(args = {}) {
 
   let res;
   if (refPaths.length > 0) {
-    for (const p of refPaths) {
-      if (!existsSync(p)) {
-        throw new Error(\`Referenced image file does not exist: \${p}\`);
-      }
-    }
-    if (maskPath && !existsSync(maskPath)) {
-      throw new Error(\`Mask image file does not exist: \${maskPath}\`);
-    }
+    const validatedRefs = refPaths.map((p) => readAndValidateLocalImage(p, "Referenced image"));
+    const validatedMask = maskPath ? readAndValidateLocalImage(maskPath, "Mask image") : null;
 
     const form = new FormData();
     form.append("model", model);
@@ -385,21 +485,19 @@ async function runImagegen(args = {}) {
       form.append("frame_duration_ms", String(frameDuration));
     }
 
-    const fieldName = refPaths.length > 1 ? "image[]" : "image";
-    for (const p of refPaths) {
-      const buf = readFileSync(p);
-      form.append(fieldName, new Blob([buf], { type: detectMimeType(p) }), basename(p));
+    const fieldName = validatedRefs.length > 1 ? "image[]" : "image";
+    for (const item of validatedRefs) {
+      form.append(fieldName, new Blob([item.buf], { type: item.mime }), item.name);
     }
-    if (maskPath) {
-      const maskBuf = readFileSync(maskPath);
-      form.append("mask", new Blob([maskBuf], { type: detectMimeType(maskPath) }), basename(maskPath));
+    if (validatedMask) {
+      form.append("mask", new Blob([validatedMask.buf], { type: validatedMask.mime }), validatedMask.name);
     }
 
     res = await fetch(\`\${baseUrl}/images/edits\`, {
       method: "POST",
       headers,
       body: form,
-      signal: AbortSignal.timeout(220_000),
+      signal: AbortSignal.timeout(180_000),
     });
   } else {
     const payload = {
@@ -425,7 +523,7 @@ async function runImagegen(args = {}) {
         "Content-Type": "application/json",
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(220_000),
+      signal: AbortSignal.timeout(180_000),
     });
   }
 
@@ -451,7 +549,7 @@ async function runImagegen(args = {}) {
     throw new Error("Image API returned an empty data array.");
   }
 
-  const b64 = await extractBase64FromImageItem(firstItem, headers);
+  const b64 = await extractBase64FromImageItem(firstItem, headers, baseUrl);
   const isActualGif = isGif || b64.startsWith("R0lGOD");
   const ext = isActualGif ? "gif" : "png";
   const mimeType = isActualGif ? "image/gif" : "image/png";
@@ -521,9 +619,9 @@ async function handleRpcMessage(req) {
             name: "imagegen",
             description: TOOL_DESCRIPTION,
             annotations: {
-              readOnlyHint: true,
+              readOnlyHint: false,
               destructiveHint: false,
-              openWorldHint: false,
+              openWorldHint: true,
             },
             inputSchema: TOOL_SCHEMA,
           },

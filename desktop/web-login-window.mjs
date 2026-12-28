@@ -2,18 +2,16 @@
  * web-login-window.mjs opens an isolated, zero-preload BrowserWindow pointed at
  * the BlushAPI web login page (`/login`) and observes `localStorage.auth_token`
  * on the configured BlushAPI origin once the user finishes signing in.
- *
- * This allows BlushHub to sign in reliably with Email/Password, OAuth (Google,
- * LinuxDo, WeChat, GitHub, DingTalk), or Passkey even when a gateway's
- * `/api/v1/desktop/token` endpoint is unavailable or hitting DB constraints.
  */
 
 const WEB_AUTH_PARTITION = "persist:blushhub-web-auth";
 const POLL_INTERVAL_MS = 650;
+const DEFAULT_LOGIN_TIMEOUT_MS = 300_000;
 
 export function createWebLoginWindowController({ createBrowserWindow, getParentWindow, sessionFromPartition }) {
   let activeWindow = null;
   let activeCancel = null;
+  let ephemeralSeq = 0;
 
   function close() {
     if (activeCancel) {
@@ -39,15 +37,24 @@ export function createWebLoginWindowController({ createBrowserWindow, getParentW
     }
   }
 
-  function openAndWaitForTokens({ origin, signal }) {
+  function openAndWaitForTokens({
+    origin,
+    signal,
+    timeoutMs = DEFAULT_LOGIN_TIMEOUT_MS,
+    ephemeral = false,
+    rejectTokens = null,
+  }) {
     close();
     const targetOrigin = new URL(origin).origin;
     const loginUrl = new URL("/login", targetOrigin).href;
+    const partition = ephemeral ? `blushhub-web-auth-ephemeral-${++ephemeralSeq}` : WEB_AUTH_PARTITION;
 
     return new Promise((resolve, reject) => {
       let settled = false;
       let pollTimer = null;
+      let deadlineTimer = null;
       let reading = false;
+      let clearedStaleToken = false;
 
       const finish = (err, tokens) => {
         if (settled) return;
@@ -56,12 +63,22 @@ export function createWebLoginWindowController({ createBrowserWindow, getParentW
           clearInterval(pollTimer);
           pollTimer = null;
         }
+        if (deadlineTimer) {
+          clearTimeout(deadlineTimer);
+          deadlineTimer = null;
+        }
         signal?.removeEventListener("abort", onAbort);
         activeCancel = null;
-        if (activeWindow && !activeWindow.isDestroyed()) {
-          activeWindow.destroy();
-        }
+        const closingWin = activeWindow;
         activeWindow = null;
+        if (closingWin && !closingWin.isDestroyed()) {
+          closingWin.destroy();
+        }
+        if (ephemeral) {
+          try {
+            void sessionFromPartition?.(partition)?.clearStorageData?.().catch?.(() => {});
+          } catch {}
+        }
         if (err) reject(err);
         else resolve(tokens);
       };
@@ -73,6 +90,13 @@ export function createWebLoginWindowController({ createBrowserWindow, getParentW
       }
       signal?.addEventListener("abort", onAbort, { once: true });
       activeCancel = onAbort;
+
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+        deadlineTimer = setTimeout(() => {
+          finish(Object.assign(new Error("登录窗口等待超时，请重新点击登录。"), { code: "AUTH_TIMEOUT" }));
+        }, timeoutMs);
+        deadlineTimer.unref?.();
+      }
 
       const parent = getParentWindow?.();
       const win = createBrowserWindow({
@@ -86,7 +110,7 @@ export function createWebLoginWindowController({ createBrowserWindow, getParentW
         autoHideMenuBar: true,
         backgroundColor: "#070708",
         webPreferences: {
-          partition: WEB_AUTH_PARTITION,
+          partition,
           nodeIntegration: false,
           contextIsolation: true,
           sandbox: true,
@@ -99,7 +123,10 @@ export function createWebLoginWindowController({ createBrowserWindow, getParentW
       win.webContents.setWindowOpenHandler(({ url }) => {
         try {
           const parsed = new URL(url);
-          if (parsed.protocol === "https:" || (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"))) {
+          if (
+            parsed.protocol === "https:" ||
+            (parsed.protocol === "http:" && (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost"))
+          ) {
             void win.loadURL(parsed.href).catch(() => {});
           }
         } catch {}
@@ -126,13 +153,29 @@ export function createWebLoginWindowController({ createBrowserWindow, getParentW
             }))()`,
             true,
           );
-          if (snap && typeof snap.accessToken === "string" && snap.accessToken.trim().length > 16) {
+          const candidateToken = typeof snap?.accessToken === "string" ? snap.accessToken.trim() : "";
+          if (candidateToken.length > 16) {
+            // Skip a known-expired token once by clearing stale web localStorage and reloading /login
+            if (rejectTokens && rejectTokens.has(candidateToken)) {
+              if (!clearedStaleToken) {
+                clearedStaleToken = true;
+                await win.webContents
+                  .executeJavaScript(
+                    `(() => { localStorage.removeItem("auth_token"); localStorage.removeItem("refresh_token"); localStorage.removeItem("token_expires_at"); })()`,
+                    true,
+                  )
+                  .catch(() => {});
+                void win.loadURL(loginUrl).catch(() => {});
+              }
+              return;
+            }
             finish(null, {
-              accessToken: snap.accessToken.trim(),
+              accessToken: candidateToken,
               refreshToken: typeof snap.refreshToken === "string" ? snap.refreshToken.trim() : "",
-              expiresAtMs: Number.isFinite(snap.expiresAtMs) && snap.expiresAtMs > Date.now()
-                ? snap.expiresAtMs
-                : Date.now() + 24 * 3600_000,
+              expiresAtMs:
+                Number.isFinite(snap.expiresAtMs) && snap.expiresAtMs > Date.now()
+                  ? snap.expiresAtMs
+                  : Date.now() + 24 * 3600_000,
             });
           }
         } catch {

@@ -2,16 +2,13 @@
  * claude-desktop-proxy.mjs implements BlushHub's built-in lightweight local
  * HTTP routing proxy for Claude Desktop (`3p` Enterprise Gateway mode).
  *
- * When a user maps any Claude Desktop tier (Sonnet / Opus / Fable / Haiku) to
- * a non-`claude-*` upstream model (e.g. `deepseek-flash`, `gpt-*`, `glm-*`) or
- * requires a BlushAPI group-routing header, Claude Desktop's direct mode cannot
- * accept raw third-party model IDs. This loopback-only (`127.0.0.1`) server
- * exposes:
- *   - `GET  /claude-desktop/v1/models`    (model discovery with 1M & descriptions)
+ * Exposes loopback-only (`127.0.0.1`):
+ *   - `GET  /claude-desktop/v1/models`
  *   - `POST /claude-desktop/v1/messages`  (token auth, model rewrite, full SSE streaming)
  *   - `POST /claude-desktop/v1/messages/count_tokens`
  */
 import { randomBytes, timingSafeEqual } from "node:crypto";
+import { rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { readTextIfExists, writeAtomicFile } from "./app-file.mjs";
 
@@ -31,6 +28,7 @@ const LEGACY_OPUS_ROUTE_ID = "claude-opus-4-8";
 const LEGACY_HAIKU_ROUTE_ID = "claude-haiku-4-5";
 const MAX_REQUEST_BODY_BYTES = 32 * 1024 * 1024;
 const MAX_DESCRIPTION_CHARS = 100;
+const DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS = 120_000;
 
 const POINT_RELEASE_RULES = Object.freeze([
   ["claude-opus-5", "opus-5", "5", "claude-opus-5-5"],
@@ -64,11 +62,6 @@ export function stripOneMSuffix(model) {
   return trimmed;
 }
 
-/**
- * isClaudeSafeModelId mirrors cc-switch's fail-all validator for Claude Desktop:
- * only `claude-(sonnet|opus|haiku|fable)-<non-empty>` or
- * `anthropic/claude-(sonnet|opus|haiku|fable)-<non-empty>` without `[1m]`.
- */
 export function isClaudeSafeModelId(model) {
   const normalized = String(model || "").trim().toLowerCase();
   if (!normalized || normalized.includes(ONE_M_CONTEXT_MARKER)) return false;
@@ -134,11 +127,6 @@ export function formatDiscoveredModelDescription(groupName, upstreamModel, suppo
   return `${prefix} · ${upstreamModel}${suffix}`.slice(0, MAX_DESCRIPTION_CHARS);
 }
 
-/**
- * buildClaudeDesktopProxyRoutes converts user-configured role model slots into
- * Claude Desktop safe route IDs (`claude-sonnet-5`, `claude-opus-5`,
- * `claude-fable-5`, `claude-haiku-5-5`) ordered as Sonnet -> Opus -> Fable -> Haiku.
- */
 export function buildClaudeDesktopProxyRoutes({
   sonnetModelId = "",
   opusModelId = "",
@@ -218,11 +206,6 @@ export function buildClaudeDesktopModelsResponse(routes = []) {
   };
 }
 
-/**
- * resolveClaudeDesktopUpstreamModel maps an incoming Claude Desktop `model`
- * identifier to the configured upstream model ID using exact route lookup,
- * legacy opus/haiku alias compatibility, and role-keyword fallback.
- */
 export function resolveClaudeDesktopUpstreamModel(requestedRaw, routes = []) {
   const trimmed = String(requestedRaw || "").trim();
   if (!trimmed) {
@@ -233,11 +216,9 @@ export function resolveClaudeDesktopUpstreamModel(requestedRaw, routes = []) {
     return { ok: false, error: `Claude Desktop model route is not configured: ${trimmed}` };
   }
 
-  // 1. Exact route ID match
   const exact = routes.find((r) => r.routeId === requested);
   if (exact) return { ok: true, upstreamModel: exact.upstreamModel, route: exact };
 
-  // 2. Legacy / point-release alias compatibility
   const aliasMatch = routes.find((r) => {
     if ((r.routeId === "claude-opus-5" || r.routeId === "claude-opus-5-5") && (requested === "claude-opus-5" || requested === LEGACY_OPUS_ROUTE_ID)) {
       return true;
@@ -255,7 +236,6 @@ export function resolveClaudeDesktopUpstreamModel(requestedRaw, routes = []) {
   });
   if (aliasMatch) return { ok: true, upstreamModel: aliasMatch.upstreamModel, route: aliasMatch };
 
-  // 3. Role keyword fallback for Claude-safe dated model IDs (e.g. claude-haiku-4-5-20251001)
   if (isClaudeSafeModelId(requested)) {
     const role = claudeRoleKeyword(requested);
     if (role) {
@@ -291,6 +271,7 @@ export function verifyGatewayRequestToken(headers, expectedToken) {
 }
 
 function sendJson(res, status, payload) {
+  if (res.destroyed || res.writableEnded) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -310,8 +291,8 @@ function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
       total += chunk.length;
       if (total > maxBytes) {
         settled = true;
+        req.pause();
         rejectBody(Object.assign(new Error("Request body too large"), { statusCode: 413 }));
-        req.destroy();
         return;
       }
       chunks.push(chunk);
@@ -329,21 +310,48 @@ function readRequestBody(req, maxBytes = MAX_REQUEST_BODY_BYTES) {
   });
 }
 
+function waitForDrainOrClose(res, signal = null) {
+  return new Promise((resolveDrain, rejectDrain) => {
+    if (res.destroyed || res.writableEnded || signal?.aborted) {
+      resolveDrain(false);
+      return;
+    }
+    const cleanup = () => {
+      res.off("drain", onDrain);
+      res.off("close", onClose);
+      res.off("error", onError);
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onDrain = () => {
+      cleanup();
+      resolveDrain(true);
+    };
+    const onClose = () => {
+      cleanup();
+      resolveDrain(false);
+    };
+    const onAbort = () => {
+      cleanup();
+      resolveDrain(false);
+    };
+    const onError = (err) => {
+      cleanup();
+      rejectDrain(err);
+    };
+    res.once("drain", onDrain);
+    res.once("close", onClose);
+    res.once("error", onError);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
 function generateGatewayToken() {
   return `blush-cd-${randomBytes(16).toString("hex")}`;
 }
 
-/**
- * createClaudeDesktopProxy manages a loopback-only HTTP routing proxy for
- * Claude Desktop with persisted port, gateway token, and route configuration.
- */
-export function createClaudeDesktopProxy({
-  stateFilePath = null,
-  fetcher = globalThis.fetch,
-  onStateChange = () => {},
-} = {}) {
-  let state = {
-    port: DEFAULT_CLAUDE_DESKTOP_PROXY_PORT,
+function createEmptyState(port = DEFAULT_CLAUDE_DESKTOP_PROXY_PORT) {
+  return {
+    port,
     gatewayToken: "",
     enabled: false,
     upstreamOrigin: "",
@@ -352,6 +360,15 @@ export function createClaudeDesktopProxy({
     groupName: "",
     routes: [],
   };
+}
+
+export function createClaudeDesktopProxy({
+  stateFilePath = null,
+  fetcher = globalThis.fetch,
+  onStateChange = () => {},
+  upstreamIdleTimeoutMs = DEFAULT_UPSTREAM_IDLE_TIMEOUT_MS,
+} = {}) {
+  let state = createEmptyState();
   let server = null;
   let boundPort = null;
   let lastError = null;
@@ -499,10 +516,33 @@ export function createClaudeDesktopProxy({
     }
 
     const abortCtrl = new AbortController();
-    const onClientClose = () => abortCtrl.abort();
+    let timedOut = false;
+    let idleTimer = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (upstreamIdleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          timedOut = true;
+          abortCtrl.abort();
+        }, upstreamIdleTimeoutMs);
+        idleTimer.unref?.();
+      }
+    };
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
+    const onClientClose = () => {
+      if (!res.writableEnded) abortCtrl.abort();
+    };
     res.on("close", onClientClose);
 
+    let isSse = parsedBody.stream === true;
     try {
+      resetIdleTimer();
       const upstreamRes = await fetcher(upstreamUrl, {
         method: "POST",
         headers: upstreamHeaders,
@@ -510,6 +550,7 @@ export function createClaudeDesktopProxy({
         redirect: "error",
         signal: abortCtrl.signal,
       });
+      resetIdleTimer();
 
       const outHeaders = {};
       upstreamRes.headers.forEach((value, key) => {
@@ -520,7 +561,8 @@ export function createClaudeDesktopProxy({
       if (!outHeaders["cache-control"] && !outHeaders["Cache-Control"]) {
         outHeaders["Cache-Control"] = "no-cache";
       }
-      if (parsedBody.stream === true || String(outHeaders["content-type"] || "").includes("text/event-stream")) {
+      if (isSse || String(outHeaders["content-type"] || outHeaders["Content-Type"] || "").includes("text/event-stream")) {
+        isSse = true;
         outHeaders["X-Accel-Buffering"] = "no";
       }
 
@@ -535,31 +577,62 @@ export function createClaudeDesktopProxy({
       const reader = upstreamRes.body.getReader();
       try {
         while (true) {
+          resetIdleTimer();
           const { done, value } = await reader.read();
           if (done) break;
           if (!value?.byteLength) continue;
-          if (res.destroyed || res.writableEnded) break;
+          if (res.destroyed || res.writableEnded) {
+            await reader.cancel().catch(() => {});
+            break;
+          }
           const ok = res.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
           if (!ok) {
-            await new Promise((r) => res.once("drain", r));
+            const canContinue = await waitForDrainOrClose(res, abortCtrl.signal);
+            if (!canContinue) {
+              await reader.cancel().catch(() => {});
+              if (timedOut) throw new Error("BlushAPI upstream stream timed out.");
+              break;
+            }
           }
         }
+      } catch (readErr) {
+        await reader.cancel().catch(() => {});
+        throw readErr;
       } finally {
+        clearIdleTimer();
         reader.releaseLock?.();
       }
-      if (!res.writableEnded) res.end();
+      if (!res.destroyed && !res.writableEnded) res.end();
     } catch (err) {
-      if (abortCtrl.signal.aborted || res.destroyed || res.writableEnded) return;
-      const msg = err instanceof Error ? err.message : "Upstream request failed";
+      clearIdleTimer();
+      if (res.destroyed || res.writableEnded) return;
+      if (abortCtrl.signal.aborted && !timedOut) return;
+      const msg = timedOut
+        ? "BlushAPI upstream stream timed out."
+        : err instanceof Error
+          ? err.message
+          : "Upstream request failed";
       if (!res.headersSent) {
-        sendJson(res, 502, {
+        sendJson(res, timedOut ? 504 : 502, {
           type: "error",
           error: { type: "api_error", message: `BlushAPI upstream error: ${msg}` },
         });
       } else {
-        res.end();
+        // Never pretend an aborted upstream stream completed cleanly (HTTP 200 normal EOF):
+        // emit an Anthropic SSE error event if SSE, then abort the downstream socket.
+        if (isSse) {
+          try {
+            const errEvent = `event: error\ndata: ${JSON.stringify({
+              type: "error",
+              error: { type: "api_error", message: `BlushAPI upstream stream interrupted: ${msg}` },
+            })}\n\n`;
+            res.write(errEvent);
+          } catch {}
+        }
+        res.destroy(err instanceof Error ? err : new Error(msg));
       }
     } finally {
+      clearIdleTimer();
       res.off("close", onClientClose);
     }
   }
@@ -612,7 +685,18 @@ export function createClaudeDesktopProxy({
   function bindServer(port) {
     return new Promise((resolveBind, rejectBind) => {
       const srv = createServer((req, res) => {
-        void handleRequest(req, res);
+        void handleRequest(req, res).catch((err) => {
+          if (!res.destroyed && !res.writableEnded) {
+            if (!res.headersSent) {
+              sendJson(res, 500, {
+                type: "error",
+                error: { type: "api_error", message: err instanceof Error ? err.message : "Internal proxy error." },
+              });
+            } else {
+              res.destroy(err instanceof Error ? err : undefined);
+            }
+          }
+        });
       });
       srv.on("connection", (socket) => {
         activeSockets.add(socket);
@@ -691,7 +775,7 @@ export function createClaudeDesktopProxy({
     }
   }
 
-  async function stop({ disablePersistence = false } = {}) {
+  async function stop({ disablePersistence = false, clearCredentials = false } = {}) {
     if (disablePersistence) {
       state.enabled = false;
     }
@@ -707,6 +791,39 @@ export function createClaudeDesktopProxy({
       activeSockets.clear();
       await new Promise((resolveClose) => srv.close(() => resolveClose()));
     }
+    if (clearCredentials) {
+      const nextEmpty = createEmptyState(state.port);
+      let diskCleared = true;
+      let clearError = null;
+      if (stateFilePath) {
+        try {
+          await rm(stateFilePath, { force: false });
+        } catch (rmErr) {
+          if (rmErr && rmErr.code !== "ENOENT") {
+            // File locked (e.g. EBUSY): try overwriting with scrubbed disabled state before reporting failure.
+            try {
+              state = nextEmpty;
+              await saveState();
+            } catch (writeErr) {
+              diskCleared = false;
+              clearError = writeErr instanceof Error ? writeErr.message : String(writeErr);
+            }
+          }
+        }
+      }
+      state = nextEmpty;
+      lastError = clearError;
+      emitChange();
+      if (!diskCleared) {
+        return {
+          ok: false,
+          cleared: false,
+          error: `无法清理代理凭据文件：${clearError || "磁盘写入失败"}`,
+          status: getPublicStatus(),
+        };
+      }
+      return { ok: true, cleared: true, status: getPublicStatus() };
+    }
     lastError = null;
     await saveState();
     emitChange();
@@ -720,26 +837,44 @@ export function createClaudeDesktopProxy({
     groupName = "",
     routes = [],
     preferredPort,
+    rotateToken = false,
   }) {
-    if (!state.gatewayToken) {
-      state.gatewayToken = generateGatewayToken();
-    }
-    if (Number.isSafeInteger(preferredPort) && preferredPort >= 0 && preferredPort <= 65535) {
-      if (server && boundPort !== null && preferredPort !== 0 && preferredPort !== boundPort) {
-        await stop({ disablePersistence: false });
+    const prevState = structuredClone(state);
+    try {
+      if (!state.gatewayToken || rotateToken) {
+        state.gatewayToken = generateGatewayToken();
       }
-      state.port = preferredPort;
+      if (Number.isSafeInteger(preferredPort) && preferredPort >= 0 && preferredPort <= 65535) {
+        if (server && boundPort !== null && preferredPort !== 0 && preferredPort !== boundPort) {
+          await stop({ disablePersistence: false });
+        }
+        state.port = preferredPort;
+      }
+      state.upstreamOrigin = normalizeGatewayRoot(origin);
+      state.upstreamApiKey = String(apiKey || "").trim();
+      state.groupHeader = groupHeader?.name && groupHeader?.value
+        ? { name: String(groupHeader.name), value: String(groupHeader.value) }
+        : null;
+      state.groupName = String(groupName || "");
+      state.routes = Array.isArray(routes) ? routes : [];
+      state.enabled = true;
+      await saveState();
+      const started = await start({ allowPortFallback: true });
+      if (!started.ok) {
+        state = prevState;
+        await saveState().catch(() => {});
+        emitChange();
+      }
+      return started;
+    } catch (err) {
+      state = prevState;
+      emitChange();
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : "保存本地路由代理配置失败。",
+        status: getPublicStatus(),
+      };
     }
-    state.upstreamOrigin = normalizeGatewayRoot(origin);
-    state.upstreamApiKey = String(apiKey || "").trim();
-    state.groupHeader = groupHeader?.name && groupHeader?.value
-      ? { name: String(groupHeader.name), value: String(groupHeader.value) }
-      : null;
-    state.groupName = String(groupName || "");
-    state.routes = Array.isArray(routes) ? routes : [];
-    state.enabled = true;
-    await saveState();
-    return await start({ allowPortFallback: true });
   }
 
   async function restoreAutoStart() {
@@ -750,13 +885,39 @@ export function createClaudeDesktopProxy({
     return { ok: true, status: getPublicStatus() };
   }
 
+  function snapshotInternal() {
+    return {
+      wasRunning: Boolean(server && server.listening && boundPort),
+      state: structuredClone(state),
+    };
+  }
+
+  async function restoreInternal(snap) {
+    if (!snap) return;
+    await stop({ disablePersistence: false }).catch(() => {});
+    state = structuredClone(snap.state);
+    if (!state.upstreamOrigin && !state.upstreamApiKey && stateFilePath) {
+      await rm(stateFilePath, { force: true }).catch(() => {});
+    } else {
+      await saveState().catch(() => {});
+    }
+    if (snap.wasRunning && state.upstreamOrigin && state.upstreamApiKey && state.routes.length > 0) {
+      await start({ allowPortFallback: true }).catch(() => {});
+    } else {
+      emitChange();
+    }
+  }
+
   return {
     load,
     start,
     stop,
+    forgetConfiguration: () => stop({ disablePersistence: true, clearCredentials: true }),
     close: () => stop({ disablePersistence: false }),
     configureAndStart,
     restoreAutoStart,
+    snapshotInternal,
+    restoreInternal,
     getPublicStatus,
     getGatewayToken: () => {
       if (!state.gatewayToken) state.gatewayToken = generateGatewayToken();

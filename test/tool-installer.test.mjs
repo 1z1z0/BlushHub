@@ -13,6 +13,7 @@ import {
   createToolInstaller,
   findBundledInstaller,
   inferInstallerType,
+  isTrustedInstallerUrl,
   readBuiltinManifestEntry,
   resolveRemoteManifestEntry,
   validateMirrorDownloadUrl,
@@ -287,5 +288,8 @@ test("PUBLIC_CDN_MANIFEST_URLS and builtin default-installers.json cover all 3 c
     if (target !== "codex") {
       assert.equal(typeof entry.sha256 === "string" && entry.sha256.length === 64, true);
     }
+    assert.equal(isTrustedInstallerUrl(entry.url), true);
   }
+  assert.equal(isTrustedInstallerUrl("https://storage.googleapis.com/untrusted-bucket/evil.exe"), false);
+  assert.equal(isTrustedInstallerUrl("https://storage.googleapis.com/antigravity-public/antigravity-hub/1.0/Antigravity.exe"), true);
 });

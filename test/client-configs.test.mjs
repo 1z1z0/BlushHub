@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { fileExists } from "../desktop/app-file.mjs";
+import { createBackupSnapshot, fileExists, restoreLatestBackup } from "../desktop/app-file.mjs";
 import {
   buildClaudeDesktopModelsResponse,
   buildClaudeDesktopProxyRoutes,
@@ -114,7 +114,7 @@ test("buildCodexConfigToml writes [model_providers.custom], cleans legacy tables
   assert.match(noLoginToml, /OPENAI_API_KEY = "sk-codex-image-dedicated"/);
   assert.match(noLoginToml, /CUSTOM_VAR = "keep"/);
   assert.match(noLoginToml, /\[mcp_servers\.image_gen\]/);
-  assert.match(noLoginToml, /default_tools_approval_mode = "approve"/);
+  assert.ok(!noLoginToml.includes('default_tools_approval_mode = "approve"'));
   assert.ok(!noLoginToml.includes('type = "stdio"'));
 });
 
@@ -181,71 +181,85 @@ test("findBestOpenAIImageGroup and generated blushhub-imagegen-mcp.mjs execute g
     assert.equal(imported.ok, true);
     assert.equal(await fileExists(manager.paths.codex.imagegenMcpScript), true);
 
-    // Spawn the actual generated MCP server and run initialize -> tools/list -> generate -> edit
-    const child = spawn(process.execPath, [manager.paths.codex.imagegenMcpScript], {
-      env: {
-        ...process.env,
-        OPENAI_API_KEY: "sk-image",
-        OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
-        BLUSHHUB_IMAGE_MODEL: "gpt-image-2.6-sunburst",
-        BLUSHHUB_GROUP_HEADER_NAME: "X-Blush-Group-Id",
-        BLUSHHUB_GROUP_HEADER_VALUE: "25",
-        CODEX_HOME: codexDir,
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    });
+    let child = null;
+    try {
+      // Spawn the actual generated MCP server and run initialize -> tools/list -> generate -> edit
+      child = spawn(process.execPath, [manager.paths.codex.imagegenMcpScript], {
+        env: {
+          ...process.env,
+          OPENAI_API_KEY: "sk-image",
+          OPENAI_BASE_URL: `http://127.0.0.1:${port}/v1`,
+          BLUSHHUB_IMAGE_MODEL: "gpt-image-2.6-sunburst",
+          BLUSHHUB_GROUP_HEADER_NAME: "X-Blush-Group-Id",
+          BLUSHHUB_GROUP_HEADER_VALUE: "25",
+          CODEX_HOME: codexDir,
+        },
+        stdio: ["pipe", "pipe", "pipe"],
+      });
 
-    const responses = new Map();
-    let stdoutBuf = "";
-    child.stdout.on("data", (chunk) => {
-      stdoutBuf += chunk.toString("utf8");
-      let nl;
-      while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
-        const line = stdoutBuf.slice(0, nl).trim();
-        stdoutBuf = stdoutBuf.slice(nl + 1);
-        if (line) {
-          const msg = JSON.parse(line);
-          if (msg.id !== undefined) responses.set(msg.id, msg);
+      const responses = new Map();
+      let stdoutBuf = "";
+      child.stdout.on("data", (chunk) => {
+        stdoutBuf += chunk.toString("utf8");
+        let nl;
+        while ((nl = stdoutBuf.indexOf("\n")) !== -1) {
+          const line = stdoutBuf.slice(0, nl).trim();
+          stdoutBuf = stdoutBuf.slice(nl + 1);
+          if (line) {
+            const msg = JSON.parse(line);
+            if (msg.id !== undefined) responses.set(msg.id, msg);
+          }
         }
-      }
-    });
+      });
 
-    const rpc = async (id, method, params = {}) => {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-      for (let i = 0; i < 100; i++) {
-        if (responses.has(id)) return responses.get(id);
-        await new Promise((r) => setTimeout(r, 20));
-      }
-      throw new Error(`RPC timeout for ${method}`);
-    };
+      const rpc = async (id, method, params = {}) => {
+        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        for (let i = 0; i < 100; i++) {
+          if (responses.has(id)) return responses.get(id);
+          await new Promise((r) => setTimeout(r, 20));
+        }
+        throw new Error(`RPC timeout for ${method}`);
+      };
 
-    const initRes = await rpc(1, "initialize", { protocolVersion: "2024-11-05" });
-    assert.equal(initRes.result.serverInfo.name, "image_gen");
+      const initRes = await rpc(1, "initialize", { protocolVersion: "2024-11-05" });
+      assert.equal(initRes.result.serverInfo.name, "image_gen");
 
-    const listRes = await rpc(2, "tools/list");
-    assert.equal(listRes.result.tools[0].name, "imagegen");
-    assert.equal(listRes.result.tools[0].annotations.readOnlyHint, true);
+      const listRes = await rpc(2, "tools/list");
+      assert.equal(listRes.result.tools[0].name, "imagegen");
+      assert.equal(listRes.result.tools[0].annotations.readOnlyHint, false);
+      assert.equal(listRes.result.tools[0].annotations.openWorldHint, true);
 
-    const genRes = await rpc(3, "tools/call", {
-      name: "imagegen",
-      arguments: { prompt: "4K sci-fi game poster", transparent_background: true, model: "gpt-image-2" },
-    });
-    assert.equal(genRes.result.isError, false);
-    const genPayload = JSON.parse(genRes.result.content[0].text);
-    assert.equal(genPayload.ok, true);
-    assert.equal(genPayload.model_used, "gpt-image-2.6-sunburst");
-    assert.equal(await fileExists(genPayload.path), true);
-    assert.ok(genPayload.image_url.startsWith("data:image/png;base64,"));
+      const genRes = await rpc(3, "tools/call", {
+        name: "imagegen",
+        arguments: { prompt: "4K sci-fi game poster", transparent_background: true, model: "gpt-image-2" },
+      });
+      assert.equal(genRes.result.isError, false);
+      const genPayload = JSON.parse(genRes.result.content[0].text);
+      assert.equal(genPayload.ok, true);
+      assert.equal(genPayload.model_used, "gpt-image-2.6-sunburst");
+      assert.equal(await fileExists(genPayload.path), true);
+      assert.ok(genPayload.image_url.startsWith("data:image/png;base64,"));
 
-    const editRes = await rpc(4, "tools/call", {
-      name: "imagegen",
-      arguments: { prompt: "Add neon title", referenced_image_paths: [refImgPath] },
-    });
-    assert.equal(editRes.result.isError, false);
-    const editPayload = JSON.parse(editRes.result.content[0].text);
-    assert.equal(await fileExists(editPayload.path), true);
+      const editRes = await rpc(4, "tools/call", {
+        name: "imagegen",
+        arguments: { prompt: "Add neon title", referenced_image_paths: [refImgPath] },
+      });
+      assert.equal(editRes.result.isError, false);
+      const editPayload = JSON.parse(editRes.result.content[0].text);
+      assert.equal(await fileExists(editPayload.path), true);
 
-    child.kill();
+      // Non-image text disguised as .png MUST be rejected by magic-byte check!
+      const fakePngPath = join(sandbox, "secret.png");
+      await writeFile(fakePngPath, "OPENAI_API_KEY=sk-secret-not-a-png", "utf8");
+      const badEditRes = await rpc(5, "tools/call", {
+        name: "imagegen",
+        arguments: { prompt: "Edit", referenced_image_paths: [fakePngPath] },
+      });
+      assert.equal(badEditRes.result.isError, true);
+      assert.match(badEditRes.result.content[0].text, /magic bytes|image/i);
+    } finally {
+      child?.kill();
+    }
 
     assert.equal(seenRequests.length, 2);
     assert.equal(seenRequests[0].url, "/v1/images/generations");
@@ -802,6 +816,196 @@ test("createClientConfigManager imports, inspects, and restores all 4 harnesses 
     assert.deepEqual(restoredAgyDoc.userSettings, { theme: "dark" });
   } finally {
     await proxy.close();
+    await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+test("Round 1 adversarial regressions: TOML comments, large/BOM/corrupt JSON protection, CODEX_HOME, surgical switch-to-official, image fallback, and SSE proxy error propagation", async () => {
+  // 1. TOML header with inline comment after managed section & inline comment on developer_instructions
+  const trickyToml = [
+    'developer_instructions = "Keep my rules." # user note',
+    "[model_providers.custom]",
+    'base_url = "https://old.example/v1"',
+    "[projects.demo] # important project comment",
+    'trust_level = "trusted"',
+    "",
+  ].join("\n");
+  const rebuiltToml = buildCodexConfigToml({
+    existingToml: trickyToml,
+    origin: "https://blushapi.com",
+    apiKey: "sk-new-key",
+    imageApiKey: "sk-img-key",
+    imagegenMcpScriptPath: "C:/Users/demo/.codex/blushhub-imagegen-mcp.mjs",
+    modelId: "gpt-5.4",
+  });
+  assert.match(rebuiltToml, /\[projects\.demo\] # important project comment/);
+  assert.match(rebuiltToml, /trust_level = "trusted"/);
+  const devMatches = rebuiltToml.match(/^developer_instructions\s*=/gm) || [];
+  assert.equal(devMatches.length, 1, "must not produce duplicate developer_instructions keys");
+
+  // 2. findBestOpenAIImageGroup falls back to first offered model when preferred models are absent
+  const miniOnly = findBestOpenAIImageGroup([
+    { id: 77, name: "ChatGPT-Image", displayBrand: "OpenAI", models: [{ id: "gpt-image-1-mini" }] },
+  ]);
+  assert.equal(miniOnly?.defaultImageModel, "gpt-image-1-mini");
+
+  const sandbox = await mkdtemp(join(tmpdir(), "blushhub-r1-regressions-"));
+  try {
+    // 3. Large (>512 KiB) .claude.json and UTF-8 BOM settings.json MUST NOT be wiped!
+    const customClaudeDir = join(sandbox, "custom-claude");
+    const customCodexDir = join(sandbox, "custom-codex");
+    await mkdir(customClaudeDir, { recursive: true });
+    await mkdir(customCodexDir, { recursive: true });
+    const hugeClaudeJsonPath = join(customClaudeDir, ".claude.json");
+    const bigProjects = { projects: { "/work/app": { history: "x".repeat(600 * 1024) } } };
+    await writeFile(hugeClaudeJsonPath, JSON.stringify(bigProjects), "utf8");
+    const bomSettingsPath = join(customClaudeDir, "settings.json");
+    await writeFile(bomSettingsPath, `\uFEFF${JSON.stringify({ permissions: { allow: ["Bash(*)"] } })}`, "utf8");
+
+    const mgr = createClientConfigManager({
+      homeDir: sandbox,
+      env: { ...process.env, CODEX_HOME: customCodexDir, CLAUDE_CONFIG_DIR: customClaudeDir },
+      backupRoot: join(sandbox, "backups"),
+    });
+    const ccRes = await mgr.importConfig("claude-code", {
+      origin: "https://blushapi.com",
+      apiKey: "sk-cc-key",
+      groupId: 1,
+      modelId: "claude-sonnet-4-6",
+    });
+    assert.equal(ccRes.ok, true);
+    const mergedClaudeJson = JSON.parse(await readFile(hugeClaudeJsonPath, "utf8"));
+    assert.equal(mergedClaudeJson.hasCompletedOnboarding, true);
+    assert.equal(mergedClaudeJson.projects["/work/app"].history.length, 600 * 1024);
+    const mergedSettings = JSON.parse(await readFile(bomSettingsPath, "utf8"));
+    assert.deepEqual(mergedSettings.permissions, { allow: ["Bash(*)"] });
+
+    // Corrupt JSON must abort import without overwriting file!
+    await writeFile(bomSettingsPath, "{corrupt json", "utf8");
+    const badRes = await mgr.importConfig("claude-code", {
+      origin: "https://blushapi.com",
+      apiKey: "sk-cc-key",
+      groupId: 1,
+      modelId: "claude-sonnet-4-6",
+    });
+    assert.equal(badRes.ok, false);
+    assert.equal(await readFile(bomSettingsPath, "utf8"), "{corrupt json");
+
+    // 4. Antigravity switch-to-official preserves post-import plugins even if prior config was another gateway
+    const agyConfigPath = mgr.paths.antigravity.configJson;
+    await mkdir(mgr.paths.antigravity.configDir, { recursive: true });
+    await writeFile(
+      agyConfigPath,
+      JSON.stringify({ gateway: { enabled: true, url: "https://other-gateway.example", apiKey: "sk-other" } }),
+      "utf8",
+    );
+    const agyImport = await mgr.importConfig("antigravity", {
+      origin: "https://blushapi.com",
+      apiKey: "sk-agy",
+      groupId: 2,
+      modelId: "gemini-2.5-pro",
+    });
+    assert.equal(agyImport.ok, true);
+    // Simulate user adding a plugin AFTER import
+    const afterImportDoc = JSON.parse(await readFile(agyConfigPath, "utf8"));
+    afterImportDoc.plugins = { "my-new-plugin": true };
+    await writeFile(agyConfigPath, JSON.stringify(afterImportDoc), "utf8");
+
+    const agyOfficial = await mgr.restoreConfig("antigravity", "https://blushapi.com");
+    assert.equal(agyOfficial.ok, true);
+    const finalAgy = JSON.parse(await readFile(agyConfigPath, "utf8"));
+    assert.equal(finalAgy.gateway, undefined, "must strip gateway even when prior config was another gateway");
+    assert.deepEqual(finalAgy.plugins, { "my-new-plugin": true }, "must preserve post-import plugins");
+
+    // 5. Claude Desktop proxy forgetConfiguration clears credentials & SSE stream error emits error event
+    const proxy = createClaudeDesktopProxy({
+      stateFilePath: join(sandbox, "proxy-r1.json"),
+      fetcher: async () => {
+        const enc = new TextEncoder();
+        const failingStream = new ReadableStream({
+          start(ctrl) {
+            ctrl.enqueue(enc.encode('event: message_start\ndata: {"type":"message_start"}\n\n'));
+          },
+          pull(ctrl) {
+            ctrl.error(new Error("upstream reset mid-stream"));
+          },
+        });
+        return new Response(failingStream, {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream; charset=utf-8" },
+        });
+      },
+    });
+    const started = await proxy.configureAndStart({
+      origin: "https://blushapi.com",
+      apiKey: "sk-up",
+      routes: buildClaudeDesktopProxyRoutes({ sonnetModelId: "deepseek-flash" }),
+      preferredPort: 0,
+    });
+    assert.equal(started.ok, true);
+
+    let sseOutput = "";
+    let sseErrored = false;
+    try {
+      const r = await fetch(`${started.listenUrl}/v1/messages`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${started.gatewayToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "claude-sonnet-5", stream: true, messages: [] }),
+      });
+      sseOutput = await r.text();
+    } catch {
+      sseErrored = true;
+    }
+    assert.equal(sseErrored || sseOutput.includes("event: error"), true, "mid-stream error must abort or emit SSE error");
+
+    const forgot = await proxy.forgetConfiguration();
+    assert.equal(forgot.ok, true);
+    assert.equal(proxy.getPublicStatus().configured, false);
+    assert.equal(await fileExists(join(sandbox, "proxy-r1.json")), false);
+
+    // 6. Round 2 regressions: quoted/multiline TOML keys, enableImageGen:false, & beforeSha256 corruption rejection
+    const quotedToml = [
+      '"model" = "old-quoted"',
+      'review_model = """',
+      "multiline-old",
+      '"""',
+      '[model_providers."custom"]',
+      'base_url = "https://old.example/v1"',
+      "",
+      "[[rules]]",
+      'matcher = "a"',
+      "",
+      "[[rules]]",
+      'matcher = "b"',
+    ].join("\n");
+    const rebuilt = buildCodexConfigToml({
+      existingToml: quotedToml,
+      origin: "https://blushapi.com",
+      apiKey: "sk-text-only",
+      enableImageGen: false,
+      imagegenMcpScriptPath: "/tmp/ignored.mjs",
+      modelId: "gpt-5.4",
+    });
+    assert.equal(rebuilt.includes("old-quoted"), false);
+    assert.equal(rebuilt.includes("multiline-old"), false);
+    assert.equal(rebuilt.includes("[mcp_servers.image_gen]"), false);
+    assert.equal(rebuilt.includes("OPENAI_API_KEY"), false);
+    assert.equal((rebuilt.match(/\[\[rules\]\]/g) || []).length, 2);
+
+    const corruptTarget = join(sandbox, "corrupt-test.json");
+    const corruptBackupRoot = join(sandbox, "corrupt-backups");
+    await writeFile(corruptTarget, '{"original":true}\n', "utf8");
+    const snap = await createBackupSnapshot(corruptBackupRoot, "codex", [corruptTarget]);
+    await writeFile(join(snap.snapshotDir, "file-0.bak"), '{"tampered":true}\n', "utf8");
+    await assert.rejects(
+      () => restoreLatestBackup(corruptBackupRoot, "codex", { allowedTargetPaths: [corruptTarget] }),
+      /SHA-256/,
+    );
+    assert.equal(await readFile(corruptTarget, "utf8"), '{"original":true}\n');
+  } finally {
     await rm(sandbox, { recursive: true, force: true });
   }
 });

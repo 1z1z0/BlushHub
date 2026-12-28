@@ -22,10 +22,12 @@ import { SettingsView } from "./components/SettingsView";
 import { ToastRegion, type ToastItem } from "./components/ToastRegion";
 import {
   ToolsView,
+  type ClientBusyAction,
   type InstallDrawerState,
 } from "./components/ToolsView";
 import {
   TOOL_SPECS,
+  formatDateTime,
   formatUsdBalance,
   modelMatchesClient,
   type ActiveView,
@@ -34,6 +36,7 @@ import {
   type CatalogData,
   type ClaudeDesktopProxyStatus,
   type ClientId,
+  type ImportToolConfigPayload,
   type InstallerTarget,
   type PublicSettings,
   type SettingsMeta,
@@ -157,10 +160,16 @@ function mergeDraftsFromCatalog(
       const validIds = new Set(models.map((m) => m.id));
       const pick = (...cands: Array<string | null | undefined>) =>
         cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+      const pickOptionalSlot = (fieldKey: string, currentVal: string, savedVal?: string | null) => {
+        if (touchedFields.has(fieldKey)) {
+          return currentVal && validIds.has(currentVal) ? currentVal : "";
+        }
+        return pick(currentVal, savedVal);
+      };
 
       next.codex.modelId = pick(next.codex.modelId, savedCodex?.modelId, inspected?.activeModel) || (models[0]?.id ?? "");
-      next.codex.reviewModelId = pick(next.codex.reviewModelId, savedCodex?.reviewModelId);
-      next.codex.subagentModelId = pick(next.codex.subagentModelId, savedCodex?.subagentModelId);
+      next.codex.reviewModelId = pickOptionalSlot("codex.reviewModelId", next.codex.reviewModelId, savedCodex?.reviewModelId);
+      next.codex.subagentModelId = pickOptionalSlot("codex.subagentModelId", next.codex.subagentModelId, savedCodex?.subagentModelId);
 
       if (!touchedFields.has("codex.reasoningEffort")) {
         const eff = savedCodex?.reasoningEffort || inspected?.reasoningEffort || "medium";
@@ -200,14 +209,20 @@ function mergeDraftsFromCatalog(
       const validIds = new Set(models.map((m) => m.id));
       const pick = (...cands: Array<string | null | undefined>) =>
         cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+      const pickOptionalSlot = (fieldKey: string, currentVal: string, savedVal?: string | null) => {
+        if (touchedFields.has(fieldKey)) {
+          return currentVal && validIds.has(currentVal) ? currentVal : "";
+        }
+        return pick(currentVal, savedVal);
+      };
 
       next["claude-code"].modelId =
         pick(next["claude-code"].modelId, savedCC?.modelId, inspected?.activeModel) || (models[0]?.id ?? "");
-      next["claude-code"].sonnetModelId = pick(next["claude-code"].sonnetModelId, savedCC?.sonnetModelId);
-      next["claude-code"].opusModelId = pick(next["claude-code"].opusModelId, savedCC?.opusModelId);
-      next["claude-code"].fableModelId = pick(next["claude-code"].fableModelId, savedCC?.fableModelId);
-      next["claude-code"].haikuModelId = pick(next["claude-code"].haikuModelId, savedCC?.haikuModelId);
-      next["claude-code"].subagentModelId = pick(next["claude-code"].subagentModelId, savedCC?.subagentModelId);
+      next["claude-code"].sonnetModelId = pickOptionalSlot("claude-code.sonnetModelId", next["claude-code"].sonnetModelId, savedCC?.sonnetModelId);
+      next["claude-code"].opusModelId = pickOptionalSlot("claude-code.opusModelId", next["claude-code"].opusModelId, savedCC?.opusModelId);
+      next["claude-code"].fableModelId = pickOptionalSlot("claude-code.fableModelId", next["claude-code"].fableModelId, savedCC?.fableModelId);
+      next["claude-code"].haikuModelId = pickOptionalSlot("claude-code.haikuModelId", next["claude-code"].haikuModelId, savedCC?.haikuModelId);
+      next["claude-code"].subagentModelId = pickOptionalSlot("claude-code.subagentModelId", next["claude-code"].subagentModelId, savedCC?.subagentModelId);
       if (!touchedFields.has("claude-code.sonnetModelName") && savedCC?.sonnetModelName) {
         next["claude-code"].sonnetModelName = savedCC.sonnetModelName;
       }
@@ -238,12 +253,18 @@ function mergeDraftsFromCatalog(
       const validIds = new Set(models.map((m) => m.id));
       const pick = (...cands: Array<string | null | undefined>) =>
         cands.find((c) => typeof c === "string" && c.length > 0 && validIds.has(c)) ?? "";
+      const pickOptionalSlot = (fieldKey: string, currentVal: string, savedVal?: string | null) => {
+        if (touchedFields.has(fieldKey)) {
+          return currentVal && validIds.has(currentVal) ? currentVal : "";
+        }
+        return pick(currentVal, savedVal);
+      };
 
       next["claude-desktop"].sonnetModelId =
         pick(next["claude-desktop"].sonnetModelId, savedCD?.sonnetModelId) || (models[0]?.id ?? "");
-      next["claude-desktop"].opusModelId = pick(next["claude-desktop"].opusModelId, savedCD?.opusModelId);
-      next["claude-desktop"].fableModelId = pick(next["claude-desktop"].fableModelId, savedCD?.fableModelId);
-      next["claude-desktop"].haikuModelId = pick(next["claude-desktop"].haikuModelId, savedCD?.haikuModelId);
+      next["claude-desktop"].opusModelId = pickOptionalSlot("claude-desktop.opusModelId", next["claude-desktop"].opusModelId, savedCD?.opusModelId);
+      next["claude-desktop"].fableModelId = pickOptionalSlot("claude-desktop.fableModelId", next["claude-desktop"].fableModelId, savedCD?.fableModelId);
+      next["claude-desktop"].haikuModelId = pickOptionalSlot("claude-desktop.haikuModelId", next["claude-desktop"].haikuModelId, savedCD?.haikuModelId);
       if (!touchedFields.has("claude-desktop.sonnetLabel") && savedCD?.sonnetLabel) {
         next["claude-desktop"].sonnetLabel = savedCD.sonnetLabel;
       }
@@ -317,13 +338,17 @@ export function App() {
   const [catalog, setCatalog] = useState<CatalogData | null>(null);
   const [catalogError, setCatalogError] = useState("");
   const [inspection, setInspection] = useState<ToolsInspectionResult | null>(null);
+  const [inspectionError, setInspectionError] = useState("");
   const [claudeDesktopProxy, setClaudeDesktopProxy] = useState<ClaudeDesktopProxyStatus | null>(null);
   const [refreshingTools, setRefreshingTools] = useState(false);
+  const [busyClients, setBusyClients] = useState<Partial<Record<ClientId, ClientBusyAction>>>({});
 
   const [installingTarget, setInstallingTarget] = useState<InstallerTarget | null>(null);
   const [installDrawer, setInstallDrawer] = useState<InstallDrawerState>(INITIAL_INSTALL_DRAWER);
   const [drafts, setDrafts] = useState<ToolSelectionsMap>(INITIAL_DRAFTS);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const authGenRef = useRef(0);
+  const lastAccountIdentityRef = useRef("");
 
   const [systemDark, setSystemDark] = useState(() =>
     typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)").matches : true,
@@ -407,52 +432,87 @@ export function App() {
   settingsRef.current = settings;
 
   const refreshToolsOnly = useCallback(async () => {
+    const gen = authGenRef.current;
     const res = await window.blushHub.inspectTools();
+    if (authGenRef.current !== gen) return;
     if (res?.ok) {
       setInspection(res);
+      setInspectionError("");
       if (res.claudeDesktopProxy) setClaudeDesktopProxy(res.claudeDesktopProxy);
+    } else {
+      setInspectionError(typeof res?.error === "string" && res.error ? res.error : "本机客户端检测失败，请重试。");
     }
   }, []);
 
   const refreshCatalogAndTools = useCallback(
     async (showFeedback = false) => {
+      const gen = authGenRef.current;
       setRefreshingTools(true);
       try {
         const [inspected, catalogRes] = await Promise.all([
           window.blushHub.inspectTools(),
           window.blushHub.getCatalog(),
         ]);
+        if (authGenRef.current !== gen) return;
+
         const nextInspection = inspected?.ok ? inspected : null;
         if (nextInspection) {
           setInspection(nextInspection);
+          setInspectionError("");
           if (nextInspection.claudeDesktopProxy) {
             setClaudeDesktopProxy(nextInspection.claudeDesktopProxy);
           }
+        } else {
+          setInspectionError(
+            typeof inspected?.error === "string" && inspected.error ? inspected.error : "本机客户端检测失败。",
+          );
         }
 
         let nextCatalog: CatalogData | null = null;
+        let catalogOk = false;
         if (catalogRes?.ok && catalogRes.catalog) {
+          catalogOk = true;
           nextCatalog = catalogRes.catalog;
           setCatalog(nextCatalog);
           setCatalogError("");
         } else {
-          setCatalogError(catalogRes?.error || "无法加载模型目录。");
+          const safeErr =
+            typeof catalogRes?.error === "string" && catalogRes.error.trim()
+              ? catalogRes.error.trim()
+              : "无法加载模型目录。";
+          setCatalogError(safeErr);
         }
 
-        setDrafts((prev) =>
-          mergeDraftsFromCatalog(
-            prev,
-            settingsRef.current,
-            nextCatalog,
-            nextInspection,
-            touchedFieldsRef.current,
-          ),
-        );
+        if (nextCatalog || nextInspection) {
+          setDrafts((prev) =>
+            mergeDraftsFromCatalog(
+              prev,
+              settingsRef.current,
+              nextCatalog,
+              nextInspection,
+              touchedFieldsRef.current,
+            ),
+          );
+        }
         if (showFeedback) {
-          showToast({ message: "本机工具状态与模型目录已刷新。", duration: 2_400 });
+          if (nextInspection && catalogOk) {
+            showToast({ message: "本机工具状态与模型目录已刷新。", duration: 2_400 });
+          } else {
+            showToast({
+              heading: "刷新部分失败",
+              message: !catalogOk
+                ? typeof catalogRes?.error === "string" && catalogRes.error
+                  ? catalogRes.error
+                  : "模型目录拉取失败，请检查网络连接。"
+                : "本机客户端检测未完成，请稍后重试。",
+              tone: "error",
+            });
+          }
         }
       } finally {
-        setRefreshingTools(false);
+        if (authGenRef.current === gen) {
+          setRefreshingTools(false);
+        }
       }
     },
     [showToast],
@@ -489,16 +549,34 @@ export function App() {
 
     const unsubAuth = window.blushHub.onAuthStatus((nextStatus) => {
       const wasSignedIn = signedInRef.current;
+      const nextIdentity =
+        nextStatus.state === "signed-in"
+          ? `${nextStatus.origin || ""}:${nextStatus.accountId || nextStatus.user?.id || ""}`
+          : "";
+      const accountSwitched = nextIdentity !== lastAccountIdentityRef.current;
       signedInRef.current = nextStatus.state === "signed-in";
       setAuth(nextStatus);
 
       if (nextStatus.state === "signed-in") {
-        if (!wasSignedIn) {
+        if (!wasSignedIn || accountSwitched) {
+          authGenRef.current += 1;
+          lastAccountIdentityRef.current = nextIdentity;
+          if (accountSwitched) {
+            setCatalog(null);
+            setCatalogError("");
+            setDrafts(INITIAL_DRAFTS);
+            touchedFieldsRef.current.clear();
+          }
           void refreshCatalogAndTools(false);
         }
       } else {
+        authGenRef.current += 1;
+        lastAccountIdentityRef.current = "";
         setCatalog(null);
         setCatalogError("");
+        setInspectionError("");
+        setDrafts(INITIAL_DRAFTS);
+        setBusyClients({});
         setBillingMounted(false);
         setActiveView("tools");
         touchedFieldsRef.current.clear();
@@ -556,6 +634,7 @@ export function App() {
       setUpdateStatus(initialUpdate);
       signedInRef.current = authStatus.state === "signed-in";
       if (authStatus.state === "signed-in") {
+        lastAccountIdentityRef.current = `${authStatus.origin || ""}:${authStatus.accountId || authStatus.user?.id || ""}`;
         void refreshCatalogAndTools(false);
       }
     });
@@ -683,13 +762,99 @@ export function App() {
   );
 
   const handleCancelInstall = useCallback(async () => {
+    const res = await window.blushHub.cancelInstall();
+    if (!res?.ok) {
+      showToast({ message: res?.error || "当前没有正在进行的安装任务。" });
+      return;
+    }
     setInstallDrawer((prev) => ({
       ...prev,
       lines: [...prev.lines.slice(-119), "正在取消当前下载与安装任务…"],
     }));
-    await window.blushHub.cancelInstall();
     showToast({ message: "已发送终止安装指令。" });
   }, [showToast]);
+
+  const handleImportClient = useCallback(
+    async (payload: ImportToolConfigPayload, title: string) => {
+      const clientId = payload.clientId;
+      const gen = authGenRef.current;
+      setBusyClients((prev) => ({ ...prev, [clientId]: "importing" }));
+      try {
+        const res = await window.blushHub.importToolConfig(payload);
+        if (authGenRef.current !== gen) return;
+        if (!res?.ok) {
+          showToast({
+            heading: "配置导入未完成",
+            message: res?.error || "请检查网络或分组权限。",
+            tone: "error",
+          });
+          return;
+        }
+        await refreshToolsOnly();
+        const keyHint =
+          res.keyMode === "dedicated_key"
+            ? `已签发/复用专属持久密钥（${res.keyName}）`
+            : res.keyMode === "custom_key"
+              ? "已使用自定义持久 API Key"
+              : "已自动适配桌面复合密钥与分组头路由";
+        const extraHint = res.restartHint || `重启或新建终端即可直接使用 ${payload.modelId}。`;
+        const prefWarn = res.preferencesWarning ? `（${res.preferencesWarning}）` : "";
+        showToast({
+          heading: `${title} 配置导入成功`,
+          message: `${keyHint}。${extraHint}${prefWarn}`,
+          tone: "success",
+          duration: 5_500,
+        });
+      } finally {
+        setBusyClients((prev) => {
+          const next = { ...prev };
+          delete next[clientId];
+          return next;
+        });
+      }
+    },
+    [refreshToolsOnly, showToast],
+  );
+
+  const handleRestoreClient = useCallback(
+    async (clientId: ClientId, title: string) => {
+      const gen = authGenRef.current;
+      setBusyClients((prev) => ({ ...prev, [clientId]: "restoring" }));
+      try {
+        const res = await window.blushHub.restoreToolConfig(clientId);
+        if (authGenRef.current !== gen) return;
+        if (!res?.ok) {
+          showToast({
+            heading: "还原失败",
+            message: res?.error || "无法恢复配置。",
+            tone: "error",
+          });
+          return;
+        }
+        await refreshToolsOnly();
+        const message =
+          clientId === "claude-desktop"
+            ? res.proxyCredentialsCleared === false
+              ? "已切回 Claude 桌面端官方 1p 模式，但本地代理凭据清理未完全完成，请重试。"
+              : "已将 Claude 桌面端切回官方 1p 模式并彻底清理本地代理凭据，重启桌面端后生效。"
+            : clientId === "antigravity"
+              ? "已清除 Antigravity 原生网关配置并保留其他插件与用户设置，重启桌面端后生效。"
+              : `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`;
+        showToast({
+          heading: `已还原 ${title} 配置`,
+          message,
+          tone: res.proxyCredentialsCleared === false ? "info" : "success",
+        });
+      } finally {
+        setBusyClients((prev) => {
+          const next = { ...prev };
+          delete next[clientId];
+          return next;
+        });
+      }
+    },
+    [refreshToolsOnly, showToast],
+  );
 
   const handleToggleClaudeDesktopProxy = useCallback(
     async (action: "start" | "stop") => {
@@ -740,8 +905,9 @@ export function App() {
         }
       }
 
+      const isMirrorSource = updateStatus?.source === "mirror";
       showToast({
-        heading: "正在从 GitHub 拉取新版本",
+        heading: isMirrorSource ? "正在从官方镜像拉取新版本" : "正在从 GitHub 拉取新版本",
         message: "下载完成后将自动覆盖安装并重启 BlushHub。",
       });
       const dl = await window.blushHub.downloadAndInstallUpdate({
@@ -756,21 +922,21 @@ export function App() {
         });
       }
     },
-    [settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase],
+    [settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase, updateStatus?.source],
   );
 
   const handleCancelUpdate = useCallback(async () => {
-    await window.blushHub.cancelUpdateDownload();
-    showToast({ message: "已取消本次更新下载。" });
+    const res = await window.blushHub.cancelUpdateDownload();
+    if (res?.ok) {
+      showToast({ message: "已取消本次更新下载。" });
+    }
   }, [showToast]);
 
   const openRechargeTab = useCallback((tab: RechargePanelTab) => {
     setBillingMounted(true);
-    if (rechargeInitialTabRef.current !== tab) {
-      rechargeInitialTabRef.current = tab;
-      setRechargeInitialTab(tab);
-      setRechargeTabTrigger((n) => n + 1);
-    }
+    rechargeInitialTabRef.current = tab;
+    setRechargeInitialTab(tab);
+    setRechargeTabTrigger((n) => n + 1);
     setActiveView("recharge");
   }, []);
 
@@ -808,11 +974,20 @@ export function App() {
               data-highlight={updateStatus?.hasUpdate ? "true" : "false"}
               disabled={
                 updateStatus?.phase === "checking" ||
-                updateStatus?.phase === "downloading" ||
                 updateStatus?.phase === "installing"
               }
-              title="点击自动从 GitHub 检查并拉取最新版本"
-              onClick={() => void handleOneClickUpdate({ interactive: false })}
+              title={
+                updateStatus?.phase === "downloading"
+                  ? "点击取消当前更新下载"
+                  : "点击自动从 GitHub 检查并拉取最新版本"
+              }
+              onClick={() => {
+                if (updateStatus?.phase === "downloading") {
+                  void handleCancelUpdate();
+                } else {
+                  void handleOneClickUpdate({ interactive: false });
+                }
+              }}
             >
               {updateStatus?.phase === "checking" ? (
                 <>
@@ -821,9 +996,9 @@ export function App() {
                 </>
               ) : updateStatus?.phase === "downloading" ? (
                 <>
-                  <ArrowDownToLine size={12} />
+                  <X size={12} />
                   <span>
-                    更新中{typeof updateStatus.percent === "number" ? ` ${updateStatus.percent}%` : "…"}
+                    取消更新{typeof updateStatus.percent === "number" ? ` (${updateStatus.percent}%)` : "…"}
                   </span>
                 </>
               ) : updateStatus?.phase === "installing" ? (
@@ -951,32 +1126,38 @@ export function App() {
                     catalog={catalog}
                     catalogError={catalogError}
                     inspection={inspection}
+                    inspectionError={inspectionError}
                     claudeDesktopProxy={claudeDesktopProxy}
                     refreshing={refreshingTools}
                     installingTarget={installingTarget}
                     installDrawer={installDrawer}
                     drafts={drafts}
+                    busyClients={busyClients}
                     onUpdateDraft={handleUpdateDraft}
+                    onImportClient={handleImportClient}
+                    onRestoreClient={handleRestoreClient}
                     onRefreshAll={() => void refreshCatalogAndTools(true)}
-                    onRefreshToolsOnly={refreshToolsOnly}
                     onTriggerInstall={(target, title) => void handleTriggerInstall(target, title)}
                     onInstallLocalFile={(target, title) => void handleInstallLocalFile(target, title)}
                     onCancelInstall={() => void handleCancelInstall()}
                     onHideInstallDrawer={() =>
                       setInstallDrawer((prev) => (installingTarget ? prev : { ...prev, visible: false }))
                     }
-                    onToggleClaudeDesktopProxy={(action) => void handleToggleClaudeDesktopProxy(action)}
+                    onToggleClaudeDesktopProxy={handleToggleClaudeDesktopProxy}
                     onGotoRecharge={(tab) => openRechargeTab(tab)}
                     onShowToast={showToast}
                   />
                 )}
                 {activeView === "gpt-topup" && (
                   <GptTopupView
+                    key={accountKey}
+                    accountKey={accountKey}
                     onShowToast={showToast}
                   />
                 )}
                 {billingMounted && (
                   <BillingView
+                    key={accountKey}
                     hidden={activeView !== "recharge"}
                     user={auth.user ?? null}
                     accountKey={accountKey}

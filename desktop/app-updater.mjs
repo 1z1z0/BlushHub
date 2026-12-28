@@ -1,19 +1,25 @@
 /**
  * app-updater.mjs checks GitHub Releases (with optional `<origin>/blushhub-update.json`
  * domestic mirror fallback) for newer BlushHub versions, downloads the latest
- * `BlushHub-Setup-*.exe` installer with streaming byte/percentage progress and
- * SHA-256 digest verification, and triggers a seamless self-upgrade & restart.
+ * `BlushHub-Setup-*.exe` installer with streaming byte/percentage progress,
+ * stall timeout, mandatory SHA-256 & size verification, and safe spawn-verified
+ * self-upgrade & restart.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
 import { createWriteStream } from "node:fs";
 import { mkdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { validateMirrorDownloadUrl } from "./tool-installer.mjs";
 
 export const DEFAULT_GITHUB_REPO = "1z1z0/BlushHub";
+export const DEFAULT_UPDATE_MIRROR_ORIGIN = "https://blushapi.com";
 const CHECK_TIMEOUT_MS = 10_000;
+const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
+const MAX_UPDATE_BYTES = 512 * 1024 * 1024;
 const SHA256_HEX_RE = /^[0-9a-fA-F]{64}$/;
 
 export function parseSemverParts(rawVersion) {
@@ -29,6 +35,33 @@ export function parseSemverParts(rawVersion) {
     patch: Number(match[3]),
     prerelease: match[4] || "",
   };
+}
+
+function comparePrerelease(a, b) {
+  if (!a && !b) return 0;
+  if (!a) return 1;
+  if (!b) return -1;
+  const partsA = a.split(".");
+  const partsB = b.split(".");
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i += 1) {
+    const segA = partsA[i];
+    const segB = partsB[i];
+    if (segA === undefined) return -1;
+    if (segB === undefined) return 1;
+    if (segA === segB) continue;
+    const numA = /^\d+$/.test(segA);
+    const numB = /^\d+$/.test(segB);
+    if (numA && numB) {
+      const diff = Number(segA) - Number(segB);
+      if (diff !== 0) return diff > 0 ? 1 : -1;
+    } else if (numA !== numB) {
+      return numA ? -1 : 1;
+    } else {
+      return segA > segB ? 1 : -1;
+    }
+  }
+  return 0;
 }
 
 /**
@@ -48,12 +81,7 @@ export function compareSemver(a, b) {
   if (pa.minor !== pb.minor) return pa.minor > pb.minor ? 1 : -1;
   if (pa.patch !== pb.patch) return pa.patch > pb.patch ? 1 : -1;
 
-  if (!pa.prerelease && pb.prerelease) return 1;
-  if (pa.prerelease && !pb.prerelease) return -1;
-  if (pa.prerelease !== pb.prerelease) {
-    return pa.prerelease > pb.prerelease ? 1 : -1;
-  }
-  return 0;
+  return comparePrerelease(pa.prerelease, pb.prerelease);
 }
 
 function extractSha256Digest(rawDigest) {
@@ -64,29 +92,64 @@ function extractSha256Digest(rawDigest) {
   return prefixed ? prefixed[1].toLowerCase() : null;
 }
 
+function defaultQuitAndInstall(exePath, args) {
+  return new Promise((resolveSpawn, rejectSpawn) => {
+    let settled = false;
+    let child;
+    try {
+      child = spawn(exePath, args, {
+        detached: true,
+        stdio: "ignore",
+      });
+    } catch (err) {
+      rejectSpawn(err);
+      return;
+    }
+    const onError = (err) => {
+      if (settled) return;
+      settled = true;
+      rejectSpawn(err);
+    };
+    child.on("error", onError);
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.unref();
+      } catch {
+        // Ignore unref errors on already-detached handles.
+      }
+      resolveSpawn();
+    });
+  });
+}
+
 export function selectBestWindowsAsset(assets = []) {
   if (!Array.isArray(assets)) return null;
-  const valid = assets.filter(
-    (item) =>
-      item &&
-      typeof item.name === "string" &&
-      typeof item.browser_download_url === "string" &&
-      item.name.toLowerCase().endsWith(".exe") &&
-      !item.name.toLowerCase().includes("__uninstaller") &&
-      validateMirrorDownloadUrl(item.browser_download_url),
-  );
+  const valid = assets
+    .filter(
+      (item) =>
+        item &&
+        typeof item.name === "string" &&
+        typeof item.browser_download_url === "string" &&
+        item.name.toLowerCase().endsWith(".exe") &&
+        !item.name.toLowerCase().includes("__uninstaller") &&
+        validateMirrorDownloadUrl(item.browser_download_url),
+    )
+    .map((item) => ({
+      name: item.name,
+      downloadUrl: item.browser_download_url,
+      sizeBytes: Number.isSafeInteger(Number(item.size)) && Number(item.size) > 0 ? Number(item.size) : 0,
+      sha256: extractSha256Digest(item.digest || item.sha256),
+      installerKind: /setup/i.test(item.name) ? "nsis" : "portable",
+    }));
   if (valid.length === 0) return null;
 
-  // Prefer the NSIS Setup installer (`BlushHub-Setup-*.exe`) for seamless in-place upgrade
-  const setupExe = valid.find((a) => /setup/i.test(a.name));
-  const chosen = setupExe ?? valid.find((a) => /portable/i.test(a.name)) ?? valid[0];
-  return {
-    name: chosen.name,
-    downloadUrl: chosen.browser_download_url,
-    sizeBytes: Number(chosen.size) || 0,
-    sha256: extractSha256Digest(chosen.digest || chosen.sha256),
-    installerKind: /setup/i.test(chosen.name) ? "nsis" : "portable",
-  };
+  // Prefer verified assets (with valid SHA-256 digest), and among those prefer NSIS Setup.
+  const verified = valid.filter((a) => Boolean(a.sha256));
+  const pool = verified.length > 0 ? verified : valid;
+  const setupExe = pool.find((a) => a.installerKind === "nsis");
+  return setupExe ?? pool.find((a) => /portable/i.test(a.name)) ?? pool[0];
 }
 
 export function createAppUpdater({
@@ -95,18 +158,14 @@ export function createAppUpdater({
   getGatewayOrigin = () => "https://blushapi.com",
   fetcher = globalThis.fetch,
   openExternal,
-  quitAndInstall = (exePath, args) => {
-    const child = spawn(exePath, args, {
-      detached: true,
-      stdio: "ignore",
-    });
-    child.unref();
-  },
+  quitAndInstall = defaultQuitAndInstall,
   onAppQuit = () => {},
   onStatusChange = () => {},
+  downloadIdleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
 }) {
   let state = {
     phase: "idle", // idle | checking | available | up-to-date | downloading | ready | installing | error
+    source: null, // "github" | "mirror" | null
     currentVersion: parseSemverParts(currentVersion)?.normalized || String(currentVersion || "0.1.0"),
     latestVersion: null,
     hasUpdate: false,
@@ -147,7 +206,6 @@ export function createAppUpdater({
     });
 
     if (res.status === 404) {
-      // Check `/releases?per_page=5` in case only tagged releases exist, or detect private repo 404
       const listRes = await fetcher(`https://api.github.com/repos/${githubRepo}/releases?per_page=5`, {
         method: "GET",
         headers,
@@ -191,27 +249,36 @@ export function createAppUpdater({
     try {
       const res = await fetcher(url, {
         method: "GET",
+        redirect: "error",
         headers: { Accept: "application/json", "Cache-Control": "no-cache" },
         signal: AbortSignal.timeout(5_000),
       });
       if (!res.ok) return null;
+      if (res.url && new URL(res.url).origin !== new URL(url).origin) return null;
       const json = await res.json();
       const ver = parseSemverParts(json?.version || json?.tag_name)?.normalized;
       const dlUrl = validateMirrorDownloadUrl(json?.downloadUrl || json?.url);
       if (!ver || !dlUrl) return null;
       const sha = extractSha256Digest(json?.sha256);
       if (!sha) return null;
+      const rawSize = Number(json?.sizeBytes);
+      const sizeBytes = Number.isSafeInteger(rawSize) && rawSize > 0 ? rawSize : 0;
+      const fileName =
+        typeof json?.fileName === "string" &&
+        json.fileName.endsWith(".exe") &&
+        !/[\\/:"*?<>|]/.test(json.fileName)
+          ? json.fileName
+          : `BlushHub-Setup-${ver}.exe`;
       return {
+        source: "mirror",
         version: ver,
         releaseUrl: validateMirrorDownloadUrl(json?.releaseUrl) || `https://github.com/${githubRepo}/releases`,
         releaseNotes: typeof json?.notes === "string" ? json.notes.slice(0, 1200) : "",
         publishedAt: typeof json?.publishedAt === "string" ? json.publishedAt : null,
         asset: {
-          name: typeof json?.fileName === "string" && json.fileName.endsWith(".exe")
-            ? json.fileName
-            : `BlushHub-Setup-${ver}.exe`,
+          name: fileName,
           downloadUrl: dlUrl,
-          sizeBytes: Number(json?.sizeBytes) || 0,
+          sizeBytes,
           sha256: sha,
           installerKind: json?.installerKind === "portable" ? "portable" : "nsis",
         },
@@ -222,7 +289,7 @@ export function createAppUpdater({
   }
 
   async function checkForUpdates() {
-    if (state.phase === "checking" || state.phase === "downloading") {
+    if (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing") {
       return { ok: true, status: { ...state } };
     }
 
@@ -242,6 +309,7 @@ export function createAppUpdater({
         const asset = selectBestWindowsAsset(gh.release.assets);
         if (parsedVer) {
           candidate = {
+            source: "github",
             version: parsedVer.normalized,
             releaseUrl:
               validateMirrorDownloadUrl(gh.release.html_url) || `https://github.com/${githubRepo}/releases`,
@@ -262,7 +330,6 @@ export function createAppUpdater({
           : "无法直连 GitHub API（可开启系统代理或配置站点镜像）。";
     }
 
-    // Fallback to `<origin>/blushhub-update.json` if GitHub API was unreachable or repo is private
     if (!candidate) {
       const mirror = await fetchMirrorUpdateManifest();
       if (mirror) {
@@ -300,6 +367,7 @@ export function createAppUpdater({
 
     const next = updateState({
       phase: "available",
+      source: candidate.source || "github",
       latestVersion: candidate.version,
       hasUpdate: true,
       releaseUrl: candidate.releaseUrl,
@@ -308,19 +376,25 @@ export function createAppUpdater({
       assetName: candidate.asset?.name ?? null,
       assetSizeBytes: candidate.asset?.sizeBytes ?? 0,
       error: null,
-      message: `发现新版本 v${candidate.version}，点击即可自动下载并安装更新。`,
+      message: candidate.asset?.sha256
+        ? `发现新版本 v${candidate.version}，点击即可自动下载校验并安装更新。`
+        : `发现新版本 v${candidate.version}（缺少 SHA-256 摘要，请前往 GitHub 发行页核验后手动下载）。`,
     });
     return { ok: true, hasUpdate: true, status: next };
   }
 
   async function downloadAndInstall({ interactive = false } = {}) {
-    if (state.phase === "downloading" || state.phase === "installing") {
+    if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
       return { ok: false, error: "更新正在下载或安装中，请稍候。" };
     }
 
     if (!latestCandidate) {
       const checked = await checkForUpdates();
       if (!checked.ok) return checked;
+    }
+
+    if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
+      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
     }
 
     if (!latestCandidate || compareSemver(latestCandidate.version, state.currentVersion) <= 0) {
@@ -336,29 +410,60 @@ export function createAppUpdater({
     }
 
     const asset = latestCandidate.asset;
+    if (!asset.sha256 || !SHA256_HEX_RE.test(asset.sha256)) {
+      const msg = "该更新包缺少有效的 SHA-256 完整性校验摘要，为保证安全已拒绝自动安装，请前往 GitHub 发行页手动下载。";
+      const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
+      return { ok: false, error: msg, status: next };
+    }
+
+    // Acquire lock synchronously BEFORE any await (including mkdir) so concurrent calls can never double-launch!
     const ctrl = new AbortController();
     activeDownloadCtrl = ctrl;
+    let timedOut = false;
+    let idleTimer = null;
 
-    const dlDir = join(tmpdir(), "blushhub-self-update");
-    await mkdir(dlDir, { recursive: true });
-    const destFile = join(dlDir, `${Date.now()}-${asset.name.replace(/[^A-Za-z0-9._-]/g, "_")}`);
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      if (downloadIdleTimeoutMs > 0) {
+        idleTimer = setTimeout(() => {
+          timedOut = true;
+          ctrl.abort();
+        }, downloadIdleTimeoutMs);
+        idleTimer.unref?.();
+      }
+    };
+    const clearIdleTimer = () => {
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
 
     updateState({
       phase: "downloading",
+      source: latestCandidate.source || "github",
       percent: 0,
       downloadedBytes: 0,
       speedMBps: 0,
       error: null,
-      message: `正在从 GitHub 下载 ${asset.name}…`,
+      message: `正在从${latestCandidate.source === "mirror" ? " BlushAPI 官方镜像" : " GitHub"}下载 ${asset.name}…`,
     });
 
+    let destFile = "";
     try {
+      const dlDir = join(tmpdir(), "blushhub-self-update");
+      await mkdir(dlDir, { recursive: true });
+      const safeName = asset.name.replace(/[^A-Za-z0-9._-]/g, "_");
+      destFile = join(dlDir, `${Date.now()}-${randomBytes(4).toString("hex")}-${safeName}`);
+
+      resetIdleTimer();
       const res = await fetcher(asset.downloadUrl, {
         method: "GET",
         redirect: "follow",
         headers: { "User-Agent": `BlushHub-Updater/${state.currentVersion}` },
         signal: ctrl.signal,
       });
+      resetIdleTimer();
       if (!res.ok || !res.body) {
         throw new Error(`下载更新包失败（HTTP ${res.status}）。`);
       }
@@ -367,26 +472,33 @@ export function createAppUpdater({
         throw new Error("更新包重定向地址未通过 HTTPS 安全校验。");
       }
 
-      const totalBytes = Number(res.headers.get("content-length")) || asset.sizeBytes || 0;
-      const hash = createHash("sha256");
-      const writer = createWriteStream(destFile);
-      const reader = res.body.getReader();
+      const headerContentLength = Number(res.headers.get("content-length")) || 0;
+      const totalBytes = headerContentLength || asset.sizeBytes || 0;
+      if (totalBytes > MAX_UPDATE_BYTES) {
+        void res.body.cancel?.().catch(() => {});
+        throw new Error("更新包体积超过安全上限，已中止下载。");
+      }
+      if (asset.sizeBytes > 0 && headerContentLength > 0 && headerContentLength !== asset.sizeBytes) {
+        void res.body.cancel?.().catch(() => {});
+        throw new Error("更新包文件大小与发布清单不一致，已中止下载。");
+      }
 
+      const maxAllowedBytes = totalBytes > 0 ? totalBytes : MAX_UPDATE_BYTES;
+      const hash = createHash("sha256");
       let downloadedBytes = 0;
       let lastEmit = 0;
       const startedAt = Date.now();
 
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          if (!value?.byteLength) continue;
-          const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-          hash.update(buf);
+      const inspector = new Transform({
+        transform(chunk, _encoding, callback) {
+          resetIdleTimer();
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
           downloadedBytes += buf.byteLength;
-          if (!writer.write(buf)) {
-            await new Promise((r) => writer.once("drain", r));
+          if (downloadedBytes > maxAllowedBytes) {
+            callback(new Error("更新安装包实际字节数超出声明大小，已中止下载。"));
+            return;
           }
+          hash.update(buf);
           const now = Date.now();
           if (now - lastEmit >= 200) {
             lastEmit = now;
@@ -402,20 +514,48 @@ export function createAppUpdater({
               message: `正在下载 v${latestCandidate.version}：${(downloadedBytes / 1048576).toFixed(1)} MB${totalBytes > 0 ? ` / ${(totalBytes / 1048576).toFixed(1)} MB` : ""} (${speedMBps.toFixed(1)} MB/s)`,
             });
           }
-        }
-        await new Promise((resolveEnd, rejectEnd) => {
-          writer.end((err) => (err ? rejectEnd(err) : resolveEnd()));
-        });
+          callback(null, buf);
+        },
+      });
+
+      const writer = createWriteStream(destFile, { flags: "wx", mode: 0o600 });
+      try {
+        const nodeReadable = Readable.fromWeb(res.body);
+        await pipeline(nodeReadable, inspector, writer, { signal: ctrl.signal });
       } catch (streamErr) {
-        writer.destroy();
-        await rm(destFile, { force: true }).catch(() => {});
+        try {
+          await res.body.cancel?.();
+        } catch {}
+        if (destFile) await rm(destFile, { force: true }).catch(() => {});
         throw streamErr;
+      } finally {
+        clearIdleTimer();
+      }
+
+      if (ctrl.signal.aborted) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("已取消更新下载。");
+      }
+
+      if (headerContentLength > 0 && downloadedBytes !== headerContentLength) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("更新包下载不完整，已自动清理临时文件，请重试。");
+      }
+      if (asset.sizeBytes > 0 && downloadedBytes !== asset.sizeBytes) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("更新安装包体积与官方发布记录不一致，已自动拦截并清理临时文件。");
       }
 
       const actualSha256 = hash.digest("hex").toLowerCase();
-      if (asset.sha256 && actualSha256 !== asset.sha256.toLowerCase()) {
+      if (actualSha256 !== asset.sha256.toLowerCase()) {
         await rm(destFile, { force: true }).catch(() => {});
         throw new Error("更新安装包 SHA-256 校验未通过，已自动拦截并清理临时文件。");
+      }
+
+      // Final abort check right before launching the installer.
+      if (ctrl.signal.aborted) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("已取消更新下载。");
       }
 
       downloadedFilePath = destFile;
@@ -423,7 +563,7 @@ export function createAppUpdater({
         phase: "installing",
         percent: 100,
         downloadedBytes,
-        message: `v${latestCandidate.version} 下载校验完成，正在退出并启动自动覆盖升级…`,
+        message: `v${latestCandidate.version} 下载校验完成，正在启动自动覆盖升级…`,
       });
 
       const installerArgs =
@@ -431,13 +571,25 @@ export function createAppUpdater({
           ? ["/S", "--updated", "--force-run"]
           : [];
 
-      quitAndInstall(downloadedFilePath, installerArgs);
+      try {
+        await Promise.resolve(quitAndInstall(downloadedFilePath, installerArgs));
+      } catch (spawnErr) {
+        const reason = spawnErr instanceof Error ? spawnErr.message : "无法启动更新安装程序。";
+        throw new Error(`无法启动更新安装程序（可能被系统权限或安全软件拦截）：${reason}`);
+      }
+
       setTimeout(() => {
         onAppQuit();
       }, 250);
 
       return { ok: true, installing: true, status: { ...state } };
     } catch (err) {
+      clearIdleTimer();
+      if (timedOut) {
+        const msg = "更新包下载长时间无响应（已超时），请检查网络或代理后重试。";
+        const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
+        return { ok: false, error: msg, status: next };
+      }
       if (ctrl.signal.aborted) {
         const next = updateState({
           phase: latestCandidate ? "available" : "idle",
@@ -456,7 +608,10 @@ export function createAppUpdater({
       });
       return { ok: false, error: msg, status: next };
     } finally {
-      activeDownloadCtrl = null;
+      clearIdleTimer();
+      if (activeDownloadCtrl === ctrl) {
+        activeDownloadCtrl = null;
+      }
     }
   }
 

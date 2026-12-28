@@ -11,7 +11,7 @@ import { normalizeCapabilities } from "./auth.mjs";
 const REQUEST_TIMEOUT_MS = 12_000;
 
 export const CLIENT_PROTOCOL_REQUIREMENTS = Object.freeze({
-  codex: Object.freeze(["openai_responses", "openai_chat_completions"]),
+  codex: Object.freeze(["openai_responses"]),
   claude: Object.freeze(["anthropic_messages"]),
   "claude-code": Object.freeze(["anthropic_messages"]),
   "claude-desktop": Object.freeze(["anthropic_messages"]),
@@ -27,6 +27,23 @@ const CLIENT_KEY_PREFIXES = Object.freeze({
   "claude-desktop": "BlushHub · Claude Desktop",
   antigravity: "BlushHub · Antigravity",
 });
+
+export function extractSafeErrorMessage(body, fallback) {
+  const candidates = [
+    body?.message,
+    body?.error?.message,
+    body?.detail?.message,
+    body?.detail,
+    body?.error,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string") {
+      const cleaned = candidate.replace(/[\x00-\x1f\x7f]/g, " ").trim();
+      if (cleaned) return cleaned.slice(0, 280);
+    }
+  }
+  return fallback;
+}
 
 function normalizeProtocolList(item) {
   const seen = new Set();
@@ -108,18 +125,25 @@ async function loadWebJwtCatalog(gateway, fetcher) {
     return { res, body };
   };
 
-  const [availRes, ratesRes, marketplace] = await Promise.all([
-    getJson("/api/v1/groups/available?scope=personal"),
-    getJson("/api/v1/groups/rates?scope=personal", 6_000).catch(() => null),
-    fetcher(new URL("/api/v1/marketplace/models?include_capacity=false", origin), {
-      cache: "no-store",
-      redirect: "error",
-      credentials: "omit",
-      signal: AbortSignal.timeout(5_000),
-    })
-      .then(async (r) => (r.ok ? await r.json().catch(() => null) : null))
-      .catch(() => null),
-  ]);
+  let availRes;
+  let ratesRes;
+  let marketplace;
+  try {
+    [availRes, ratesRes, marketplace] = await Promise.all([
+      getJson("/api/v1/groups/available?scope=personal"),
+      getJson("/api/v1/groups/rates?scope=personal", 6_000).catch(() => null),
+      fetcher(new URL("/api/v1/marketplace/models?include_capacity=false", origin), {
+        cache: "no-store",
+        redirect: "error",
+        credentials: "omit",
+        signal: AbortSignal.timeout(5_000),
+      })
+        .then(async (r) => (r.ok ? await r.json().catch(() => null) : null))
+        .catch(() => null),
+    ]);
+  } catch {
+    return { ok: false, code: "NETWORK_ERROR", error: "连接 BlushAPI 拉取模型目录失败，请检查网络后重试。" };
+  }
 
   if (availRes.res.status === 401) {
     return { ok: false, code: "UNAUTHORIZED", error: "登录会话已过期，请重新登录。" };
@@ -128,7 +152,7 @@ async function loadWebJwtCatalog(gateway, fetcher) {
     return {
       ok: false,
       code: "CATALOG_ERROR",
-      error: availRes.body?.message || "无法加载当前账号可用的模型分组。",
+      error: extractSafeErrorMessage(availRes.body, "无法加载当前账号可用的模型分组。"),
     };
   }
 
@@ -161,7 +185,17 @@ async function loadWebJwtCatalog(gateway, fetcher) {
 
     let models = [];
     if (market?.models?.length) {
-      models = market.models;
+      models = market.models.map((item) => {
+        const authProtos = Array.isArray(modelProtosMap[item.id])
+          ? modelProtosMap[item.id].map((p) => String(p).toLowerCase())
+          : groupAllowedProtos;
+        if (!authProtos.length) return item;
+        const allowedSet = new Set(authProtos);
+        const intersected = item.protocols.length
+          ? item.protocols.filter((p) => allowedSet.has(String(p).toLowerCase()))
+          : authProtos;
+        return { ...item, protocols: intersected.length ? intersected : authProtos };
+      });
     } else if (Array.isArray(g.models) && g.models.length > 0) {
       models = g.models
         .map((m) => {
@@ -225,17 +259,23 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
     return { res, body };
   };
 
-  const [primaryCatalog, marketplace] = await Promise.all([
-    requestDesktop("/api/v1/desktop/catalog"),
-    fetcher(new URL("/api/v1/marketplace/models?include_capacity=false", origin), {
-      cache: "no-store",
-      redirect: "error",
-      credentials: "omit",
-      signal: AbortSignal.timeout(5_000),
-    })
-      .then(async (r) => (r.ok ? await r.json().catch(() => null) : null))
-      .catch(() => null),
-  ]);
+  let primaryCatalog;
+  let marketplace;
+  try {
+    [primaryCatalog, marketplace] = await Promise.all([
+      requestDesktop("/api/v1/desktop/catalog"),
+      fetcher(new URL("/api/v1/marketplace/models?include_capacity=false", origin), {
+        cache: "no-store",
+        redirect: "error",
+        credentials: "omit",
+        signal: AbortSignal.timeout(5_000),
+      })
+        .then(async (r) => (r.ok ? await r.json().catch(() => null) : null))
+        .catch(() => null),
+    ]);
+  } catch {
+    return { ok: false, code: "NETWORK_ERROR", error: "连接 BlushAPI 拉取模型目录失败，请检查网络后重试。" };
+  }
 
   if (primaryCatalog.res.status === 401) {
     return { ok: false, code: "UNAUTHORIZED", error: "登录凭证已失效，请重新登录。" };
@@ -255,8 +295,8 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
   } else if (primaryCatalog.res.status === 409 && Array.isArray(marketplace?.data)) {
     for (const candidate of marketplace.data) {
       if (!Number.isSafeInteger(candidate?.id) || candidate.id <= 0) continue;
-      const probe = await requestDesktop(`/api/v1/desktop/catalog?group_id=${candidate.id}`);
-      if (probe.res.ok && probe.body?.code === 0 && Array.isArray(probe.body.data?.groups)) {
+      const probe = await requestDesktop(`/api/v1/desktop/catalog?group_id=${candidate.id}`).catch(() => null);
+      if (probe?.res?.ok && probe.body?.code === 0 && Array.isArray(probe.body.data?.groups)) {
         rawGroups = probe.body.data.groups;
         activeGroupId = candidate.id;
         activeModels = (Array.isArray(probe.body.data.models) ? probe.body.data.models : [])
@@ -272,7 +312,10 @@ export async function loadFullCatalog(gateway, fetcher = globalThis.fetch) {
     return {
       ok: false,
       code: "CATALOG_ERROR",
-      error: primaryCatalog.body?.message || "无法加载当前账号的可用模型分组，请检查账号权限或重试。",
+      error: extractSafeErrorMessage(
+        primaryCatalog.body,
+        "无法加载当前账号的可用模型分组，请检查账号权限或重试。",
+      ),
     };
   }
 
@@ -340,8 +383,8 @@ async function resolveWebJwtClientKey(gateway, { client, groupId, groupName = ""
   const prefix = CLIENT_KEY_PREFIXES[client] || `BlushHub · ${client}`;
   const desiredName = buildWebClientKeyName(client, groupName);
 
-  // 1. Check existing active ordinary single-group keys on this group for idempotent reuse.
-  let fallbackExistingGroupKey = null;
+  // 1. Check existing BlushHub-managed active single-group keys on this group for idempotent reuse.
+  // Never silently hijack an unrelated personal key created for another application.
   try {
     const listUrl = new URL(`/api/v1/keys?page=1&page_size=50&scope=personal&group_id=${groupId}`, origin);
     const listRes = await fetcher(listUrl, {
@@ -373,9 +416,10 @@ async function resolveWebJwtClientKey(gateway, { client, groupId, groupName = ""
         (!item.expires_at || Date.parse(item.expires_at) > Date.now()) &&
         typeof item.key === "string" &&
         item.key.startsWith("sk-") &&
-        !item.key.includes("•");
+        !item.key.includes("•") &&
+        !item.key.includes("*");
       if (!usablePlainKey) continue;
-      if (typeof item.name === "string" && item.name.startsWith(prefix)) {
+      if (typeof item.name === "string" && (item.name === prefix || item.name.startsWith(`${prefix} (`))) {
         return {
           ok: true,
           mode: "dedicated_key",
@@ -385,7 +429,6 @@ async function resolveWebJwtClientKey(gateway, { client, groupId, groupName = ""
           groupHeader: null,
         };
       }
-      if (!fallbackExistingGroupKey) fallbackExistingGroupKey = item;
     }
   } catch {
     // Proceed to key creation attempt below.
@@ -432,21 +475,13 @@ async function resolveWebJwtClientKey(gateway, { client, groupId, groupName = ""
     return { ok: false, code: "UNAUTHORIZED", error: "登录会话已过期，请重新登录。" };
   }
 
-  // If the account reached its API key count limit, reuse an existing active key for that group when available.
-  if (fallbackExistingGroupKey) {
-    return {
-      ok: true,
-      mode: "dedicated_key",
-      apiKey: fallbackExistingGroupKey.key,
-      keyName: fallbackExistingGroupKey.name || "已有分组密钥",
-      reused: true,
-      groupHeader: null,
-    };
-  }
-
   return {
     ok: false,
-    error: createBody?.message || `无法在该分组创建 API Key（HTTP ${createRes.status}）。`,
+    code: createRes.status === 403 ? "FORBIDDEN" : "KEY_CREATE_FAILED",
+    error: extractSafeErrorMessage(
+      createBody,
+      `无法在该分组创建专属 API Key（HTTP ${createRes.status}），若密钥数量已达上限可在网页控制台清理旧密钥或在设置中手动绑定。`,
+    ),
   };
 }
 
@@ -546,6 +581,6 @@ export async function resolveClientCredential(
 
   return {
     ok: false,
-    error: clientKeyBody?.message || `无法签发客户端密钥（HTTP ${clientKeyRes.status}）。`,
+    error: extractSafeErrorMessage(clientKeyBody, `无法签发客户端密钥（HTTP ${clientKeyRes.status}）。`),
   };
 }

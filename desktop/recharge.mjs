@@ -1,8 +1,8 @@
 /**
  * recharge.mjs implements BlushHub's main-process client for BlushAPI's
- * `/api/v1/desktop/recharge/*` endpoints (checkout metadata, balance &
- * subscription order creation with Idempotency-Key, status polling/verification,
- * cancellation, and redeem-code submission).
+ * `/api/v1/desktop/recharge/*` and `/api/v1/payment/*` endpoints (checkout
+ * metadata, balance & subscription order creation with Idempotency-Key,
+ * sparse-safe status polling/verification, cancellation, and redeem-code).
  */
 import { randomUUID } from "node:crypto";
 
@@ -28,11 +28,15 @@ const THREE_DECIMAL_CURRENCIES = new Set(["BHD", "IQD", "JOD", "KWD", "LYD", "OM
 const KNOWN_PAYMENT_HOST_SUFFIXES = [
   "alipay.com",
   "alipaydev.com",
+  "alipayobjects.com",
   "weixin.qq.com",
+  "wx.qq.com",
   "tenpay.com",
   "stripe.com",
   "airwallex.com",
   "paypal.com",
+  "unionpay.com",
+  "95516.com",
 ];
 
 const BUSINESS_REASON_MESSAGES = {
@@ -176,14 +180,14 @@ function readHtmlAttr(tag, attrName) {
   return decodeHtmlEntities(match[1] ?? match[2] ?? match[3] ?? "");
 }
 
-export function parseSafePaymentForm(rawHtml, { allowLoopbackHttp = false } = {}) {
+export function parseSafePaymentForm(rawHtml, { allowLoopbackHttp = false, gatewayOrigin = null } = {}) {
   if (typeof rawHtml !== "string") return null;
   const trimmed = rawHtml.trim();
   if (!trimmed || trimmed.length > MAX_PAYMENT_FORM_HTML_LENGTH) return null;
   const formMatch = /<form\b[^>]*>/i.exec(trimmed);
   if (!formMatch) return null;
   const rawAction = readHtmlAttr(formMatch[0], "action");
-  const safeUrl = validateSafePaymentUrl(rawAction, { allowLoopbackHttp });
+  const safeUrl = validateSafePaymentUrl(rawAction, { allowLoopbackHttp, gatewayOrigin });
   if (!safeUrl) return null;
   const rawMethod = (readHtmlAttr(formMatch[0], "method") ?? "POST").trim().toUpperCase();
   const method = rawMethod === "GET" ? "GET" : "POST";
@@ -230,7 +234,8 @@ function validateSafeQrCode(value) {
       ? `data:${mime};base64,${match[2]}`
       : null;
   }
-  return trimmed.length <= 2048 ? trimmed : null;
+  // Enforce UTF-8 byte length <= 2048 so QR encoder never overflows on multi-byte Unicode text.
+  return Buffer.byteLength(trimmed, "utf8") <= 2048 ? trimmed : null;
 }
 
 function normalizePaymentMethod(item, fallbackKey = null) {
@@ -330,11 +335,12 @@ function normalizeCheckoutInfo(data, { allowLoopbackHttp = false, gatewayOrigin 
   };
 }
 
-function normalizeOrder(data, { allowLoopbackHttp = false, isStatusPoll = false } = {}) {
+function normalizeOrder(data, { allowLoopbackHttp = false, gatewayOrigin = null, isStatusPoll = false } = {}) {
   if (!data || typeof data !== "object") return null;
   const rawId = data.order_id ?? data.id;
   const orderId = Number.isSafeInteger(rawId) && rawId > 0 ? String(rawId) : optionalText(String(rawId ?? ""), 64);
-  const outTradeNo = optionalText(data.out_trade_no ?? data.outTradeNo, 128);
+  const outTradeNoField = firstOwnValue(data, ["out_trade_no", "outTradeNo"]);
+  const outTradeNo = outTradeNoField.found ? optionalText(outTradeNoField.value, 128) : null;
   if (!orderId && !outTradeNo) return null;
 
   const payUrlField = firstOwnValue(data, ["pay_url", "payUrl", "payment_url", "paymentUrl", "checkout_url", "checkoutUrl"]);
@@ -344,36 +350,78 @@ function normalizeOrder(data, { allowLoopbackHttp = false, isStatusPoll = false 
   const hasPayTargetInput = payUrlField.found || formHtmlField.found;
   let payTarget = null;
   if (payUrlField.found && typeof payUrlField.value === "string") {
-    const validatedUrl = validateSafePaymentUrl(payUrlField.value, { allowLoopbackHttp });
+    const validatedUrl = validateSafePaymentUrl(payUrlField.value, { allowLoopbackHttp, gatewayOrigin });
     if (validatedUrl) {
       payTarget = { kind: "url", url: validatedUrl };
     } else if (/<form\b/i.test(payUrlField.value)) {
-      payTarget = parseSafePaymentForm(payUrlField.value, { allowLoopbackHttp });
+      payTarget = parseSafePaymentForm(payUrlField.value, { allowLoopbackHttp, gatewayOrigin });
     }
   }
   if (!payTarget && formHtmlField.found && typeof formHtmlField.value === "string") {
-    payTarget = parseSafePaymentForm(formHtmlField.value, { allowLoopbackHttp });
+    payTarget = parseSafePaymentForm(formHtmlField.value, { allowLoopbackHttp, gatewayOrigin });
   }
   const payUrl = payTarget?.kind === "url" ? payTarget.url : null;
   const qrCode = qrCodeField.found ? validateSafeQrCode(qrCodeField.value) : null;
 
+  const orderTypeField = firstOwnValue(data, ["order_type", "orderType"]);
+  const planIdField = firstOwnValue(data, ["plan_id", "planId"]);
+  const planNameField = firstOwnValue(data, ["plan_name", "planName"]);
+  const amountField = firstOwnValue(data, ["amount"]);
+  const payAmountField = firstOwnValue(data, ["pay_amount", "payAmount"]);
+  const feeAmountField = firstOwnValue(data, ["fee_amount", "feeAmount"]);
+  const currencyField = firstOwnValue(data, ["currency"]);
+  const statusField = firstOwnValue(data, ["status"]);
+  const resultTypeField = firstOwnValue(data, ["result_type", "resultType"]);
+  const paymentTypeField = firstOwnValue(data, ["payment_type", "paymentType"]);
+  const expiresAtField = firstOwnValue(data, ["expires_at", "expiresAt"]);
+  const createdAtField = firstOwnValue(data, ["created_at", "createdAt"]);
+  const paidAtField = firstOwnValue(data, ["paid_at", "paidAt"]);
+
   const normalized = {
     orderId: orderId ?? outTradeNo,
-    outTradeNo,
-    orderType: optionalText(data.order_type ?? data.orderType, 32) ?? "balance",
-    planId: Number.isSafeInteger(data.plan_id ?? data.planId) ? (data.plan_id ?? data.planId) : null,
-    planName: optionalText(data.plan_name ?? data.planName, 128),
-    amount: optionalNumber(data.amount),
-    payAmount: optionalNumber(data.pay_amount ?? data.payAmount),
-    feeAmount: optionalNumber(data.fee_amount ?? data.feeAmount),
-    currency: optionalText(data.currency, 16) ?? "CNY",
-    status: (optionalText(data.status, 32) ?? "PENDING").toUpperCase(),
-    resultType: optionalText(data.result_type ?? data.resultType, 32),
-    paymentType: optionalText(data.payment_type ?? data.paymentType, 64),
-    expiresAt: optionalIsoDate(data.expires_at ?? data.expiresAt),
-    createdAt: optionalIsoDate(data.created_at ?? data.createdAt),
-    paidAt: optionalIsoDate(data.paid_at ?? data.paidAt),
+    status: (optionalText(statusField.value, 32) ?? "PENDING").toUpperCase(),
   };
+
+  // For full order responses populate defaults; for sparse status polls only populate fields actually returned.
+  if (!isStatusPoll || outTradeNoField.found) {
+    normalized.outTradeNo = outTradeNo;
+  }
+  if (!isStatusPoll || orderTypeField.found) {
+    normalized.orderType = optionalText(orderTypeField.value, 32) ?? (isStatusPoll ? undefined : "balance");
+  }
+  if (!isStatusPoll || planIdField.found) {
+    normalized.planId = Number.isSafeInteger(planIdField.value) ? planIdField.value : null;
+  }
+  if (!isStatusPoll || planNameField.found) {
+    normalized.planName = optionalText(planNameField.value, 128);
+  }
+  if (!isStatusPoll || amountField.found) {
+    normalized.amount = optionalNumber(amountField.value);
+  }
+  if (!isStatusPoll || payAmountField.found) {
+    normalized.payAmount = optionalNumber(payAmountField.value);
+  }
+  if (!isStatusPoll || feeAmountField.found) {
+    normalized.feeAmount = optionalNumber(feeAmountField.value);
+  }
+  if (!isStatusPoll || currencyField.found) {
+    normalized.currency = optionalText(currencyField.value, 16) ?? (isStatusPoll ? undefined : "CNY");
+  }
+  if (!isStatusPoll || resultTypeField.found) {
+    normalized.resultType = optionalText(resultTypeField.value, 32);
+  }
+  if (!isStatusPoll || paymentTypeField.found) {
+    normalized.paymentType = optionalText(paymentTypeField.value, 64);
+  }
+  if (!isStatusPoll || expiresAtField.found) {
+    normalized.expiresAt = optionalIsoDate(expiresAtField.value);
+  }
+  if (!isStatusPoll || createdAtField.found) {
+    normalized.createdAt = optionalIsoDate(createdAtField.value);
+  }
+  if (!isStatusPoll || paidAtField.found) {
+    normalized.paidAt = optionalIsoDate(paidAtField.value);
+  }
 
   if (!isStatusPoll || hasPayTargetInput) {
     normalized.payUrl = payUrl;
@@ -385,6 +433,17 @@ function normalizeOrder(data, { allowLoopbackHttp = false, isStatusPoll = false 
     normalized.qrCode = qrCode;
   }
   return normalized;
+}
+
+function mergeOrderSnapshot(previous, incoming) {
+  if (!previous) return incoming;
+  const merged = { ...previous };
+  for (const [key, val] of Object.entries(incoming)) {
+    if (val !== undefined) {
+      merged[key] = val;
+    }
+  }
+  return merged;
 }
 
 function stripInternalOrderFields(order) {
@@ -433,6 +492,8 @@ function extractPaginatedList(data, itemNormalizer) {
 
 export function createRechargeClient({ getGateway, revalidateAuth, fetcher = globalThis.fetch }) {
   const orderPaymentTargets = new Map();
+  const orderSnapshots = new Map();
+  const tradeNoToOrderId = new Map();
   let lastSessionKey = null;
   let sessionGeneration = 0;
 
@@ -441,15 +502,26 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     if (!gateway?.apiKey || !gateway?.baseUrl) {
       if (lastSessionKey !== null) {
         orderPaymentTargets.clear();
+        orderSnapshots.clear();
+        tradeNoToOrderId.clear();
         lastSessionKey = null;
         sessionGeneration += 1;
       }
       return null;
     }
     const origin = gateway.origin ?? new URL(gateway.baseUrl).origin;
-    const nextSessionKey = `${origin}\0${gateway.apiKey}`;
+    // Key by stable session ownership (origin + accountId/sessionGeneration) so web_jwt access-token rotation does NOT wipe active order targets!
+    const stableOwner =
+      gateway.sessionGeneration !== undefined
+        ? `gen:${gateway.sessionGeneration}`
+        : gateway.accountId
+          ? `acct:${gateway.accountId}`
+          : `key:${gateway.apiKey}`;
+    const nextSessionKey = `${origin}\0${stableOwner}`;
     if (lastSessionKey !== nextSessionKey) {
       orderPaymentTargets.clear();
+      orderSnapshots.clear();
+      tradeNoToOrderId.clear();
       lastSessionKey = nextSessionKey;
       sessionGeneration += 1;
     }
@@ -457,6 +529,7 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       origin,
       credentialKind: gateway.credentialKind || "desktop_api_key",
       apiKey: gateway.apiKey,
+      sessionKey: nextSessionKey,
       generation: sessionGeneration,
       capabilities: gateway.capabilities ?? null,
       allowLoopbackHttp: isLoopbackOrigin(origin),
@@ -467,7 +540,7 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     const current = resolveSession();
     return Boolean(
       current &&
-        current.apiKey === expected.apiKey &&
+        current.sessionKey === expected.sessionKey &&
         current.origin === expected.origin &&
         current.generation === expected.generation,
     );
@@ -477,6 +550,21 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     return Boolean(expiresAt && Date.parse(expiresAt) <= Date.now());
   }
 
+  function rememberOrderSnapshot(session, order) {
+    if (!order?.orderId || !isSameSession(session)) return order;
+    const prev = orderSnapshots.get(order.orderId);
+    const merged = mergeOrderSnapshot(prev, order);
+    if (orderSnapshots.size >= MAX_STORED_PAYMENT_TARGETS && !orderSnapshots.has(order.orderId)) {
+      const oldestKey = orderSnapshots.keys().next().value;
+      if (oldestKey !== undefined) orderSnapshots.delete(oldestKey);
+    }
+    orderSnapshots.set(order.orderId, stripInternalOrderFields(merged));
+    if (typeof merged.outTradeNo === "string" && merged.outTradeNo.trim()) {
+      tradeNoToOrderId.set(merged.outTradeNo.trim(), merged.orderId);
+    }
+    return merged;
+  }
+
   function syncOrderPaymentTarget(session, order) {
     if (!order?.orderId || !isSameSession(session)) return;
     if (!PAYABLE_ORDER_STATUSES.has(order.status) || isOrderExpired(order.expiresAt)) {
@@ -484,13 +572,18 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       return;
     }
     const target = order._payTarget;
-    if (!target) return;
+    if (!target) {
+      if (order.hasPaymentWindow === false) {
+        orderPaymentTargets.delete(order.orderId);
+      }
+      return;
+    }
     if (orderPaymentTargets.size >= MAX_STORED_PAYMENT_TARGETS && !orderPaymentTargets.has(order.orderId)) {
       const oldestKey = orderPaymentTargets.keys().next().value;
       if (oldestKey !== undefined) orderPaymentTargets.delete(oldestKey);
     }
     orderPaymentTargets.set(order.orderId, {
-      apiKey: session.apiKey,
+      sessionKey: session.sessionKey,
       origin: session.origin,
       allowLoopbackHttp: session.allowLoopbackHttp,
       kind: target.kind,
@@ -513,10 +606,15 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     return `/api/v1/desktop/recharge/${path}`;
   }
 
-  async function requestJson(path, { method = "GET", body, query, extraHeaders, isInfoProbe = false } = {}) {
+  async function requestJson(path, { method = "GET", body, query, extraHeaders, isInfoProbe = false, allowWhenRechargeDisabled = false } = {}) {
     const session = resolveSession();
     if (!session) return { ok: false, code: "NOT_SIGNED_IN", error: "请先登录 BlushHub。" };
-    if (!isInfoProbe && session.credentialKind !== "web_jwt" && session.capabilities?.desktopRecharge === false) {
+    if (
+      !isInfoProbe &&
+      !allowWhenRechargeDisabled &&
+      session.credentialKind !== "web_jwt" &&
+      session.capabilities?.desktopRecharge === false
+    ) {
       return { ok: false, status: 404, code: "NOT_SUPPORTED", error: "当前站点暂未开通桌面端内置充值。" };
     }
     const url = new URL(resolveEndpointPath(session, path, method), session.origin);
@@ -563,7 +661,9 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     if (!response.ok || parsed?.code !== 0) {
       const mapped = reason === "NOT_FOUND" && path.startsWith("orders")
         ? BUSINESS_REASON_MESSAGES.ORDER_NOT_FOUND
-        : reason && BUSINESS_REASON_MESSAGES[reason];
+        : reason && Object.hasOwn(BUSINESS_REASON_MESSAGES, reason)
+          ? BUSINESS_REASON_MESSAGES[reason]
+          : null;
       const serverMsg = optionalText(parsed?.message ?? parsed?.error?.message, 256);
       const rawMetadata = parsed?.metadata ?? parsed?.error?.metadata;
       const metadata = rawMetadata && typeof rawMetadata === "object" && !Array.isArray(rawMetadata) ? rawMetadata : null;
@@ -582,6 +682,8 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
   return {
     clear() {
       orderPaymentTargets.clear();
+      orderSnapshots.clear();
+      tradeNoToOrderId.clear();
       lastSessionKey = null;
       sessionGeneration += 1;
     },
@@ -591,17 +693,23 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       const normalizedId = optionalText(String(orderId ?? ""), 64);
       if (!session || !normalizedId) return null;
       const entry = orderPaymentTargets.get(normalizedId);
-      if (!entry || entry.apiKey !== session.apiKey || entry.origin !== session.origin) return null;
+      if (!entry || entry.sessionKey !== session.sessionKey || entry.origin !== session.origin) return null;
       if (isOrderExpired(entry.expiresAt)) {
         orderPaymentTargets.delete(normalizedId);
         return null;
       }
+      const validated = validateSafePaymentUrl(entry.url, {
+        allowLoopbackHttp: entry.allowLoopbackHttp,
+        gatewayOrigin: entry.origin,
+      });
+      if (!validated) return null;
       return {
         orderId: normalizedId,
         kind: entry.kind,
-        url: entry.url,
+        url: validated,
         ...(entry.kind === "form" ? { method: entry.method, fields: entry.fields } : {}),
         allowLoopbackHttp: entry.allowLoopbackHttp,
+        gatewayOrigin: entry.origin,
         expiresAt: entry.expiresAt,
       };
     },
@@ -667,11 +775,13 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       if (!res.ok) return res;
       const order = normalizeOrder(res.data, {
         allowLoopbackHttp: res.session.allowLoopbackHttp,
+        gatewayOrigin: res.session.origin,
         isStatusPoll: false,
       });
       if (!order) return { ok: false, code: "INVALID_RESPONSE", error: "站点返回的订单数据不完整。" };
       syncOrderPaymentTarget(res.session, order);
-      return { ok: true, order: stripInternalOrderFields(order) };
+      const merged = rememberOrderSnapshot(res.session, order);
+      return { ok: true, order: stripInternalOrderFields(merged) };
     },
 
     async listOrders(params = {}) {
@@ -679,11 +789,20 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       const pageSize = Number.isSafeInteger(params?.pageSize) && params.pageSize > 0 && params.pageSize <= 50 ? params.pageSize : 10;
       const res = await requestJson("orders", { query: { page, page_size: pageSize } });
       if (!res.ok) return res;
+      // Treat list items as sparse so summary rows lacking pay_url/amount/tradeNo NEVER erase active checkout targets or rich snapshots!
       const list = extractPaginatedList(res.data, (item) =>
-        normalizeOrder(item, { allowLoopbackHttp: res.session.allowLoopbackHttp, isStatusPoll: true }),
+        normalizeOrder(item, {
+          allowLoopbackHttp: res.session.allowLoopbackHttp,
+          gatewayOrigin: res.session.origin,
+          isStatusPoll: true,
+        }),
       );
-      for (const order of list.items) syncOrderPaymentTarget(res.session, order);
-      return { ok: true, ...list, items: list.items.map(stripInternalOrderFields) };
+      const mergedItems = list.items.map((order) => {
+        const merged = rememberOrderSnapshot(res.session, order);
+        syncOrderPaymentTarget(res.session, merged);
+        return stripInternalOrderFields(merged);
+      });
+      return { ok: true, ...list, items: mergedItems };
     },
 
     async getOrder(orderId) {
@@ -691,10 +810,17 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       if (!normalizedId || !VALID_ORDER_ID_RE.test(normalizedId)) return { ok: false, error: "订单编号无效。" };
       const res = await requestJson(`orders/${encodeURIComponent(normalizedId)}`);
       if (!res.ok) return res;
-      const order = normalizeOrder(res.data, { allowLoopbackHttp: res.session.allowLoopbackHttp, isStatusPoll: true });
+      const order = normalizeOrder(res.data, {
+        allowLoopbackHttp: res.session.allowLoopbackHttp,
+        gatewayOrigin: res.session.origin,
+        isStatusPoll: true,
+      });
       if (!order) return { ok: false, code: "INVALID_RESPONSE", error: "站点返回的订单状态不完整。" };
-      syncOrderPaymentTarget(res.session, order);
-      return { ok: true, order: stripInternalOrderFields(order) };
+      // Preserve canonical requested orderId when server omits order_id.
+      if (!res.data?.order_id && !res.data?.id) order.orderId = normalizedId;
+      const merged = rememberOrderSnapshot(res.session, order);
+      syncOrderPaymentTarget(res.session, merged);
+      return { ok: true, order: stripInternalOrderFields(merged) };
     },
 
     async verifyOrder(outTradeNo) {
@@ -702,10 +828,20 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
       if (!tradeNo) return { ok: false, error: "缺少交易单号。" };
       const res = await requestJson("orders/verify", { method: "POST", body: { out_trade_no: tradeNo } });
       if (!res.ok) return res;
-      const order = normalizeOrder(res.data, { allowLoopbackHttp: res.session.allowLoopbackHttp, isStatusPoll: true });
+      const order = normalizeOrder(res.data, {
+        allowLoopbackHttp: res.session.allowLoopbackHttp,
+        gatewayOrigin: res.session.origin,
+        isStatusPoll: true,
+      });
       if (!order) return { ok: false, code: "INVALID_RESPONSE", error: "站点返回的核验结果不完整。" };
-      syncOrderPaymentTarget(res.session, order);
-      return { ok: true, order: stripInternalOrderFields(order) };
+      // Map tradeNo-only verify responses back to canonical orderId so active card & payment window close properly!
+      if (!res.data?.order_id && !res.data?.id) {
+        const mappedId = tradeNoToOrderId.get(tradeNo);
+        if (mappedId) order.orderId = mappedId;
+      }
+      const merged = rememberOrderSnapshot(res.session, order);
+      syncOrderPaymentTarget(res.session, merged);
+      return { ok: true, order: stripInternalOrderFields(merged) };
     },
 
     async cancelOrder(orderId) {
@@ -724,7 +860,11 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     async redeemCode(code) {
       const trimmed = optionalText(code, 128);
       if (!trimmed) return { ok: false, error: "请输入兑换码。" };
-      const res = await requestJson("redeem", { method: "POST", body: { code: trimmed } });
+      const res = await requestJson("redeem", {
+        method: "POST",
+        body: { code: trimmed },
+        allowWhenRechargeDisabled: true,
+      });
       if (!res.ok) return res;
       return { ok: true, receipt: normalizeRedeemRecord(res.data), message: res.message ?? "兑换成功。" };
     },
@@ -732,7 +872,10 @@ export function createRechargeClient({ getGateway, revalidateAuth, fetcher = glo
     async listRedeemHistory(params = {}) {
       const page = Number.isSafeInteger(params?.page) && params.page > 0 ? params.page : 1;
       const pageSize = Number.isSafeInteger(params?.pageSize) && params.pageSize > 0 && params.pageSize <= 50 ? params.pageSize : 10;
-      const res = await requestJson("redeem/history", { query: { page, page_size: pageSize } });
+      const res = await requestJson("redeem/history", {
+        query: { page, page_size: pageSize },
+        allowWhenRechargeDisabled: true,
+      });
       if (!res.ok) return res;
       return { ok: true, ...extractPaginatedList(res.data, normalizeRedeemRecord) };
     },

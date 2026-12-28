@@ -52,6 +52,9 @@ export interface AuthStatus {
   notice?: boolean;
   canRetrySaved?: boolean;
   canReopenBrowser?: boolean;
+  sessionGeneration?: number;
+  ok?: boolean;
+  syncError?: string;
 }
 
 export interface CodexSelection {
@@ -112,7 +115,11 @@ export interface PublicSettings {
   npmRegistry: string;
   authBaseUrlOverride: string;
   installerManifestUrl: string;
+  customApiKeyScope?: { origin: string; accountId: string } | null;
   hasCustomApiKey: boolean;
+  hasStoredCustomApiKey?: boolean;
+  customApiKeyScopeMismatch?: boolean;
+  customApiKeyStorageError?: boolean;
   customApiKeyMasked: string;
   claudeUseAntigravityRoute: boolean;
   toolSelections: ToolSelectionsMap;
@@ -286,6 +293,7 @@ export interface ImportToolConfigResult {
   effectiveMode?: "direct" | "proxy";
   requiresRestart?: boolean;
   restartHint?: string;
+  preferencesWarning?: string;
   filesWritten?: string[];
   configStatus?: ToolConfigStatus;
 }
@@ -295,6 +303,8 @@ export interface RestoreToolConfigResult {
   error?: string;
   restoredFrom?: string;
   switchedToOfficial?: boolean;
+  proxyCredentialsCleared?: boolean;
+  safetySnapshotDir?: string;
   status?: ToolConfigStatus;
 }
 
@@ -339,20 +349,20 @@ export interface RechargeCheckoutInfoRaw {
 
 export interface RechargeOrderRaw {
   orderId: string;
-  outTradeNo: string | null;
-  orderType: string;
-  planId: number | null;
-  planName: string | null;
-  amount: number | null;
-  payAmount: number | null;
-  feeAmount: number | null;
-  currency: string;
+  outTradeNo?: string | null;
+  orderType?: string;
+  planId?: number | null;
+  planName?: string | null;
+  amount?: number | null;
+  payAmount?: number | null;
+  feeAmount?: number | null;
+  currency?: string;
   status: string;
-  resultType: string | null;
-  paymentType: string | null;
-  expiresAt: string | null;
-  createdAt: string | null;
-  paidAt: string | null;
+  resultType?: string | null;
+  paymentType?: string | null;
+  expiresAt?: string | null;
+  createdAt?: string | null;
+  paidAt?: string | null;
   payUrl?: string | null;
   hasExternalPayment?: boolean;
   hasPaymentWindow?: boolean;
@@ -389,6 +399,9 @@ export interface ChatGptSessionInspection {
   planType: "free" | "plus" | "pro" | "team" | "enterprise" | "unknown";
   activeUntil: string | null;
   expiresAt: string | null;
+  hasActivePlus?: boolean;
+  hasActivePro?: boolean;
+  subscriptionExpired?: boolean;
   tokenPreview: string;
   eligibleForPlus: boolean;
   eligibleForPro: boolean;
@@ -433,8 +446,9 @@ export interface GptTopupOrderRecord {
   priceLabel: string;
   targetTier: "plus" | "pro";
   email: string | null;
+  userId?: string | null;
   cdkMasked: string;
-  status: "activating" | "completed";
+  status: "activating" | "completed" | "manual_completed";
   createdAt: string;
   completedAt: string | null;
 }
@@ -453,6 +467,7 @@ export interface AppUpdateStatus {
   currentVersion: string;
   latestVersion: string | null;
   hasUpdate: boolean;
+  source?: "github" | "mirror" | null;
   releaseUrl: string;
   releaseNotes: string;
   publishedAt: string | null;
@@ -484,7 +499,7 @@ export interface BlushHubBridge {
   reopenAuthorizePage: () => Promise<BasicActionResult>;
   cancelSignIn: () => Promise<BasicActionResult>;
   retrySession: () => Promise<BasicActionResult>;
-  refreshProfile: () => Promise<BasicActionResult>;
+  refreshProfile: () => Promise<AuthStatus>;
   signOut: () => Promise<BasicActionResult>;
   openWebConsole: (subpath?: string) => Promise<BasicActionResult>;
   onAuthStatus: (handler: (status: AuthStatus) => void) => () => void;
@@ -517,24 +532,39 @@ export interface BlushHubBridge {
   getGptTopupState: (payload?: { refresh?: boolean }) => Promise<{
     ok: boolean;
     config?: GptTopupConfig;
+    configRevision?: number;
     orders?: GptTopupOrderRecord[];
     error?: string;
   }>;
   openGptTopupBuy: (payload?: {
     planId?: string;
     external?: boolean;
-  }) => Promise<{ ok: boolean; openedExternal?: boolean; url?: string; error?: string }>;
+    configRevision?: number;
+  }) => Promise<{
+    ok: boolean;
+    openedExternal?: boolean;
+    url?: string;
+    staleConfig?: boolean;
+    config?: GptTopupConfig;
+    configRevision?: number;
+    error?: string;
+  }>;
   startGptTopupRedeem: (payload: {
     planId: string;
     cdk?: string;
     rawSessionJson?: string;
     external?: boolean;
     recordOrder?: boolean;
+    configRevision?: number;
   }) => Promise<{
     ok: boolean;
     openedExternal?: boolean;
+    url?: string;
     order?: GptTopupOrderRecord | null;
     orders?: GptTopupOrderRecord[];
+    staleConfig?: boolean;
+    config?: GptTopupConfig;
+    configRevision?: number;
     error?: string;
   }>;
   updateGptTopupOrder: (payload: {
@@ -563,11 +593,12 @@ export interface BlushHubBridge {
     planId?: number;
     idempotencyKey?: string;
   }) => Promise<{ ok: boolean; order?: RechargeOrderRaw; error?: string; code?: string }>;
-  getRechargeOrder: (orderId: string) => Promise<{ ok: boolean; order?: RechargeOrderRaw; error?: string }>;
-  verifyRechargeOrder: (outTradeNo: string) => Promise<{ ok: boolean; order?: RechargeOrderRaw; error?: string }>;
+  getRechargeOrder: (orderId: string) => Promise<{ ok: boolean; order?: RechargeOrderRaw; profileSynced?: boolean; error?: string }>;
+  verifyRechargeOrder: (outTradeNo: string) => Promise<{ ok: boolean; order?: RechargeOrderRaw; profileSynced?: boolean; error?: string }>;
   cancelRechargeOrder: (orderId: string) => Promise<{
     ok: boolean;
     alreadyPaid?: boolean;
+    profileSynced?: boolean;
     message?: string;
     error?: string;
   }>;
@@ -577,6 +608,7 @@ export interface BlushHubBridge {
   redeemCode: (code: string) => Promise<{
     ok: boolean;
     receipt?: RedeemRecordRaw | null;
+    profileSynced?: boolean;
     message?: string;
     error?: string;
   }>;
@@ -622,7 +654,7 @@ export interface ToolSpec {
 }
 
 export const CLIENT_PROTOCOLS: Record<ClientId | "antigravity:openai", readonly string[]> = {
-  codex: ["openai_responses", "openai_chat_completions"],
+  codex: ["openai_responses"],
   "claude-code": ["anthropic_messages"],
   "claude-desktop": ["anthropic_messages"],
   antigravity: ["gemini_generate_content"],

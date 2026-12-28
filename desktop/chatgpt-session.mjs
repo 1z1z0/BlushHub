@@ -2,10 +2,9 @@
  * chatgpt-session.mjs validates and inspects a ChatGPT web session payload
  * copied from `https://chatgpt.com/api/auth/session` entirely locally in memory.
  *
- * It extracts the account email, display name, session expiry, and current
- * subscription tier (`free` | `plus` | `pro` | `team` | `enterprise` | `unknown`)
- * from either top-level fields or the `accessToken` JWT claims so BlushHub can
- * prevent duplicate Plus top-ups before an order is created.
+ * It extracts the account email, display name, earliest effective session
+ * expiry (checking BOTH outer `expires` and JWT `exp`), and active subscription
+ * tier (`free` | `plus` | `pro` | `team` | `enterprise` | `unknown`).
  */
 
 const MAX_SESSION_TEXT_LENGTH = 131_072;
@@ -98,7 +97,6 @@ export function parseChatGptSessionJson(rawInput, { nowMs = Date.now() } = {}) {
     };
   }
 
-  // Empty `{}` happens when the user opens `api/auth/session` without being signed in to ChatGPT.
   const accessToken =
     typeof parsed.accessToken === "string"
       ? parsed.accessToken.trim()
@@ -158,12 +156,21 @@ export function parseChatGptSessionJson(rawInput, { nowMs = Date.now() } = {}) {
     (typeof accountObj.subscriptionActiveUntil === "string" && accountObj.subscriptionActiveUntil.trim()) ||
     null;
 
-  let expiresAt = typeof parsed.expires === "string" && parsed.expires.trim() ? parsed.expires.trim() : null;
-  let expiresMs = expiresAt ? Date.parse(expiresAt) : NaN;
-  if (!Number.isFinite(expiresMs) && typeof jwtClaims?.exp === "number" && jwtClaims.exp > 0) {
-    expiresMs = jwtClaims.exp * 1000;
-    expiresAt = new Date(expiresMs).toISOString();
+  // Enforce the EARLIEST expiry across both outer `expires` and JWT `exp` claims so a future outer field cannot mask an expired token.
+  const outerExpiresMs = typeof parsed.expires === "string" && parsed.expires.trim() ? Date.parse(parsed.expires.trim()) : NaN;
+  const jwtExpMs = typeof jwtClaims?.exp === "number" && Number.isFinite(jwtClaims.exp) && jwtClaims.exp > 0
+    ? jwtClaims.exp * 1000
+    : NaN;
+
+  let expiresMs = NaN;
+  if (Number.isFinite(outerExpiresMs) && Number.isFinite(jwtExpMs)) {
+    expiresMs = Math.min(outerExpiresMs, jwtExpMs);
+  } else if (Number.isFinite(outerExpiresMs)) {
+    expiresMs = outerExpiresMs;
+  } else if (Number.isFinite(jwtExpMs)) {
+    expiresMs = jwtExpMs;
   }
+  const expiresAt = Number.isFinite(expiresMs) ? new Date(expiresMs).toISOString() : null;
 
   if (Number.isFinite(expiresMs) && expiresMs <= nowMs) {
     return {
@@ -184,6 +191,7 @@ export function parseChatGptSessionJson(rawInput, { nowMs = Date.now() } = {}) {
 
   const hasActivePlus = planType === "plus" && activeSubNotExpired;
   const hasActivePro = planType === "pro" && activeSubNotExpired;
+  const subscriptionExpired = (planType === "plus" || planType === "pro") && !activeSubNotExpired;
 
   return {
     ok: true,
@@ -194,6 +202,9 @@ export function parseChatGptSessionJson(rawInput, { nowMs = Date.now() } = {}) {
       planType,
       activeUntil,
       expiresAt,
+      hasActivePlus,
+      hasActivePro,
+      subscriptionExpired,
       tokenPreview: maskTokenPreview(accessToken),
       eligibleForPlus: !hasActivePlus && !hasActivePro,
       eligibleForPro: !hasActivePro,

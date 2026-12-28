@@ -22,12 +22,15 @@ import { mkdir, open, readdir, readFile, rm, stat } from "node:fs/promises";
 import { isIP } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { basename, delimiter, dirname, extname, join, resolve } from "node:path";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
 import { fileExists } from "./app-file.mjs";
 
 const PROBE_TIMEOUT_MS = 10_000;
 const MANIFEST_TIMEOUT_MS = 6_500;
 const HEAD_PROBE_TIMEOUT_MS = 5_000;
+const DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
 const PARALLEL_MIN_BYTES = 8 * 1024 * 1024;
 const DEFAULT_PARALLEL_CHUNKS = 6;
 const INSTALL_TIMEOUT_MS = 15 * 60_000;
@@ -112,8 +115,30 @@ export function isTrustedInstallerUrl(rawUrl) {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
     const host = parsed.hostname.toLowerCase();
-    return ALLOWED_INSTALLER_HOSTS.some((suffix) => host === suffix || host.endsWith(`.${suffix}`));
+    const pathname = parsed.pathname || "/";
+    if (host === "storage.googleapis.com") {
+      return pathname.startsWith("/antigravity-public/");
+    }
+    if (host === "persistent.oaistatic.com" || host === "cdn.oaistatic.com") {
+      return pathname.startsWith("/codex-app-prod/");
+    }
+    if (host === "downloads.claude.ai") {
+      return pathname.startsWith("/releases/win32/");
+    }
+    if (host === "claude.ai") {
+      return pathname.startsWith("/api/desktop/win32/");
+    }
+    return ALLOWED_INSTALLER_HOSTS.some(
+      (suffix) =>
+        suffix !== "storage.googleapis.com" &&
+        suffix !== "persistent.oaistatic.com" &&
+        suffix !== "cdn.oaistatic.com" &&
+        suffix !== "downloads.claude.ai" &&
+        suffix !== "claude.ai" &&
+        (host === suffix || host.endsWith(`.${suffix}`)),
+    );
   } catch {
     return false;
   }
@@ -453,19 +478,29 @@ function buildAugmentedPath(env = process.env, home = homedir()) {
   return existing.join(delimiter);
 }
 
-function runCommandCapture(command, args, { timeoutMs = PROBE_TIMEOUT_MS, env = process.env } = {}) {
+function runCommandCapture(command, args, { timeoutMs = PROBE_TIMEOUT_MS, env = process.env, signal = null } = {}) {
   return new Promise((resolveCmd) => {
+    if (signal?.aborted) {
+      resolveCmd({ ok: false, code: -1, stdout: "", stderr: "aborted", aborted: true });
+      return;
+    }
     let stdout = "";
     let stderr = "";
     let settled = false;
+    let timer = null;
+    let child = null;
+    const onAbort = () => {
+      try { child?.kill(); } catch {}
+      finish({ ok: false, code: -1, stdout, stderr: "aborted", aborted: true });
+    };
     const finish = (result) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
+      signal?.removeEventListener("abort", onAbort);
       resolveCmd(result);
     };
 
-    let child;
     try {
       child = spawn(command, args, {
         env: { ...env, PATH: buildAugmentedPath(env) },
@@ -477,7 +512,9 @@ function runCommandCapture(command, args, { timeoutMs = PROBE_TIMEOUT_MS, env = 
       return;
     }
 
-    const timer = setTimeout(() => {
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    timer = setTimeout(() => {
       try { child.kill(); } catch {}
       finish({ ok: false, code: -1, stdout, stderr: "probe_timeout" });
     }, timeoutMs);
@@ -491,6 +528,36 @@ function runCommandCapture(command, args, { timeoutMs = PROBE_TIMEOUT_MS, env = 
     });
     child.on("error", (err) => finish({ ok: false, code: -1, stdout, stderr: err.message }));
     child.on("close", (code) => finish({ ok: code === 0, code: code ?? -1, stdout: stdout.trim(), stderr: stderr.trim() }));
+  });
+}
+
+function spawnDetachedVerified(command, args = [], options = {}) {
+  return new Promise((resolveSpawn, rejectSpawn) => {
+    let settled = false;
+    let child;
+    try {
+      child = spawn(command, args, {
+        detached: true,
+        stdio: "ignore",
+        ...options,
+      });
+    } catch (err) {
+      rejectSpawn(err);
+      return;
+    }
+    child.on("error", (err) => {
+      if (settled) return;
+      settled = true;
+      rejectSpawn(err);
+    });
+    child.once("spawn", () => {
+      if (settled) return;
+      settled = true;
+      try {
+        child.unref();
+      } catch {}
+      resolveSpawn(child);
+    });
   });
 }
 
@@ -588,7 +655,7 @@ export async function detectRuntimeAndTools({
       : { available: false, fileName: null, version: null, installerType: null };
 
   if (!isWin) {
-    const codexMac = await resolveFirstExistingPath(["/Applications/Codex.app", "/Applications/ChatGPT.app"]);
+    const codexMac = await resolveFirstExistingPath(["/Applications/Codex.app"]);
     const claudeMac = await resolveFirstExistingPath(["/Applications/Claude.app"]);
     const agyMac = await resolveFirstExistingPath(["/Applications/Antigravity.app", "/usr/bin/antigravity"]);
     return {
@@ -601,11 +668,10 @@ export async function detectRuntimeAndTools({
     };
   }
 
-  const [codexWin32Exe, claudeWin32Exe, antigravityExe, agyDesktopShortcut] = await Promise.all([
+  const [codexWin32Exe, claudeWin32Exe, antigravityExe] = await Promise.all([
     resolveFirstExistingPath([
       join(localAppData, "Programs", "OpenAI", "Codex", "Codex.exe"),
       join(localAppData, "Programs", "Codex", "Codex.exe"),
-      join(localAppData, "Programs", "ChatGPT", "ChatGPT.exe"),
     ]),
     resolveFirstExistingPath([
       join(localAppData, "AnthropicClaude", "claude.exe"),
@@ -617,7 +683,6 @@ export async function detectRuntimeAndTools({
       join(localAppData, "Programs", "antigravity", "Antigravity.exe"),
       join(programFiles, "Antigravity", "Antigravity.exe"),
     ]),
-    fileExists(join(homeDir, "Desktop", "Antigravity.lnk")),
   ]);
 
   const winMeta = await probeWindowsDesktopApps([codexWin32Exe, claudeWin32Exe, antigravityExe]);
@@ -649,8 +714,8 @@ export async function detectRuntimeAndTools({
         bundled: toBundledSummary(bundledClaude),
       },
       antigravity: {
-        installed: Boolean(antigravityExe || agyDesktopShortcut),
-        ideInstalled: Boolean(antigravityExe || agyDesktopShortcut),
+        installed: Boolean(antigravityExe),
+        ideInstalled: Boolean(antigravityExe),
         version: (antigravityExe && winMeta.exeVersions?.[antigravityExe]) || null,
         executablePath: antigravityExe ?? null,
         bundled: toBundledSummary(bundledAgy),
@@ -695,14 +760,14 @@ export async function setUserEnvVar(name, value) {
  * resolveWingetInstallerMetadata queries `winget show --id <packageId> -e` to
  * extract the official HTTPS `.exe` installer URL and SHA-256 hash.
  */
-export async function resolveWingetInstallerMetadata(wingetPath, packageId) {
-  if (!wingetPath) return null;
+export async function resolveWingetInstallerMetadata(wingetPath, packageId, { signal = null } = {}) {
+  if (!wingetPath || signal?.aborted) return null;
   const res = await runCommandCapture(
     wingetPath,
     ["show", "--id", packageId, "-e", "--accept-source-agreements"],
-    { timeoutMs: 20_000 },
+    { timeoutMs: 20_000, signal },
   );
-  if (!res.ok || !res.stdout) return null;
+  if (signal?.aborted || !res.ok || !res.stdout) return null;
   const urlMatch = /(?:Installer Url|安装程序 URL)\s*[:：]\s*(https:\/\/\S+)/i.exec(res.stdout);
   const shaMatch = /(?:Installer SHA256|安装程序 SHA256)\s*[:：]\s*([0-9a-fA-F]{64})/i.exec(res.stdout);
   const verMatch = /(?:Version|版本)\s*[:：]\s*([^\r\n]+)/i.exec(res.stdout);
@@ -1006,11 +1071,18 @@ export function createToolInstaller({
         const headType = (headRes?.headers?.get?.("content-type") || "").toLowerCase();
         const acceptRanges = (headRes?.headers?.get?.("accept-ranges") || "").toLowerCase();
         const headLength = Number(headRes?.headers?.get?.("content-length")) || 0;
+        const headEtag = (headRes?.headers?.get?.("etag") || "").trim();
+        const hasStrongEtag = Boolean(headEtag && !headEtag.startsWith("W/") && !headEtag.startsWith("w/"));
+        const headLastMod = (headRes?.headers?.get?.("last-modified") || "").trim();
+        const validator = hasStrongEtag ? headEtag : headLastMod || "";
+        // Parallel Range requires either an expected SHA-256 digest OR a strong ETag so chunks cannot be stitched across different versions.
+        const canParallelizeSafely = Boolean(expectedSha256 || hasStrongEtag);
         if (
           headRes?.ok &&
           !headType.includes("text/html") &&
           acceptRanges.includes("bytes") &&
-          headLength >= parallelMinBytes
+          headLength >= parallelMinBytes &&
+          canParallelizeSafely
         ) {
           const resolvedUrl = headRes.url || url;
           validateFinalDownloadUrl(resolvedUrl);
@@ -1023,74 +1095,149 @@ export function createToolInstaller({
           let downloadedBytes = 0;
           let lastEmitAt = 0;
           const startedAt = Date.now();
+          const parallelCtrl = new AbortController();
+          const onParentAbortParallel = () => parallelCtrl.abort();
+          signal?.addEventListener("abort", onParentAbortParallel, { once: true });
+
+          const writeFullChunk = async (buf, filePos) => {
+            let offset = 0;
+            while (offset < buf.byteLength) {
+              const { bytesWritten } = await fh.write(buf, offset, buf.byteLength - offset, filePos + offset);
+              if (bytesWritten <= 0) throw new Error("Short disk write during parallel download");
+              offset += bytesWritten;
+            }
+          };
+
+          const workers = Array.from({ length: chunkCount }, async (_, idx) => {
+            const start = idx * chunkSize;
+            const end = Math.min(headLength - 1, (idx + 1) * chunkSize - 1);
+            if (start > end) return;
+            let pos = start;
+
+            for (let attempt = 0; attempt < 3 && pos <= end; attempt += 1) {
+              if (parallelCtrl.signal.aborted) throw new Error("已取消下载。");
+              const chunkCtrl = new AbortController();
+              const onAbortChunk = () => chunkCtrl.abort();
+              parallelCtrl.signal.addEventListener("abort", onAbortChunk, { once: true });
+              let chunkIdleTimer = null;
+              const resetChunkIdle = () => {
+                if (chunkIdleTimer) clearTimeout(chunkIdleTimer);
+                chunkIdleTimer = setTimeout(() => chunkCtrl.abort(), DOWNLOAD_IDLE_TIMEOUT_MS);
+                chunkIdleTimer.unref?.();
+              };
+              const clearChunkIdle = () => {
+                if (chunkIdleTimer) {
+                  clearTimeout(chunkIdleTimer);
+                  chunkIdleTimer = null;
+                }
+              };
+              try {
+                resetChunkIdle();
+                const reqHeaders = { Range: `bytes=${pos}-${end}` };
+                if (validator) reqHeaders["If-Range"] = validator;
+                const partRes = await fetcher(resolvedUrl, {
+                  method: "GET",
+                  headers: reqHeaders,
+                  redirect: "follow",
+                  signal: chunkCtrl.signal,
+                });
+                resetChunkIdle();
+                if (partRes.status !== 206 || !partRes.body) {
+                  void partRes.body?.cancel?.().catch(() => {});
+                  throw new Error(`HTTP ${partRes.status} does not honor Range`);
+                }
+                validateFinalDownloadUrl(partRes.url || resolvedUrl);
+
+                // Strictly verify Content-Range bounds & total length plus validator consistency.
+                const cr = (partRes.headers?.get?.("content-range") || "").trim();
+                const crMatch = /^bytes\s+(\d+)-(\d+)\/(\d+)$/i.exec(cr);
+                if (
+                  !crMatch ||
+                  Number(crMatch[1]) !== pos ||
+                  Number(crMatch[2]) < pos ||
+                  Number(crMatch[2]) > end ||
+                  Number(crMatch[3]) !== headLength
+                ) {
+                  void partRes.body?.cancel?.().catch(() => {});
+                  throw new Error(`Invalid Content-Range header: ${cr || "(missing)"}`);
+                }
+                const partEtag = (partRes.headers?.get?.("etag") || "").trim();
+                if (hasStrongEtag && partEtag !== headEtag) {
+                  void partRes.body?.cancel?.().catch(() => {});
+                  throw new Error("Remote package ETag missing or changed during parallel download");
+                }
+                const expectedPartEnd = Number(crMatch[2]);
+
+                const partReader = partRes.body.getReader();
+                try {
+                  while (true) {
+                    resetChunkIdle();
+                    const { done, value } = await partReader.read();
+                    if (done) break;
+                    if (!value?.byteLength) continue;
+                    const writeLen = Math.min(value.byteLength, expectedPartEnd - pos + 1);
+                    if (writeLen <= 0) break;
+                    const sliceBuf = Buffer.from(value.buffer, value.byteOffset, writeLen);
+                    await writeFullChunk(sliceBuf, pos);
+                    pos += writeLen;
+                    downloadedBytes += writeLen;
+
+                    const now = Date.now();
+                    if (now - lastEmitAt >= 220) {
+                      lastEmitAt = now;
+                      const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
+                      const speedMBps = downloadedBytes / (1024 * 1024) / elapsedSec;
+                      const percent = Math.min(99, Math.round((downloadedBytes / headLength) * 100));
+                      const dlMB = (downloadedBytes / (1024 * 1024)).toFixed(1);
+                      const totMB = `${(headLength / (1024 * 1024)).toFixed(1)} MB`;
+                      emit(
+                        target,
+                        "downloading",
+                        `正在从${sourceLabel}多线程加速下载（${chunkCount} 通道）：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`,
+                        {
+                          percent,
+                          downloadedBytes,
+                          totalBytes: headLength,
+                          speedMBps: Number(speedMBps.toFixed(2)),
+                        },
+                      );
+                    }
+                  }
+                } finally {
+                  partReader.releaseLock?.();
+                }
+                if (pos <= expectedPartEnd) throw new Error("Incomplete Range chunk");
+                if (pos <= end) {
+                  // Server returned a valid sub-range; loop to fetch remaining bytes.
+                  attempt = -1;
+                }
+              } catch (chunkErr) {
+                if (parallelCtrl.signal.aborted || attempt === 2) throw chunkErr;
+                await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
+              } finally {
+                clearChunkIdle();
+                parallelCtrl.signal.removeEventListener("abort", onAbortChunk);
+              }
+            }
+            if (pos <= end) throw new Error("Failed to complete Range segment");
+          });
 
           try {
-            await Promise.all(
-              Array.from({ length: chunkCount }, async (_, idx) => {
-                const start = idx * chunkSize;
-                const end = Math.min(headLength - 1, (idx + 1) * chunkSize - 1);
-                if (start > end) return;
-                let pos = start;
-
-                for (let attempt = 0; attempt < 3 && pos <= end; attempt += 1) {
-                  if (signal?.aborted) throw new Error("已取消下载。");
-                  try {
-                    const partRes = await fetcher(resolvedUrl, {
-                      method: "GET",
-                      headers: { Range: `bytes=${pos}-${end}` },
-                      redirect: "follow",
-                      signal,
-                    });
-                    if (partRes.status !== 206 || !partRes.body) {
-                      void partRes.body?.cancel?.().catch(() => {});
-                      throw new Error(`HTTP ${partRes.status} does not honor Range`);
-                    }
-                    validateFinalDownloadUrl(partRes.url || resolvedUrl);
-                    const partReader = partRes.body.getReader();
-                    while (true) {
-                      const { done, value } = await partReader.read();
-                      if (done) break;
-                      if (!value?.byteLength) continue;
-                      const writeLen = Math.min(value.byteLength, end - pos + 1);
-                      if (writeLen <= 0) break;
-                      await fh.write(value, 0, writeLen, pos);
-                      pos += writeLen;
-                      downloadedBytes += writeLen;
-
-                      const now = Date.now();
-                      if (now - lastEmitAt >= 220) {
-                        lastEmitAt = now;
-                        const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
-                        const speedMBps = downloadedBytes / (1024 * 1024) / elapsedSec;
-                        const percent = Math.min(99, Math.round((downloadedBytes / headLength) * 100));
-                        const dlMB = (downloadedBytes / (1024 * 1024)).toFixed(1);
-                        const totMB = `${(headLength / (1024 * 1024)).toFixed(1)} MB`;
-                        emit(
-                          target,
-                          "downloading",
-                          `正在从${sourceLabel}多线程加速下载（${chunkCount} 通道）：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`,
-                          {
-                            percent,
-                            downloadedBytes,
-                            totalBytes: headLength,
-                            speedMBps: Number(speedMBps.toFixed(2)),
-                          },
-                        );
-                      }
-                    }
-                    if (pos <= end) throw new Error("Incomplete Range chunk");
-                    break;
-                  } catch (chunkErr) {
-                    if (signal?.aborted || attempt === 2) throw chunkErr;
-                    await new Promise((r) => setTimeout(r, 600 * (attempt + 1)));
-                  }
-                }
-              }),
-            );
+            await Promise.all(workers);
+            const finalStat = await stat(destFile);
+            if (finalStat.size !== headLength || downloadedBytes !== headLength) {
+              throw new Error(`Parallel download length mismatch: expected ${headLength}, got ${finalStat.size}`);
+            }
             completedParallel = true;
             finalDownloadedBytes = downloadedBytes;
             finalTotalBytes = headLength;
+          } catch (workerErr) {
+            // Abort all sibling workers and wait for them to settle BEFORE closing file handle & falling back!
+            parallelCtrl.abort();
+            await Promise.allSettled(workers);
+            throw workerErr;
           } finally {
+            signal?.removeEventListener("abort", onParentAbortParallel);
             await fh.close().catch(() => {});
           }
         }
@@ -1112,6 +1259,10 @@ export function createToolInstaller({
           throw new Error("安装包 SHA-256 完整性校验未通过，已自动清理临时文件。");
         }
       }
+      if (signal?.aborted) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("已取消下载。");
+      }
       emit(
         target,
         "verifying",
@@ -1125,102 +1276,151 @@ export function createToolInstaller({
       return;
     }
 
-    const res = await fetcher(url, {
-      redirect: "follow",
-      signal,
-    });
-    if (!res.ok || !res.body) {
-      throw new Error(`下载安装包失败（HTTP ${res.status}）`);
-    }
-    const respType = (res.headers?.get?.("content-type") || "").toLowerCase();
-    if (respType.includes("text/html")) {
-      void res.body.cancel?.().catch(() => {});
-      throw new Error("下载节点返回了网页 HTML 而非二进制安装包。");
-    }
-
-    const finalUrl = res.url || url;
-    try {
-      validateFinalDownloadUrl(finalUrl);
-    } catch (urlErr) {
-      void res.body.cancel?.().catch(() => {});
-      throw urlErr;
-    }
-
-    const totalBytes = Number(res.headers.get("content-length")) || 0;
-    const hash = createHash("sha256");
-    const writer = createWriteStream(destFile);
-    const reader = res.body.getReader();
-
-    let downloadedBytes = 0;
-    let lastEmitAt = 0;
-    const startedAt = Date.now();
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (!value?.byteLength) continue;
-        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
-        hash.update(buf);
-        downloadedBytes += buf.byteLength;
-        if (!writer.write(buf)) {
-          await new Promise((r) => writer.once("drain", r));
-        }
-
-        const now = Date.now();
-        if (now - lastEmitAt >= 220) {
-          lastEmitAt = now;
-          const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
-          const speedMBps = downloadedBytes / (1024 * 1024) / elapsedSec;
-          const percent = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : null;
-          const dlMB = (downloadedBytes / (1024 * 1024)).toFixed(1);
-          const totMB = totalBytes > 0 ? `${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : "未知大小";
-          emit(target, "downloading", `正在从${sourceLabel}下载安装包：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`, {
-            percent,
-            downloadedBytes,
-            totalBytes,
-            speedMBps: Number(speedMBps.toFixed(2)),
-          });
-        }
+    const singleCtrl = new AbortController();
+    const onParentAbortSingle = () => singleCtrl.abort();
+    signal?.addEventListener("abort", onParentAbortSingle, { once: true });
+    let timedOutSingle = false;
+    let singleIdleTimer = null;
+    const resetSingleIdle = () => {
+      if (singleIdleTimer) clearTimeout(singleIdleTimer);
+      singleIdleTimer = setTimeout(() => {
+        timedOutSingle = true;
+        singleCtrl.abort();
+      }, DOWNLOAD_IDLE_TIMEOUT_MS);
+      singleIdleTimer.unref?.();
+    };
+    const clearSingleIdle = () => {
+      if (singleIdleTimer) {
+        clearTimeout(singleIdleTimer);
+        singleIdleTimer = null;
       }
-      await new Promise((resolveEnd, rejectEnd) => {
-        writer.end((err) => (err ? rejectEnd(err) : resolveEnd()));
+    };
+
+    try {
+      resetSingleIdle();
+      const res = await fetcher(url, {
+        redirect: "follow",
+        signal: singleCtrl.signal,
       });
-    } catch (error) {
-      writer.destroy();
-      await rm(destFile, { force: true }).catch(() => {});
-      throw error;
-    }
+      resetSingleIdle();
+      if (!res.ok || !res.body) {
+        throw new Error(`下载安装包失败（HTTP ${res.status}）`);
+      }
+      const respType = (res.headers?.get?.("content-type") || "").toLowerCase();
+      if (respType.includes("text/html")) {
+        void res.body.cancel?.().catch(() => {});
+        throw new Error("下载节点返回了网页 HTML 而非二进制安装包。");
+      }
 
-    const actualSha256 = hash.digest("hex").toLowerCase();
-    if (expectedSha256 && actualSha256 !== expectedSha256.toLowerCase()) {
-      await rm(destFile, { force: true }).catch(() => {});
-      throw new Error("安装包 SHA-256 完整性校验未通过，已自动清理临时文件。");
-    }
+      const finalUrl = res.url || url;
+      try {
+        validateFinalDownloadUrl(finalUrl);
+      } catch (urlErr) {
+        void res.body.cancel?.().catch(() => {});
+        throw urlErr;
+      }
 
-    emit(
-      target,
-      "verifying",
-      `安装包下载完成${expectedSha256 ? "（官方 SHA-256 完整性校验通过）" : ""}，正在启动安装程序…`,
-      {
-        percent: 100,
-        downloadedBytes,
-        totalBytes: totalBytes || downloadedBytes,
-      },
-    );
+      const totalBytes = Number(res.headers.get("content-length")) || 0;
+      const hash = createHash("sha256");
+      let downloadedBytes = 0;
+      let lastEmitAt = 0;
+      const startedAt = Date.now();
+
+      const inspector = new Transform({
+        transform(chunk, _encoding, callback) {
+          resetSingleIdle();
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          hash.update(buf);
+          downloadedBytes += buf.byteLength;
+
+          const now = Date.now();
+          if (now - lastEmitAt >= 220) {
+            lastEmitAt = now;
+            const elapsedSec = Math.max(0.2, (now - startedAt) / 1000);
+            const speedMBps = downloadedBytes / (1024 * 1024) / elapsedSec;
+            const percent = totalBytes > 0 ? Math.min(99, Math.round((downloadedBytes / totalBytes) * 100)) : null;
+            const dlMB = (downloadedBytes / (1024 * 1024)).toFixed(1);
+            const totMB = totalBytes > 0 ? `${(totalBytes / (1024 * 1024)).toFixed(1)} MB` : "未知大小";
+            emit(target, "downloading", `正在从${sourceLabel}下载安装包：${dlMB} MB / ${totMB} (${speedMBps.toFixed(1)} MB/s)`, {
+              percent,
+              downloadedBytes,
+              totalBytes,
+              speedMBps: Number(speedMBps.toFixed(2)),
+            });
+          }
+          callback(null, buf);
+        },
+      });
+
+      const writer = createWriteStream(destFile, { flags: "wx" });
+      try {
+        await pipeline(Readable.fromWeb(res.body), inspector, writer, { signal: singleCtrl.signal });
+      } catch (streamErr) {
+        try {
+          await res.body.cancel?.();
+        } catch {}
+        await rm(destFile, { force: true }).catch(() => {});
+        if (timedOutSingle) {
+          throw new Error("安装包下载长时间无响应（已超时），请检查网络或代理后重试。");
+        }
+        throw streamErr;
+      }
+
+      if (signal?.aborted) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("已取消下载。");
+      }
+
+      if (totalBytes > 0 && downloadedBytes !== totalBytes) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("安装包下载不完整，已自动清理临时文件，请重试。");
+      }
+
+      const actualSha256 = hash.digest("hex").toLowerCase();
+      if (expectedSha256 && actualSha256 !== expectedSha256.toLowerCase()) {
+        await rm(destFile, { force: true }).catch(() => {});
+        throw new Error("安装包 SHA-256 完整性校验未通过，已自动清理临时文件。");
+      }
+
+      emit(
+        target,
+        "verifying",
+        `安装包下载完成${expectedSha256 ? "（官方 SHA-256 完整性校验通过）" : ""}，正在启动安装程序…`,
+        {
+          percent: 100,
+          downloadedBytes,
+          totalBytes: totalBytes || downloadedBytes,
+        },
+      );
+    } finally {
+      clearSingleIdle();
+      signal?.removeEventListener("abort", onParentAbortSingle);
+    }
   }
 
-  function runInstallerProcess(target, exePath, args = [], extraEnv = {}) {
+  function runInstallerProcess(target, exePath, args = [], extraEnv = {}, { signal } = {}) {
     return new Promise((resolveProc) => {
+      if (signal?.aborted) {
+        resolveProc({ ok: false, canceled: true, error: "已取消安装。" });
+        return;
+      }
       let settled = false;
+      let timer = null;
+      let child = null;
+
+      const onAbort = () => {
+        try { child?.kill(); } catch {}
+        finish({ ok: false, canceled: true, error: "已取消安装。" });
+      };
+
       const finish = (result) => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        if (timer) clearTimeout(timer);
+        signal?.removeEventListener("abort", onAbort);
         resolveProc(result);
       };
 
-      let child;
       try {
         child = spawn(exePath, args, {
           env: { ...process.env, ...extraEnv },
@@ -1232,6 +1432,8 @@ export function createToolInstaller({
         return;
       }
 
+      signal?.addEventListener("abort", onAbort, { once: true });
+
       if (activeTask) {
         const prevAbort = activeTask.cancel;
         activeTask.cancel = () => {
@@ -1240,7 +1442,7 @@ export function createToolInstaller({
         };
       }
 
-      const timer = setTimeout(() => {
+      timer = setTimeout(() => {
         try { child.kill(); } catch {}
         finish({ ok: false, error: "安装程序等待超时。" });
       }, INSTALL_TIMEOUT_MS);
@@ -1256,7 +1458,8 @@ export function createToolInstaller({
       child.stderr?.on("data", forward);
       child.on("error", (err) => finish({ ok: false, error: err.message }));
       child.on("close", (code) => {
-        if (code === 0) finish({ ok: true });
+        if (signal?.aborted) finish({ ok: false, canceled: true, error: "已取消安装。" });
+        else if (code === 0) finish({ ok: true });
         else finish({ ok: false, code, error: `安装程序退出（代码 ${code}）` });
       });
     });
@@ -1265,9 +1468,12 @@ export function createToolInstaller({
   async function executeLocalPackage(
     target,
     packagePath,
-    { installerType = inferInstallerType(packagePath), expectedSha256 = null, dependencies = [], version = null, skipVerify = false } = {},
+    { installerType = inferInstallerType(packagePath), expectedSha256 = null, dependencies = [], version = null, skipVerify = false, signal } = {},
   ) {
     const label = CLIENT_LABELS[target] || target;
+    if (signal?.aborted) {
+      return { ok: false, canceled: true, error: "已取消安装。" };
+    }
     if (!skipVerify && expectedSha256) {
       emit(target, "verifying", `正在校验 ${basename(packagePath)} 的官方 SHA-256 签名摘要…`, { percent: 95 });
       const check = await verifyFileSha256(packagePath, expectedSha256);
@@ -1275,20 +1481,33 @@ export function createToolInstaller({
         return { ok: false, error: check.error };
       }
     }
+    if (signal?.aborted) {
+      return { ok: false, canceled: true, error: "已取消安装。" };
+    }
 
     if (installerType === "msix") {
       emit(target, "installing", `正在通过 Windows 系统部署引擎静默安装 ${basename(packagePath)}…`, { percent: 98 });
+      // Add-AppxPackage accepts `-Path` (NOT `-LiteralPath`), so escape wildcard chars via WildcardPattern::Escape.
       const psScript = `
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 $pkgPath = $env:__BLUSHHUB_MSIX_PATH
+if (-not (Test-Path -LiteralPath $pkgPath)) { throw "MSIX package not found: $pkgPath" }
+$escapedPkgPath = [Management.Automation.WildcardPattern]::Escape($pkgPath)
 $depsRaw = $env:__BLUSHHUB_MSIX_DEPS
 $deps = @()
-if ($depsRaw) { $deps = @($depsRaw | ConvertFrom-Json) | Where-Object { $_ -and (Test-Path -LiteralPath $_) } }
+if ($depsRaw) {
+  $parsedDeps = $depsRaw | ConvertFrom-Json
+  foreach ($depItem in $parsedDeps) {
+    if ($depItem -and (Test-Path -LiteralPath ([string]$depItem))) {
+      $deps += [Management.Automation.WildcardPattern]::Escape([string]$depItem)
+    }
+  }
+}
 if ($deps.Count -gt 0) {
-  Add-AppxPackage -LiteralPath $pkgPath -DependencyPath $deps -ForceApplicationShutdown
+  Add-AppxPackage -Path $escapedPkgPath -DependencyPath $deps -ForceApplicationShutdown
 } else {
-  Add-AppxPackage -LiteralPath $pkgPath -ForceApplicationShutdown
+  Add-AppxPackage -Path $escapedPkgPath -ForceApplicationShutdown
 }
 Write-Output "MSIX 桌面包部署完成。"
 `;
@@ -1300,29 +1519,46 @@ Write-Output "MSIX 桌面包部署完成。"
           __BLUSHHUB_MSIX_PATH: packagePath,
           __BLUSHHUB_MSIX_DEPS: JSON.stringify(dependencies),
         },
+        { signal },
       );
+      if (signal?.aborted || appxRes.canceled) {
+        return { ok: false, canceled: true, error: "已取消安装。" };
+      }
       if (appxRes.ok) {
         await tryCreateDesktopShortcut(target);
         emit(target, "completed", `${label}${version ? ` (v${version})` : ""} 安装完成！`, { percent: 100 });
         return { ok: true };
       }
-      // Fallback to native Windows App Installer GUI if silent Add-AppxPackage needs interactive dependency resolution
-      spawn("explorer.exe", [packagePath], { detached: true, stdio: "ignore" }).unref();
+      // Fallback to native Windows App Installer GUI; await spawn verification and RETAIN packageFile so Explorer can read it!
+      try {
+        await spawnDetachedVerified("explorer.exe", [packagePath]);
+      } catch (spawnErr) {
+        return {
+          ok: false,
+          error: `无法启动 Windows 应用安装器：${spawnErr instanceof Error ? spawnErr.message : String(spawnErr)}`,
+        };
+      }
       emit(
         target,
         "completed",
         `已唤起 Windows 原生应用安装器打开 ${basename(packagePath)}，点击「安装」即可完成部署。`,
         { percent: 100 },
       );
-      return { ok: true, openedAppInstaller: true };
+      return { ok: true, openedAppInstaller: true, retainPackageFile: true };
     }
 
     // Win32 / NSIS `.exe` installer
     emit(target, "installing", `正在运行 ${label} 安装程序…`, { percent: 98 });
     const silentFirst = target === "antigravity" || installerType === "nsis";
-    const firstRes = await runInstallerProcess(target, packagePath, silentFirst ? ["/S"] : []);
+    const firstRes = await runInstallerProcess(target, packagePath, silentFirst ? ["/S"] : [], {}, { signal });
+    if (signal?.aborted || firstRes.canceled) {
+      return { ok: false, canceled: true, error: "已取消安装。" };
+    }
     if (!firstRes.ok && silentFirst) {
-      const interactiveRes = await runInstallerProcess(target, packagePath, []);
+      const interactiveRes = await runInstallerProcess(target, packagePath, [], {}, { signal });
+      if (signal?.aborted || interactiveRes.canceled) {
+        return { ok: false, canceled: true, error: "已取消安装。" };
+      }
       if (!interactiveRes.ok) return interactiveRes;
     } else if (!firstRes.ok) {
       return firstRes;
@@ -1362,13 +1598,27 @@ Write-Output "MSIX 桌面包部署完成。"
       return { ok: false, error: "仅支持 .exe、.msix 或 .msixbundle 格式的桌面客户端安装包。" };
     }
 
-    activeTask = { target, cancel: () => {} };
+    const controller = new AbortController();
+    activeTask = { target, cancel: () => controller.abort() };
     try {
       emit(target, "installing", `已选择本地离线安装包：${basename(filePath)}`, { percent: 50 });
-      return await executeLocalPackage(target, filePath, {
+      const res = await executeLocalPackage(target, filePath, {
         installerType: inferInstallerType(filePath),
+        signal: controller.signal,
       });
+      if (res?.canceled || controller.signal.aborted) {
+        emit(target, "canceled", "已取消本次离线安装。");
+        return { ok: false, canceled: true, error: "已取消安装。" };
+      }
+      if (!res?.ok) {
+        emit(target, "failed", res?.error || "本地安装包执行失败。");
+      }
+      return res;
     } catch (error) {
+      if (controller.signal.aborted) {
+        emit(target, "canceled", "已取消本次离线安装。");
+        return { ok: false, canceled: true, error: "已取消安装。" };
+      }
       const msg = error instanceof Error ? error.message : "本地安装包执行失败。";
       emit(target, "failed", msg);
       return { ok: false, error: msg };
@@ -1403,12 +1653,18 @@ Write-Output "MSIX 桌面包部署完成。"
           `检测到内置离线安装包 ${bundled.fileName}（免网络 / 免代理直装）…`,
           { percent: 60 },
         );
-        return await executeLocalPackage(target, bundled.filePath, {
+        const execRes = await executeLocalPackage(target, bundled.filePath, {
           installerType: bundled.installerType,
           expectedSha256: bundled.sha256,
           dependencies: bundled.dependencies,
           version: bundled.version,
+          signal: controller.signal,
         });
+        if (execRes?.canceled || controller.signal.aborted) {
+          emit(target, "canceled", "已取消本次客户端安装。");
+          return { ok: false, canceled: true, error: "已取消安装。" };
+        }
+        return execRes;
       }
 
       // =========================================================================
@@ -1432,6 +1688,7 @@ Write-Output "MSIX 桌面包部署完成。"
         await mkdir(dlDir, { recursive: true });
         const ext = mirrorEntry.installerType === "msix" ? ".msix" : ".exe";
         const mirrorDest = join(dlDir, `${target}-mirror-${Date.now()}${ext}`);
+        let retainMirrorFile = false;
         try {
           await downloadFileWithProgress(target, mirrorEntry.url, mirrorDest, {
             expectedSha256: mirrorEntry.sha256,
@@ -1439,11 +1696,18 @@ Write-Output "MSIX 桌面包部署完成。"
             sourceLabel: "免代理直连源",
             signal: controller.signal,
           });
-          return await executeLocalPackage(target, mirrorDest, {
+          const execRes = await executeLocalPackage(target, mirrorDest, {
             installerType: mirrorEntry.installerType,
             version: mirrorEntry.version,
             skipVerify: true, // Already verified SHA-256 during download
+            signal: controller.signal,
           });
+          if (execRes?.retainPackageFile) retainMirrorFile = true;
+          if (execRes?.canceled || controller.signal.aborted) {
+            emit(target, "canceled", "已取消本次客户端安装。");
+            return { ok: false, canceled: true, error: "已取消安装。" };
+          }
+          return execRes;
         } catch (mirrorErr) {
           if (controller.signal.aborted) throw mirrorErr;
           const reason = mirrorErr instanceof Error ? mirrorErr.message : "连接失败";
@@ -1454,7 +1718,9 @@ Write-Output "MSIX 桌面包部署完成。"
             { percent: 6 },
           );
         } finally {
-          await rm(mirrorDest, { force: true }).catch(() => {});
+          if (!retainMirrorFile) {
+            await rm(mirrorDest, { force: true }).catch(() => {});
+          }
         }
       }
 
@@ -1482,10 +1748,14 @@ Write-Output "MSIX 桌面包部署完成。"
           const dlDir = join(tmpdir(), "blushhub-installers");
           await mkdir(dlDir, { recursive: true });
           const msixDest = join(dlDir, `codex-desktop-${Date.now()}.msix`);
+          let retainMsixFile = false;
           try {
             let remoteVersion = null;
             try {
-              const headRes = await fetcher(directMsixUrl, { method: "HEAD", signal: controller.signal });
+              const headRes = await fetcher(directMsixUrl, {
+                method: "HEAD",
+                signal: AbortSignal.any([controller.signal, AbortSignal.timeout(HEAD_PROBE_TIMEOUT_MS)]),
+              });
               remoteVersion = headRes.headers?.get?.("x-ms-meta-package_version") || null;
             } catch {}
             await downloadFileWithProgress("codex", directMsixUrl, msixDest, {
@@ -1494,11 +1764,18 @@ Write-Output "MSIX 桌面包部署完成。"
               sourceLabel: "OpenAI 官方 CDN",
               signal: controller.signal,
             });
-            return await executeLocalPackage("codex", msixDest, {
+            const execRes = await executeLocalPackage("codex", msixDest, {
               installerType: "msix",
               version: remoteVersion,
               skipVerify: true,
+              signal: controller.signal,
             });
+            if (execRes?.retainPackageFile) retainMsixFile = true;
+            if (execRes?.canceled || controller.signal.aborted) {
+              emit("codex", "canceled", "已取消本次客户端安装。");
+              return { ok: false, canceled: true, error: "已取消安装。" };
+            }
+            return execRes;
           } catch (directErr) {
             if (controller.signal.aborted) throw directErr;
             const reason = directErr instanceof Error ? directErr.message : "连接异常";
@@ -1509,21 +1786,32 @@ Write-Output "MSIX 桌面包部署完成。"
               { percent: 12 },
             );
           } finally {
-            await rm(msixDest, { force: true }).catch(() => {});
+            if (!retainMsixFile) {
+              await rm(msixDest, { force: true }).catch(() => {});
+            }
           }
         }
 
         emit("codex", "resolving", "正在通过微软官方商店准备 OpenAI Codex 桌面客户端…", { percent: 14 });
         if (wingetPath) {
-          const storeInstall = await runInstallerProcess("codex", wingetPath, [
-            "install",
-            "--id",
-            "9PLM9XGG6VKS",
-            "-s",
-            "msstore",
-            "--accept-package-agreements",
-            "--accept-source-agreements",
-          ]);
+          const storeInstall = await runInstallerProcess(
+            "codex",
+            wingetPath,
+            [
+              "install",
+              "--id",
+              "9PLM9XGG6VKS",
+              "-s",
+              "msstore",
+              "--accept-package-agreements",
+              "--accept-source-agreements",
+            ],
+            {},
+            { signal: controller.signal },
+          );
+          if (controller.signal.aborted || storeInstall.canceled) {
+            return { ok: false, canceled: true, error: "已取消安装。" };
+          }
           if (storeInstall.ok) {
             await tryCreateDesktopShortcut("codex");
             emit("codex", "completed", "OpenAI Codex 桌面客户端安装完成！", { percent: 100 });
@@ -1552,7 +1840,11 @@ Write-Output "MSIX 桌面包部署完成。"
       if (target === "claude" || target === "antigravity") {
         const wingetId = target === "claude" ? "Anthropic.Claude" : "Google.Antigravity";
         emit(target, "resolving", `正在解析 ${label} 最新官方安装包直链（自动继承系统代理设置）…`, { percent: 8 });
-        const meta = await resolveWingetInstallerMetadata(wingetPath, wingetId);
+        const meta = await resolveWingetInstallerMetadata(wingetPath, wingetId, { signal: controller.signal });
+        if (controller.signal.aborted) {
+          emit(target, "canceled", "已取消本次客户端下载。");
+          return { ok: false, canceled: true, error: "已取消下载。" };
+        }
         const downloadUrl = meta?.url || FALLBACK_DIRECT_INSTALLER_URLS[target] || "";
 
         if (downloadUrl && isTrustedInstallerUrl(downloadUrl)) {
@@ -1566,16 +1858,26 @@ Write-Output "MSIX 桌面包部署完成。"
               sourceLabel: "官方源",
               signal: controller.signal,
             });
-            return await executeLocalPackage(target, installerFile, {
+            const execRes = await executeLocalPackage(target, installerFile, {
               installerType: target === "antigravity" ? "nsis" : "exe",
               version: meta?.version ?? null,
               skipVerify: true,
+              signal: controller.signal,
             });
+            if (execRes?.canceled || controller.signal.aborted) {
+              emit(target, "canceled", "已取消本次客户端安装。");
+              return { ok: false, canceled: true, error: "已取消安装。" };
+            }
+            return execRes;
           } finally {
             await rm(installerFile, { force: true }).catch(() => {});
           }
         }
 
+        if (controller.signal.aborted) {
+          emit(target, "canceled", "已取消本次客户端下载。");
+          return { ok: false, canceled: true, error: "已取消下载。" };
+        }
         await openExternal(OFFICIAL_DOWNLOAD_URLS[target]);
         emit(target, "completed", `已打开 ${label} 官方安装包下载页。`, { percent: 100 });
         return { ok: true, openedBrowser: true };
@@ -1606,29 +1908,20 @@ Write-Output "MSIX 桌面包部署完成。"
     }
 
     if (isWin && info.aumid) {
-      const child = spawn("explorer.exe", [`shell:AppsFolder\\${info.aumid}`], {
-        detached: true,
-        stdio: "ignore",
-      });
-      child.unref();
-      return { ok: true };
+      try {
+        await spawnDetachedVerified("explorer.exe", [`shell:AppsFolder\\${info.aumid}`]);
+        return { ok: true };
+      } catch (err) {
+        return { ok: false, error: `无法启动桌面客户端：${err instanceof Error ? err.message : String(err)}` };
+      }
     }
 
     if (info.executablePath) {
-      const child = spawn(info.executablePath, [], {
-        detached: true,
-        stdio: "ignore",
-      });
-      child.unref();
-      return { ok: true };
-    }
-
-    if (target === "antigravity" && isWin) {
-      const shortcut = join(homedir(), "Desktop", "Antigravity.lnk");
-      if (await fileExists(shortcut)) {
-        const child = spawn("cmd.exe", ["/c", "start", "", shortcut], { detached: true, stdio: "ignore" });
-        child.unref();
+      try {
+        await spawnDetachedVerified(info.executablePath, []);
         return { ok: true };
+      } catch (err) {
+        return { ok: false, error: `无法启动桌面客户端（可执行文件可能已被移除或拦截）：${err instanceof Error ? err.message : String(err)}` };
       }
     }
 

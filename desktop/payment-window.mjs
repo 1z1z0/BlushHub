@@ -1,6 +1,7 @@
 /**
  * payment-window.mjs manages BlushHub's isolated built-in checkout BrowserWindow
- * for payment orders returning a hosted cashier URL or safe HTML form.
+ * for payment orders returning a hosted cashier URL or safe HTML form, enforcing
+ * gateway + approved payment-provider host policies across every navigation and redirect.
  */
 import { validateSafePaymentUrl } from "./recharge.mjs";
 
@@ -78,6 +79,14 @@ export function createPaymentWindowController({
 
     partitionSeq += 1;
     const allowLoopbackHttp = Boolean(target.allowLoopbackHttp);
+    const gatewayOrigin = target.gatewayOrigin ?? null;
+    const allowUrl = (candidate) =>
+      Boolean(isSafeNavigationUrl(candidate, { allowLoopbackHttp, gatewayOrigin }));
+
+    if (!allowUrl(target.url)) {
+      return { ok: false, error: "支付收银台域名不在受信任支付渠道白名单内，已拦截打开。" };
+    }
+
     const parent = getParentWindow?.();
     const win = createBrowserWindow({
       parent: isAlive(parent) ? parent : undefined,
@@ -105,7 +114,6 @@ export function createPaymentWindowController({
     const paymentSession = webContents?.session ?? null;
     paymentSession?.setPermissionRequestHandler?.((_wc, _perm, callback) => callback(false));
 
-    const allowUrl = (candidate) => Boolean(isSafeNavigationUrl(candidate, { allowLoopbackHttp }));
     webContents?.setWindowOpenHandler?.(({ url }) => {
       if (allowUrl(url) && isAlive(win)) {
         void win.loadURL(url).catch(() => {});

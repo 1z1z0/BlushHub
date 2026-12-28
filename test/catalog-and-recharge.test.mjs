@@ -392,3 +392,331 @@ test("IPC channel parity, BlushNext UI assets, and strict CSP/security complianc
     }
   }
 });
+
+test("Round 1 adversarial regressions: catalog object errors, Codex responses requirement, scoped encrypted settings, sparse recharge polls, and auth refresh/logout races", async () => {
+  const { createDesktopAuth } = await import("../desktop/auth.mjs");
+
+  // 1. Codex requires openai_responses (rejects chat-completions-only models)
+  assert.equal(
+    modelMatchesClient({ id: "chat-only-model", protocols: ["openai_chat_completions"] }, "codex"),
+    false,
+  );
+  assert.equal(
+    modelMatchesClient({ id: "gpt-5.4", protocols: ["openai_responses"] }, "codex"),
+    true,
+  );
+
+  // 2. Structured object error from gateway is normalized to plain string (never crashes React JSX)
+  const objErrRes = await loadFullCatalog(
+    { origin: "https://blushapi.com", apiKey: "sk-x", credentialKind: "web_jwt" },
+    async () => jsonResponse(403, { code: 403, message: { nested: "oops" }, detail: { message: "分组已停用" } }),
+  );
+  assert.equal(objErrRes.ok, false);
+  assert.equal(typeof objErrRes.error, "string");
+  assert.equal(objErrRes.error, "分组已停用");
+
+  // 3. resolveWebJwtClientKey does NOT silently hijack unrelated personal keys on HTTP 503
+  const hijackRes = await resolveClientCredential(
+    { origin: "https://blushapi.com", apiKey: "jwt-tok", credentialKind: "web_jwt" },
+    { client: "codex", groupId: 24, groupName: "Codex" },
+    async (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname === "/api/v1/keys" && (!init?.method || init.method === "GET")) {
+        return jsonResponse(200, {
+          code: 0,
+          data: {
+            items: [
+              { id: 1, name: "My Personal App Key", group_id: 24, status: "active", key: "sk-personal-unrelated-123" },
+            ],
+          },
+        });
+      }
+      return jsonResponse(503, { code: 503, message: "service busy" });
+    },
+  );
+  assert.equal(hijackRes.ok, false);
+
+  // 4. Scoped & safeStorage-encrypted customApiKey prevents cross-gateway/cross-account leakage
+  const dir = await mkdtemp(join(tmpdir(), "blushhub-scoped-settings-"));
+  try {
+    const mockSafeStorage = {
+      isEncryptionAvailable: () => true,
+      encryptString: (s) => Buffer.from(`ENC:${s}`, "utf8"),
+      decryptString: (b) => b.toString("utf8").replace(/^ENC:/, ""),
+    };
+    const settingsFile = join(dir, "settings.json");
+    const store = createSettingsStore(settingsFile, { safeStorage: mockSafeStorage });
+    await store.load();
+    await store.update(
+      { customApiKey: "sk-site-a-secret-key-9999" },
+      { activeScope: { origin: "https://site-a.example", accountId: "101" } },
+    );
+    const rawDisk = await readFile(settingsFile, "utf8");
+    assert.equal(rawDisk.includes("sk-site-a-secret-key-9999"), false, "custom key must not be plaintext on disk");
+    assert.equal(
+      store.getScopedCustomApiKey({ origin: "https://site-a.example", accountId: "101" }),
+      "sk-site-a-secret-key-9999",
+    );
+    assert.equal(
+      store.getScopedCustomApiKey({ origin: "https://site-b.example", accountId: "101" }),
+      "",
+      "different gateway origin must not inherit site A key",
+    );
+    assert.equal(
+      store.getScopedCustomApiKey({ origin: "https://site-a.example", accountId: "202" }),
+      "",
+      "different account must not inherit account A key",
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 5. Recharge enforces gatewayOrigin on pay_url and preserves metadata on sparse status polls
+  const rc = createRechargeClient({
+    getGateway: () => ({
+      origin: "https://blushapi.com",
+      baseUrl: "https://blushapi.com/v1",
+      apiKey: "sk-tok",
+      capabilities: { desktopRecharge: true },
+    }),
+    fetcher: async (url, init) => {
+      const u = new URL(String(url));
+      if (u.pathname.endsWith("/orders") && init?.method === "POST") {
+        return jsonResponse(200, {
+          code: 0,
+          data: {
+            order_id: 500,
+            order_type: "subscription",
+            plan_id: 9,
+            plan_name: "Pro 月卡",
+            amount: 99,
+            pay_amount: 99,
+            currency: "CNY",
+            status: "PENDING",
+            pay_url: "https://evil-untrusted-host.example/phish",
+          },
+        });
+      }
+      if (u.pathname.endsWith("/orders/500")) {
+        return jsonResponse(200, { code: 0, data: { order_id: 500, status: "PAID" } });
+      }
+      return jsonResponse(404, {});
+    },
+  });
+  const created = await rc.createOrder({ orderType: "subscription", planId: 9, paymentType: "alipay" });
+  assert.equal(created.ok, true);
+  assert.equal(created.order.payUrl, null, "untrusted third-party pay_url must be blocked");
+  assert.equal(created.order.outTradeNo, null, "missing outTradeNo must remain null");
+  const polled = await rc.getOrder("500");
+  assert.equal(polled.ok, true);
+  assert.equal(polled.order.status, "PAID");
+  assert.equal(polled.order.orderType, "subscription", "sparse poll must not clobber orderType to balance");
+  assert.equal(polled.order.amount, 99, "sparse poll must not clobber amount to null/0");
+
+  // 6. Auth refresh: transient 503 preserves saved login, and signOut during in-flight refresh never resurrects session
+  let storedRecord = {
+    origin: "https://blushapi.com",
+    credentialKind: "web_jwt",
+    apiKey: "jwt-old-access-token",
+    refreshToken: "rt-1",
+    modelId: "default",
+    expiresAt: "2099-01-01T00:00:00.000Z",
+    accountId: "42",
+  };
+  const fakeStore = {
+    async load() { return storedRecord; },
+    async save(r) { storedRecord = r; },
+    async clear() { storedRecord = null; },
+  };
+  let meCall = 0;
+  let releaseSecondMe;
+  const secondMeGate = new Promise((r) => { releaseSecondMe = r; });
+
+  const auth503 = createDesktopAuth({
+    origin: "https://blushapi.com",
+    store: fakeStore,
+    openExternal: async () => {},
+    fetcher: async (url) => {
+      const p = new URL(String(url)).pathname;
+      if (p === "/api/v1/auth/me") return jsonResponse(401, { code: 401 });
+      if (p === "/api/v1/auth/refresh") return jsonResponse(503, { code: 503 });
+      return jsonResponse(404, {});
+    },
+  });
+  const restored503 = await auth503.restore();
+  assert.equal(restored503.state, "signed-out");
+  assert.equal(restored503.canRetrySaved, true);
+  assert.ok(storedRecord, "transient 503 on refresh must NOT delete saved credentials");
+  auth503.close();
+
+  const authRace = createDesktopAuth({
+    origin: "https://blushapi.com",
+    store: fakeStore,
+    openExternal: async () => {},
+    fetcher: async (url, init) => {
+      const p = new URL(String(url)).pathname;
+      if (p === "/api/v1/auth/me") {
+        meCall += 1;
+        if (meCall === 1) {
+          return jsonResponse(200, { code: 0, data: { id: 42, username: "alice", balance: 10 } });
+        }
+        if (meCall === 2) {
+          return jsonResponse(401, { code: 401 });
+        }
+        await secondMeGate;
+        if (init?.signal?.aborted) throw new Error("aborted");
+        return jsonResponse(200, { code: 0, data: { id: 42, username: "alice", balance: 20 } });
+      }
+      if (p === "/api/v1/auth/refresh") {
+        return jsonResponse(200, { code: 0, data: { access_token: "jwt-rotated-access", refresh_token: "rt-2" } });
+      }
+      if (p === "/api/v1/auth/logout") {
+        return jsonResponse(200, { code: 0, data: {} });
+      }
+      return jsonResponse(404, {});
+    },
+  });
+  await authRace.restore();
+  const refreshPromise = authRace.refreshProfile();
+  await new Promise((r) => setTimeout(r, 20));
+  const signOutPromise = authRace.signOut();
+  releaseSecondMe();
+  await Promise.all([refreshPromise, signOutPromise]);
+  assert.equal(storedRecord, null, "delayed refresh after signOut must NOT recreate saved session");
+  authRace.close();
+});
+
+test("Round 2 regressions: revoked refresh no-deadlock, empty accountId key isolation, sparse listOrders & __proto__ reason", async () => {
+  const { createDesktopAuth } = await import("../desktop/auth.mjs");
+  // 1. Revoked session on refreshProfile (me 401 -> refresh 401) must settle cleanly without self-deadlock
+  let saved = {
+    credentialKind: "web_jwt",
+    origin: "https://blushapi.com",
+    apiKey: "jwt-1",
+    refreshToken: "rt-1",
+    expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+  };
+  let meCalls = 0;
+  const authRevoked = createDesktopAuth({
+    origin: "https://blushapi.com",
+    store: {
+      load: async () => saved,
+      save: async (rec) => { saved = rec; },
+      clear: async () => { saved = null; },
+    },
+    openExternal: async () => {},
+    fetcher: async (url) => {
+      const p = new URL(String(url)).pathname;
+      if (p === "/api/v1/auth/me") {
+        meCalls += 1;
+        if (meCalls === 1) return jsonResponse(200, { code: 0, data: { id: 7, username: "bob", balance: 5 } });
+        return jsonResponse(401, { code: 401 });
+      }
+      if (p === "/api/v1/auth/refresh") return jsonResponse(401, { code: 401, message: "revoked" });
+      return jsonResponse(404, {});
+    },
+  });
+  const restoredRevoked = await authRevoked.restore();
+  assert.equal(restoredRevoked.state, "signed-in");
+  const revokedStatus = await authRevoked.refreshProfile();
+  assert.equal(revokedStatus.state, "signed-out");
+  assert.equal(saved, null);
+  authRevoked.close();
+
+  // 2. Empty accountId cannot share or save custom keys, and safeStorage outage preserves ciphertext
+  const dir = await mkdtemp(join(tmpdir(), "blushhub-r2-settings-"));
+  try {
+    const file = join(dir, "settings.json");
+    let available = true;
+    const fakeSafe = {
+      isEncryptionAvailable: () => available,
+      encryptString: (s) => Buffer.from(`ENC:${s}`, "utf8"),
+      decryptString: (b) => b.toString("utf8").replace(/^ENC:/, ""),
+    };
+    const store1 = createSettingsStore(file, { safeStorage: fakeSafe });
+    await store1.load();
+    const rejectEmpty = await store1.update(
+      { customApiKey: "sk-empty-test" },
+      { activeScope: { origin: "https://blushapi.com", accountId: "" } },
+    );
+    assert.equal(rejectEmpty.ok, false);
+
+    const okSave = await store1.update(
+      { customApiKey: "sk-valid-key" },
+      { activeScope: { origin: "https://blushapi.com", accountId: "u1" } },
+    );
+    assert.equal(okSave.ok, true);
+    assert.equal(store1.getScopedCustomApiKey({ origin: "https://blushapi.com", accountId: "" }), "");
+
+    // Temporarily unavailable safeStorage preserves ciphertext across unrelated theme updates
+    available = false;
+    const store2 = createSettingsStore(file, { safeStorage: fakeSafe });
+    await store2.load();
+    assert.equal(store2.getPublic({ origin: "https://blushapi.com", accountId: "u1" }).customApiKeyStorageError, true);
+    await store2.update({ theme: "light" });
+    available = true;
+    const store3 = createSettingsStore(file, { safeStorage: fakeSafe });
+    await store3.load();
+    assert.equal(store3.getScopedCustomApiKey({ origin: "https://blushapi.com", accountId: "u1" }), "sk-valid-key");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // 3. Recharge: sparse listOrders preserves active payment target & __proto__ reason stays safe string
+  const recharge = createRechargeClient({
+    getGateway: () => ({
+      origin: "https://blushapi.com",
+      baseUrl: "https://blushapi.com/v1",
+      apiKey: "jwt-1",
+      credentialKind: "web_jwt",
+      accountId: "42",
+      sessionGeneration: 1,
+    }),
+    fetcher: async (url, init) => {
+      const p = new URL(String(url)).pathname;
+      if (p === "/api/v1/payment/orders" && init?.method === "POST") {
+        return jsonResponse(200, {
+          code: 0,
+          data: {
+            order_id: 500,
+            out_trade_no: "TX500",
+            order_type: "subscription",
+            plan_name: "Pro",
+            amount: 50,
+            pay_amount: 50,
+            status: "PENDING",
+            pay_url: "https://blushapi.com/pay/500",
+          },
+        });
+      }
+      if (p === "/api/v1/payment/orders/my") {
+        return jsonResponse(200, {
+          code: 0,
+          data: { orders: [{ order_id: 500, status: "PENDING" }], total: 1, page: 1, page_size: 10 },
+        });
+      }
+      if (p === "/api/v1/payment/orders/500") {
+        return jsonResponse(200, { code: 0, data: { order_id: 500, status: "PENDING" } });
+      }
+      if (p === "/api/v1/payment/orders/verify") {
+        return jsonResponse(200, { code: 0, data: { out_trade_no: "TX500", status: "COMPLETED" } });
+      }
+      if (p === "/api/v1/payment/orders/bad") {
+        return jsonResponse(400, { code: 400, reason: "__proto__", message: "bad" });
+      }
+      return jsonResponse(404, {});
+    },
+  });
+  const created = await recharge.createOrder({ orderType: "subscription", planId: 1, paymentType: "alipay" });
+  assert.equal(created.ok, true);
+  await recharge.listOrders({ page: 1, pageSize: 10 });
+  assert.equal(recharge.getOrderPaymentUrl("500"), "https://blushapi.com/pay/500", "sparse listOrders must not erase active payment target");
+  const polled = await recharge.getOrder("500");
+  assert.equal(polled.order.orderType, "subscription");
+  assert.equal(polled.order.amount, 50);
+  const verified = await recharge.verifyOrder("TX500");
+  assert.equal(verified.ok, true);
+  assert.equal(verified.order.orderId, "500", "tradeNo-only verify must map back to canonical orderId");
+  const protoErr = await recharge.getOrder("bad");
+  assert.equal(typeof protoErr.error, "string");
+});

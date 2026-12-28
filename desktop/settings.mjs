@@ -1,10 +1,13 @@
 /**
  * settings.mjs persists BlushHub user preferences (theme, npm mirror, custom
- * auth origin, custom API key override, and last-selected group/model slots
- * across all 4 harnesses) with strict input validation and atomic file writes.
+ * auth origin, account/origin-scoped custom API key override protected via
+ * safeStorage when available, and last-selected group/model slots across all
+ * 4 harnesses) with serialized atomic disk writes (persisting BEFORE publishing
+ * to memory).
  */
 import { readTextIfExists, writeAtomicFile } from "./app-file.mjs";
 import { DEFAULT_AUTH_ORIGIN, validateAuthOrigin } from "./auth.mjs";
+import { validateMirrorDownloadUrl } from "./tool-installer.mjs";
 
 const VALID_THEMES = new Set(["dark", "light", "system"]);
 const VALID_REGISTRIES = new Set([
@@ -21,6 +24,7 @@ export const defaultSettings = Object.freeze({
   authBaseUrlOverride: "",
   installerManifestUrl: "",
   customApiKey: "",
+  customApiKeyScope: null,
   claudeUseAntigravityRoute: false,
   toolSelections: Object.freeze({
     codex: Object.freeze({
@@ -75,6 +79,7 @@ function cloneDefaults() {
     authBaseUrlOverride: "",
     installerManifestUrl: "",
     customApiKey: "",
+    customApiKeyScope: null,
     claudeUseAntigravityRoute: false,
     toolSelections: {
       codex: { ...defaultSettings.toolSelections.codex, catalogModels: [] },
@@ -110,6 +115,22 @@ function sanitizeGroupId(gid, fallback) {
   return Number.isSafeInteger(gid) && gid > 0 ? gid : fallback;
 }
 
+function sanitizeCustomKeyScope(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const rawOrigin = typeof raw.origin === "string" ? raw.origin.trim() : "";
+  const rawAccount = typeof raw.accountId === "string" ? raw.accountId.trim() : "";
+  if (!rawOrigin) return null;
+  try {
+    const validOrigin = validateAuthOrigin(rawOrigin);
+    return {
+      origin: validOrigin,
+      accountId: rawAccount.slice(0, 128),
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function validateSettingsPatch(patch, current = cloneDefaults()) {
   if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
     return { ok: false, error: "设置参数格式无效。" };
@@ -118,6 +139,7 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
   const next = {
     ...base,
     ...current,
+    customApiKeyScope: current.customApiKeyScope ? { ...current.customApiKeyScope } : null,
     toolSelections: {
       codex: {
         ...base.toolSelections.codex,
@@ -178,15 +200,11 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
     if (!trimmed) {
       next.installerManifestUrl = "";
     } else {
-      try {
-        const parsed = new URL(trimmed);
-        if (parsed.protocol !== "https:" || parsed.username || parsed.password) {
-          return { ok: false, error: "镜像清单地址必须为 HTTPS URL。" };
-        }
-        next.installerManifestUrl = parsed.href;
-      } catch {
-        return { ok: false, error: "镜像清单地址格式无效，请输入完整 HTTPS 地址。" };
+      const validated = validateMirrorDownloadUrl(trimmed);
+      if (!validated) {
+        return { ok: false, error: "镜像清单地址必须为公网 HTTPS URL（不支持内网或回环地址）。" };
       }
+      next.installerManifestUrl = validated;
     }
   }
   if (Object.hasOwn(patch, "customApiKey")) {
@@ -198,10 +216,15 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
       return { ok: false, error: "自定义 API Key 长度或字符无效。" };
     }
     next.customApiKey = trimmed;
+    if (!trimmed) {
+      next.customApiKeyScope = null;
+    }
+  }
+  if (Object.hasOwn(patch, "customApiKeyScope")) {
+    next.customApiKeyScope = next.customApiKey ? sanitizeCustomKeyScope(patch.customApiKeyScope) : null;
   }
 
   if (Object.hasOwn(patch, "toolSelections") && patch.toolSelections && typeof patch.toolSelections === "object") {
-    // 1. Codex
     const codexIn = patch.toolSelections.codex;
     if (codexIn && typeof codexIn === "object") {
       if (Object.hasOwn(codexIn, "groupId")) {
@@ -221,7 +244,6 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
       }
     }
 
-    // 2. Claude Code (also migrates legacy `toolSelections.claude`)
     const claudeCodeIn = patch.toolSelections["claude-code"] ?? patch.toolSelections.claude;
     if (claudeCodeIn && typeof claudeCodeIn === "object") {
       const target = next.toolSelections["claude-code"];
@@ -242,7 +264,6 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
       }
     }
 
-    // 3. Claude Desktop
     const claudeDesktopIn = patch.toolSelections["claude-desktop"];
     if (claudeDesktopIn && typeof claudeDesktopIn === "object") {
       const target = next.toolSelections["claude-desktop"];
@@ -260,7 +281,6 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
       if (Object.hasOwn(claudeDesktopIn, "haikuLabel")) target.haikuLabel = sanitizeModelText(claudeDesktopIn.haikuLabel);
     }
 
-    // 4. Antigravity
     const agyIn = patch.toolSelections.antigravity;
     if (agyIn && typeof agyIn === "object") {
       const target = next.toolSelections.antigravity;
@@ -303,9 +323,88 @@ export function resolveEffectiveAuthOrigin(settings, env = process.env) {
   return { effectiveAuthOrigin: DEFAULT_AUTH_ORIGIN, authOriginSource: "default" };
 }
 
-export function createSettingsStore(filePath) {
+export function matchesCustomKeyScope(storedScope, activeScope) {
+  if (!storedScope || !activeScope) return false;
+  if (!storedScope.origin || !activeScope.origin) return false;
+  if (storedScope.origin !== activeScope.origin) return false;
+  // Require verified, non-empty account IDs on BOTH sides so unidentified sessions can never share a stored key.
+  if (typeof storedScope.accountId !== "string" || !storedScope.accountId.trim()) return false;
+  if (typeof activeScope.accountId !== "string" || !activeScope.accountId.trim()) return false;
+  return storedScope.accountId.trim() === activeScope.accountId.trim();
+}
+
+export function createSettingsStore(filePath, { safeStorage = null } = {}) {
   let current = cloneDefaults();
+  let unreadableCiphertext = "";
+  let unreadableScope = null;
   const listeners = new Set();
+  let queue = Promise.resolve();
+
+  function enqueue(fn) {
+    const run = queue.then(fn, fn);
+    queue = run.catch(() => {});
+    return run;
+  }
+
+  async function canEncrypt() {
+    if (!safeStorage) return false;
+    try {
+      if (typeof safeStorage.isAsyncEncryptionAvailable === "function") {
+        return Boolean(await safeStorage.isAsyncEncryptionAvailable());
+      }
+      if (typeof safeStorage.isEncryptionAvailable === "function") {
+        return Boolean(safeStorage.isEncryptionAvailable());
+      }
+    } catch {
+      return false;
+    }
+    return false;
+  }
+
+  async function encryptSecret(plain) {
+    if (!plain) return "";
+    if (!(await canEncrypt())) return null;
+    const buf =
+      typeof safeStorage.encryptStringAsync === "function"
+        ? await safeStorage.encryptStringAsync(plain)
+        : safeStorage.encryptString(plain);
+    return Buffer.from(buf).toString("base64");
+  }
+
+  async function decryptSecret(encoded) {
+    if (!encoded || typeof encoded !== "string") return "";
+    if (!(await canEncrypt())) return "";
+    try {
+      const buf = Buffer.from(encoded, "base64");
+      if (typeof safeStorage.decryptStringAsync === "function") {
+        const res = await safeStorage.decryptStringAsync(buf);
+        return typeof res?.result === "string" ? res.result : "";
+      }
+      return safeStorage.decryptString(buf);
+    } catch {
+      return "";
+    }
+  }
+
+  async function serializeForDisk(candidate, preservedCiphertext = "", preservedScope = null) {
+    const diskObj = structuredClone(candidate);
+    if (diskObj.customApiKey && safeStorage) {
+      const encrypted = await encryptSecret(diskObj.customApiKey);
+      if (encrypted === null) {
+        throw new Error("系统安全加密存储当前不可用，无法安全保存自定义 API Key。");
+      }
+      diskObj.customApiKeyEncrypted = encrypted;
+      diskObj.customApiKey = "";
+    } else if (!diskObj.customApiKey && preservedCiphertext) {
+      // Preserve undecryptable ciphertext across unrelated setting edits (e.g., theme change) until user explicitly clears/replaces it.
+      diskObj.customApiKeyEncrypted = preservedCiphertext;
+      diskObj.customApiKey = "";
+      if (preservedScope) diskObj.customApiKeyScope = preservedScope;
+    } else {
+      delete diskObj.customApiKeyEncrypted;
+    }
+    return JSON.stringify(diskObj, null, 2);
+  }
 
   function snapshot() {
     return structuredClone(current);
@@ -322,51 +421,148 @@ export function createSettingsStore(filePath) {
     }
   }
 
+  function buildPublic(activeScope = null) {
+    const snap = snapshot();
+    const rawKey = snap.customApiKey;
+    const hasLockedCiphertext = Boolean(!rawKey && unreadableCiphertext);
+    const lockedMatchesCurrent = hasLockedCiphertext && matchesCustomKeyScope(unreadableScope, activeScope);
+    const scopeMatches = activeScope
+      ? Boolean(rawKey && matchesCustomKeyScope(snap.customApiKeyScope, activeScope))
+      : Boolean(rawKey);
+    const effectiveMasked = rawKey
+      ? `${rawKey.slice(0, Math.min(6, rawKey.length))}••••${rawKey.slice(-4)}`
+      : "";
+    return {
+      ...snap,
+      hasCustomApiKey: scopeMatches,
+      hasStoredCustomApiKey: Boolean(rawKey || hasLockedCiphertext),
+      customApiKeyStorageError: lockedMatchesCurrent,
+      customApiKeyScopeMismatch: Boolean(rawKey && activeScope && !scopeMatches),
+      customApiKeyMasked: scopeMatches ? effectiveMasked : "",
+      customApiKey: "",
+    };
+  }
+
   return {
     async load() {
-      try {
-        const text = await readTextIfExists(filePath, 65_536);
-        if (text) {
-          const parsed = JSON.parse(text);
-          const checked = validateSettingsPatch(parsed, cloneDefaults());
-          if (checked.ok) current = checked.value;
+      return enqueue(async () => {
+        unreadableCiphertext = "";
+        unreadableScope = null;
+        try {
+          const text = await readTextIfExists(filePath, 65_536);
+          if (text) {
+            const parsed = JSON.parse(text);
+            let decryptedKey = "";
+            if (typeof parsed.customApiKeyEncrypted === "string" && parsed.customApiKeyEncrypted) {
+              decryptedKey = await decryptSecret(parsed.customApiKeyEncrypted);
+              if (!decryptedKey) {
+                unreadableCiphertext = parsed.customApiKeyEncrypted;
+                unreadableScope = sanitizeCustomKeyScope(parsed.customApiKeyScope);
+              }
+            } else if (typeof parsed.customApiKey === "string" && parsed.customApiKey.trim()) {
+              decryptedKey = parsed.customApiKey.trim();
+            }
+            const checked = validateSettingsPatch(
+              { ...parsed, customApiKey: decryptedKey },
+              cloneDefaults(),
+            );
+            if (checked.ok) {
+              current = checked.value;
+              if (unreadableScope && !current.customApiKeyScope) {
+                current.customApiKeyScope = unreadableScope;
+              }
+              // Opportunistically migrate legacy plaintext customApiKey to safeStorage encryption.
+              if (safeStorage && parsed.customApiKey && !parsed.customApiKeyEncrypted && decryptedKey) {
+                try {
+                  const migrated = await serializeForDisk(current);
+                  await writeAtomicFile(filePath, migrated);
+                } catch {
+                  // Ignore migration failure on load; in-memory key remains valid.
+                }
+              }
+            }
+          }
+        } catch {
+          current = cloneDefaults();
         }
-      } catch {
-        current = cloneDefaults();
-      }
-      return snapshot();
+        return snapshot();
+      });
     },
 
     get: snapshot,
 
+    /**
+     * getScopedCustomApiKey returns the stored custom API key ONLY when its
+     * bound `(origin, accountId)` matches the active session. Throws if the
+     * active session has a locked unreadable custom key so import never silently
+     * falls back to provisioning a separate key without user action.
+     */
+    getScopedCustomApiKey(activeScope) {
+      if (!current.customApiKey && unreadableCiphertext && matchesCustomKeyScope(unreadableScope, activeScope)) {
+        throw new Error("本机安全存储暂时无法解密该账号已绑定的自定义 API Key，请在「连接与设置」中重新保存或清除后再导入。");
+      }
+      if (!current.customApiKey) return "";
+      if (!matchesCustomKeyScope(current.customApiKeyScope, activeScope)) return "";
+      return current.customApiKey;
+    },
+
     /** getPublic masks any customApiKey before crossing the IPC boundary to the renderer. */
-    getPublic() {
-      const snap = snapshot();
-      const rawKey = snap.customApiKey;
-      return {
-        ...snap,
-        hasCustomApiKey: Boolean(rawKey),
-        customApiKeyMasked: rawKey
-          ? `${rawKey.slice(0, Math.min(6, rawKey.length))}••••${rawKey.slice(-4)}`
-          : "",
-        customApiKey: "",
-      };
+    getPublic(activeScope = null) {
+      return buildPublic(activeScope);
     },
 
-    async update(patch) {
-      const checked = validateSettingsPatch(patch, current);
-      if (!checked.ok) return { ok: false, error: checked.error };
-      current = checked.value;
-      await writeAtomicFile(filePath, JSON.stringify(current, null, 2));
-      emit();
-      return { ok: true, settings: this.getPublic() };
+    async update(patch, { activeScope = null } = {}) {
+      return enqueue(async () => {
+        const effectivePatch = { ...(patch && typeof patch === "object" ? patch : {}) };
+        const touchingCustomKey = Object.hasOwn(effectivePatch, "customApiKey");
+        if (touchingCustomKey && typeof effectivePatch.customApiKey === "string" && effectivePatch.customApiKey.trim()) {
+          if (!Object.hasOwn(effectivePatch, "customApiKeyScope") && activeScope) {
+            if (!activeScope.accountId || !String(activeScope.accountId).trim()) {
+              return { ok: false, error: "当前登录会话缺少有效账号标识，无法安全绑定自定义 API Key。" };
+            }
+            effectivePatch.customApiKeyScope = activeScope;
+          }
+        }
+        const checked = validateSettingsPatch(effectivePatch, current);
+        if (!checked.ok) return { ok: false, error: checked.error };
+        const candidate = checked.value;
+        const nextPreservedCiphertext = touchingCustomKey ? "" : unreadableCiphertext;
+        const nextPreservedScope = touchingCustomKey ? null : unreadableScope;
+        try {
+          const payload = await serializeForDisk(candidate, nextPreservedCiphertext, nextPreservedScope);
+          await writeAtomicFile(filePath, payload);
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : "保存设置失败，请检查磁盘权限后重试。",
+          };
+        }
+        current = candidate;
+        unreadableCiphertext = nextPreservedCiphertext;
+        unreadableScope = nextPreservedScope;
+        emit();
+        return { ok: true, settings: buildPublic(activeScope) };
+      });
     },
 
-    async reset() {
-      current = cloneDefaults();
-      await writeAtomicFile(filePath, JSON.stringify(current, null, 2));
-      emit();
-      return { ok: true, settings: this.getPublic() };
+    async reset({ activeScope = null } = {}) {
+      return enqueue(async () => {
+        const candidate = cloneDefaults();
+        try {
+          const payload = await serializeForDisk(candidate, "", null);
+          await writeAtomicFile(filePath, payload);
+        } catch (err) {
+          return {
+            ok: false,
+            error: err instanceof Error ? err.message : "重置设置失败，请检查磁盘权限后重试。",
+          };
+        }
+        current = candidate;
+        unreadableCiphertext = "";
+        unreadableScope = null;
+        emit();
+        return { ok: true, settings: buildPublic(activeScope) };
+      });
     },
 
     onChange(fn) {

@@ -136,3 +136,78 @@ test("createAppUpdater rejects tampered update binary on SHA-256 mismatch and su
     assert.match(failedDl.error || "", /SHA-256/);
   }
 });
+
+test("createAppUpdater rejects missing SHA-256, size mismatch, and spawn errors without quitting BlushHub", async () => {
+  // 1. Missing SHA-256 must refuse auto-install
+  const noShaUpdater = createAppUpdater({
+    currentVersion: "0.2.0",
+    fetcher: async (url) => {
+      if (String(url).includes("/releases/latest")) {
+        return new Response(
+          JSON.stringify({
+            tag_name: "v0.3.0",
+            assets: [
+              {
+                name: "BlushHub-Setup-0.3.0.exe",
+                browser_download_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.3.0/BlushHub-Setup-0.3.0.exe",
+                size: 100,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response("not found", { status: 404 });
+    },
+  });
+  await noShaUpdater.checkForUpdates();
+  if (process.platform === "win32") {
+    const res = await noShaUpdater.downloadAndInstall();
+    assert.equal(res.ok, false);
+    assert.match(res.error || "", /SHA-256/);
+  }
+
+  // 2. Spawn failure must NOT call onAppQuit and must report error
+  const payload = Buffer.from("valid-installer-bytes-v0.4.0");
+  const validSha = sha256Hex(payload);
+  let quitCalled = false;
+  const spawnFailUpdater = createAppUpdater({
+    currentVersion: "0.2.0",
+    fetcher: async (url) => {
+      if (String(url).includes("/releases/latest")) {
+        return new Response(
+          JSON.stringify({
+            tag_name: "v0.4.0",
+            assets: [
+              {
+                name: "BlushHub-Setup-0.4.0.exe",
+                browser_download_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.4.0/BlushHub-Setup-0.4.0.exe",
+                size: payload.byteLength,
+                digest: `sha256:${validSha}`,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(payload, { status: 200, headers: { "Content-Length": String(payload.byteLength) } });
+    },
+    quitAndInstall: async () => {
+      throw new Error("EACCES: permission denied");
+    },
+    onAppQuit: () => {
+      quitCalled = true;
+    },
+  });
+  await spawnFailUpdater.checkForUpdates();
+  if (process.platform === "win32") {
+    const res = await spawnFailUpdater.downloadAndInstall();
+    assert.equal(res.ok, false);
+    assert.match(res.error || "", /EACCES/);
+    await new Promise((r) => setTimeout(r, 300));
+    assert.equal(quitCalled, false);
+  }
+
+  // 3. SemVer 2.0 numeric prerelease ordering
+  assert.equal(compareSemver("0.2.0-beta.10", "0.2.0-beta.2"), 1);
+});

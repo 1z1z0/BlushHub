@@ -1,14 +1,17 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
+import "@radix-ui/themes/styles.css";
+import "./ui/theme.css";
 import { App } from "./App";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 
-const rootEl = document.getElementById("root");
-if (!rootEl) {
-  throw new Error("Missing #root mount container.");
+const container = document.getElementById("root");
+if (container) {
+  createRoot(container).render(
+    <StrictMode>
+      <ErrorBoundary>
+        <App />
+      </ErrorBoundary>
+    </StrictMode>,
+  );
 }
-
-createRoot(rootEl).render(
-  <StrictMode>
-    <App />
-  </StrictMode>,
-);
