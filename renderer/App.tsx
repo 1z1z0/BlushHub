@@ -884,13 +884,15 @@ export function App() {
         return;
       }
 
-      // If we haven't checked yet (or no update cached), check GitHub first and immediately download if newer!
+      // If we haven't checked yet (or no update cached), check mirrors + GitHub first and immediately download if newer!
       let resolvedSource = updateStatus?.source;
+      let resolvedMode = updateStatus?.updateMode;
       if (!updateStatus?.hasUpdate) {
         const checked = await window.blushHub.checkForUpdates();
         if (checked?.status) {
           setUpdateStatus(checked.status);
           resolvedSource = checked.status.source;
+          resolvedMode = checked.status.updateMode;
         }
         if (!checked?.ok) {
           showToast({
@@ -903,7 +905,7 @@ export function App() {
         if (!checked.hasUpdate) {
           showToast({
             heading: "当前已是最新版本",
-            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.5"} 已与官方最新版同步。`,
+            message: `本机版本 v${checked.status?.currentVersion || settingsMeta?.version || "0.2.6"} 已与官方最新版同步。`,
             tone: "success",
           });
           return;
@@ -911,9 +913,18 @@ export function App() {
       }
 
       const isMirrorSource = resolvedSource === "mirror";
+      const isAsarUpdate = !options?.interactive && resolvedMode === "asar";
       showToast({
-        heading: isMirrorSource ? "正在从官方镜像拉取新版本" : "正在从 GitHub 拉取新版本",
-        message: "下载完成后将自动覆盖安装并重启 BlushHub。",
+        heading: isAsarUpdate
+          ? isMirrorSource
+            ? "正在从国内镜像增量热更"
+            : "正在增量拉取核心更新包"
+          : isMirrorSource
+            ? "正在从国内镜像拉取新版本"
+            : "正在从 GitHub 拉取新版本",
+        message: isAsarUpdate
+          ? "仅下载核心代码包，校验通过后自动替换并重启 BlushHub。"
+          : "下载完成后将自动覆盖安装并重启 BlushHub。",
       });
       const dl = await window.blushHub.downloadAndInstallUpdate({
         interactive: Boolean(options?.interactive),
@@ -927,7 +938,7 @@ export function App() {
         });
       }
     },
-    [settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase, updateStatus?.source],
+    [settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase, updateStatus?.source, updateStatus?.updateMode],
   );
 
   const handleCancelUpdate = useCallback(async () => {

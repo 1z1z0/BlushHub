@@ -573,6 +573,7 @@ export interface AppUpdateStatus {
   latestVersion: string | null;
   hasUpdate: boolean;
   source?: "github" | "mirror" | null;
+  updateMode?: "asar" | "nsis" | "portable" | null;
   releaseUrl: string;
   releaseNotes: string;
   publishedAt: string | null;
@@ -683,6 +684,7 @@ export interface BlushHubBridge {
   downloadAndInstallUpdate: (payload?: { interactive?: boolean }) => Promise<{
     ok: boolean;
     installing?: boolean;
+    updateMode?: "asar" | "nsis" | "portable" | null;
     upToDate?: boolean;
     openedBrowser?: boolean;
     canceled?: boolean;

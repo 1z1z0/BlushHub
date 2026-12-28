@@ -174,7 +174,10 @@ export function SettingsView({
                 {updateStatus?.hasUpdate && updateStatus.latestVersion && (
                   <span className={s.statusChip}>
                     <span className={s.statusDot} data-tone="ok" />
-                    <span>发现新版 v{updateStatus.latestVersion}</span>
+                    <span>
+                      发现新版 v{updateStatus.latestVersion}
+                      {updateStatus.updateMode === "asar" ? " · 增量包" : ""}
+                    </span>
                   </span>
                 )}
                 {updateStatus?.phase === "up-to-date" && (
@@ -188,7 +191,7 @@ export function SettingsView({
                 {updateStatus?.error
                   ? updateStatus.error
                   : updateStatus?.message ||
-                    "点击右侧按钮即可自动从 GitHub Releases 检查并拉取最新安装包，完成后自动覆盖升级并重启。"}
+                    "优先从国内官方镜像（自动回退 GitHub）检查并拉取增量核心包或完整安装包，校验 SHA-256 后自动升级并重启。"}
               </span>
             </div>
             <div className={s.rowControls}>

@@ -1,15 +1,41 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import {
   compareSemver,
   createAppUpdater,
+  parseElectronMajor,
   parseSemverParts,
+  selectBestAsarAsset,
   selectBestWindowsAsset,
+  verifyAsarHeader,
 } from "../desktop/app-updater.mjs";
 
 function sha256Hex(buf) {
   return createHash("sha256").update(buf).digest("hex");
+}
+
+function buildValidAsarBuffer(headerObj = {
+  files: {
+    "package.json": { size: 2, offset: "0" },
+    desktop: { files: { "main.mjs": { size: 4, offset: "2" } } },
+  },
+}) {
+  const jsonBuf = Buffer.from(JSON.stringify(headerObj), "utf8");
+  const alignedJsonLen = Math.ceil(jsonBuf.byteLength / 4) * 4;
+  const headerPayloadSize = 4 + alignedJsonLen;
+  const headerSize = 4 + headerPayloadSize;
+  const prefix = Buffer.alloc(16);
+  prefix.writeUInt32LE(4, 0);
+  prefix.writeUInt32LE(headerSize, 4);
+  prefix.writeUInt32LE(headerPayloadSize, 8);
+  prefix.writeUInt32LE(jsonBuf.byteLength, 12);
+  const pad = Buffer.alloc(alignedJsonLen - jsonBuf.byteLength);
+  const body = Buffer.from("{}code", "utf8");
+  return Buffer.concat([prefix, jsonBuf, pad, body]);
 }
 
 test("compareSemver and selectBestWindowsAsset prioritize NSIS Setup.exe with GitHub digest", () => {
@@ -277,5 +303,341 @@ test("createAppUpdater ignores SPA HTML on same-origin mirror and falls back to 
     assert.equal(dl.ok, true);
     assert.ok(spawned);
     assert.deepEqual(spawned.args, ["/S", "--updated", "--force-run"]);
+  }
+});
+
+
+test("parallel check merges same-version GitHub and domestic mirror so download always uses blushapi.com first", async () => {
+  const installerBytes = Buffer.from("simulated-nsis-setup-v0.2.6-shared-hash");
+  const validSha = sha256Hex(installerBytes);
+  const downloadedFrom = [];
+
+  const updater = createAppUpdater({
+    currentVersion: "0.2.5",
+    githubRepo: "1z1z0/BlushHub",
+    getGatewayOrigin: () => "https://blushapi.com",
+    githubGraceMs: 150,
+    mirrorGraceMs: 300,
+    fetcher: async (url) => {
+      const str = String(url);
+      if (str === "https://api.github.com/repos/1z1z0/BlushHub/releases/latest") {
+        // GitHub API responds immediately, while GitHub binary download would fail in China.
+        return new Response(
+          JSON.stringify({
+            tag_name: "v0.2.6",
+            html_url: "https://github.com/1z1z0/BlushHub/releases/tag/v0.2.6",
+            body: "Release notes from GitHub",
+            assets: [
+              {
+                name: "BlushHub-Setup-0.2.6.exe",
+                browser_download_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.2.6/BlushHub-Setup-0.2.6.exe",
+                size: installerBytes.byteLength,
+                digest: `sha256:${validSha}`,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (str === "https://blushapi.com/blushhub-update.json") {
+        await new Promise((r) => setTimeout(r, 25));
+        return new Response(
+          JSON.stringify({
+            version: "v0.2.6",
+            downloadUrl: "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe",
+            setup_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.2.6/BlushHub-Setup-0.2.6.exe",
+            sizeBytes: installerBytes.byteLength,
+            sha256: validSha,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (str === "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe") {
+        downloadedFrom.push(str);
+        return new Response(installerBytes, {
+          status: 200,
+          headers: { "Content-Length": String(installerBytes.byteLength) },
+        });
+      }
+      if (str.startsWith("https://github.com/1z1z0/BlushHub/releases/download/")) {
+        downloadedFrom.push(str);
+        return new Response("blocked", { status: 503 });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    quitAndInstall: async () => {},
+  });
+
+  const checked = await updater.checkForUpdates();
+  assert.equal(checked.ok, true);
+  assert.equal(checked.hasUpdate, true);
+  assert.equal(checked.status.source, "mirror");
+  assert.equal(checked.status.latestVersion, "0.2.6");
+
+  if (process.platform === "win32") {
+    const dl = await updater.downloadAndInstall();
+    assert.equal(dl.ok, true);
+    assert.deepEqual(downloadedFrom, ["https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe"]);
+  }
+});
+
+test("mirror-first check returns quickly without waiting for hanging GitHub API and resolves relative same-origin URLs", async () => {
+  const installerBytes = Buffer.from("relative-url-blushhub-setup-v0.2.6");
+  const validSha = sha256Hex(installerBytes);
+  let githubAborted = false;
+  const downloadedFrom = [];
+
+  const updater = createAppUpdater({
+    currentVersion: "0.2.5",
+    getGatewayOrigin: () => "https://blushapi.com",
+    githubGraceMs: 80,
+    fetcher: async (url, init) => {
+      const str = String(url);
+      if (str.startsWith("https://api.github.com/")) {
+        return new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            githubAborted = true;
+            reject(new Error("aborted"));
+          });
+        });
+      }
+      if (str === "https://blushapi.com/blushhub-update.json") {
+        return new Response("not found", { status: 404 });
+      }
+      if (str === "https://blushapi.com/downloads/blushhub.json") {
+        return new Response(
+          JSON.stringify({
+            version: "v0.2.6",
+            setup_url: "/downloads/BlushHub-Setup-0.2.6.exe",
+            setup_size_bytes: installerBytes.byteLength,
+            setup_sha256: validSha,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (str === "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe") {
+        downloadedFrom.push(str);
+        return new Response(installerBytes, {
+          status: 200,
+          headers: { "Content-Length": String(installerBytes.byteLength) },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    },
+    quitAndInstall: async () => {},
+  });
+
+  const startedAt = Date.now();
+  const checked = await updater.checkForUpdates();
+  const elapsedMs = Date.now() - startedAt;
+
+  assert.equal(checked.ok, true);
+  assert.equal(checked.hasUpdate, true);
+  assert.equal(checked.status.latestVersion, "0.2.6");
+  assert.equal(checked.status.source, "mirror");
+  assert.equal(githubAborted, true);
+  assert.ok(elapsedMs < 1500, `Expected fast return within grace window, took ${elapsedMs}ms`);
+
+  if (process.platform === "win32") {
+    const dl = await updater.downloadAndInstall();
+    assert.equal(dl.ok, true);
+    assert.deepEqual(downloadedFrom, ["https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe"]);
+  }
+});
+
+test("app.asar incremental hot-update validates header & SHA-256, applies atomically, and falls back to NSIS when incompatible or unavailable", async () => {
+  assert.equal(parseElectronMajor("35.2.0"), 35);
+  assert.equal(parseElectronMajor("v35"), 35);
+  assert.equal(parseElectronMajor("invalid"), null);
+
+  const validAsar = buildValidAsarBuffer();
+  const asarSha = sha256Hex(validAsar);
+  const fullSetupBytes = Buffer.from("full-nsis-installer-fallback-bytes");
+  const fullSetupSha = sha256Hex(fullSetupBytes);
+
+  const selectedAsar = selectBestAsarAsset(
+    [
+      {
+        name: "BlushHub-App-0.2.6-e35.asar",
+        browser_download_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.2.6/BlushHub-App-0.2.6-e35.asar",
+        size: validAsar.byteLength,
+        digest: `sha256:${asarSha}`,
+      },
+    ],
+    35,
+  );
+  assert.ok(selectedAsar);
+  assert.equal(selectedAsar.electronMajor, 35);
+  assert.equal(selectedAsar.sha256, asarSha);
+
+  // Create a writable fake resources directory with an existing app.asar
+  const tempResDir = await mkdtemp(join(tmpdir(), "blushhub-res-test-"));
+  const existingAsarPath = join(tempResDir, "app.asar");
+  const bogusHtmlPath = join(tempResDir, "not-an-asar.asar");
+  try {
+    await writeFile(existingAsarPath, validAsar);
+    await writeFile(bogusHtmlPath, Buffer.from("<html>not an asar</html>"));
+
+    assert.equal((await verifyAsarHeader(existingAsarPath)).ok, true);
+    assert.equal((await verifyAsarHeader(bogusHtmlPath)).ok, false);
+
+    // 1. Happy path: eligible packaged install with matching Electron 35 uses app.asar hot-update
+    let appliedAsar = null;
+    let spawnedNsis = null;
+    let quitCalled = false;
+
+    const hotUpdater = createAppUpdater({
+      currentVersion: "0.2.5",
+      getGatewayOrigin: () => "https://blushapi.com",
+      githubGraceMs: 40,
+      isPackaged: true,
+      resourcesPath: tempResDir,
+      electronVersion: "35.2.0",
+      appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+      portableExecutableFile: "",
+      fetcher: async (url) => {
+        const str = String(url);
+        if (str === "https://blushapi.com/blushhub-update.json") {
+          return new Response(
+            JSON.stringify({
+              version: "v0.2.6",
+              setup_mirror_url: "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe",
+              setup_size_bytes: fullSetupBytes.byteLength,
+              setup_sha256: fullSetupSha,
+              asar_file_name: "BlushHub-App-0.2.6-e35.asar",
+              asar_mirror_url: "https://blushapi.com/downloads/BlushHub-App-0.2.6-e35.asar",
+              asar_url: "https://github.com/1z1z0/BlushHub/releases/download/v0.2.6/BlushHub-App-0.2.6-e35.asar",
+              asar_size_bytes: validAsar.byteLength,
+              asar_sha256: asarSha,
+              asar_electron_version: "35.2.0",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (str === "https://blushapi.com/downloads/BlushHub-App-0.2.6-e35.asar") {
+          return new Response(validAsar, {
+            status: 200,
+            headers: { "Content-Length": String(validAsar.byteLength) },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      applyAsarUpdate: async (opts) => {
+        appliedAsar = opts;
+      },
+      quitAndInstall: async (exePath, args) => {
+        spawnedNsis = { exePath, args };
+      },
+      onAppQuit: () => {
+        quitCalled = true;
+      },
+    });
+
+    const checked = await hotUpdater.checkForUpdates();
+    assert.equal(checked.ok, true);
+    assert.equal(checked.hasUpdate, true);
+    if (process.platform === "win32") {
+      assert.equal(checked.status.updateMode, "asar");
+      const dl = await hotUpdater.downloadAndInstall();
+      assert.equal(dl.ok, true);
+      assert.equal(dl.updateMode, "asar");
+      assert.ok(appliedAsar);
+      assert.equal(appliedAsar.targetAsarPath, existingAsarPath);
+      assert.equal(spawnedNsis, null);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(quitCalled, true);
+      await rm(appliedAsar.stagedAsarPath, { force: true }).catch(() => {});
+    }
+
+    // 2. Fallback path: ASAR download fails (503 on all mirrors) -> seamlessly falls back to full NSIS Setup.exe
+    let fallbackNsis = null;
+    const fallbackUpdater = createAppUpdater({
+      currentVersion: "0.2.5",
+      getGatewayOrigin: () => "https://blushapi.com",
+      githubGraceMs: 40,
+      isPackaged: true,
+      resourcesPath: tempResDir,
+      electronVersion: "35.2.0",
+      appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+      portableExecutableFile: "",
+      fetcher: async (url) => {
+        const str = String(url);
+        if (str === "https://blushapi.com/blushhub-update.json") {
+          return new Response(
+            JSON.stringify({
+              version: "v0.2.6",
+              setup_mirror_url: "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe",
+              setup_size_bytes: fullSetupBytes.byteLength,
+              setup_sha256: fullSetupSha,
+              asar_mirror_url: "https://blushapi.com/downloads/BlushHub-App-0.2.6-e35.asar",
+              asar_size_bytes: validAsar.byteLength,
+              asar_sha256: asarSha,
+              asar_electron_major: 35,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (str === "https://blushapi.com/downloads/BlushHub-App-0.2.6-e35.asar") {
+          return new Response("temporarily unavailable", { status: 503 });
+        }
+        if (str === "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe") {
+          return new Response(fullSetupBytes, {
+            status: 200,
+            headers: { "Content-Length": String(fullSetupBytes.byteLength) },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      quitAndInstall: async (exePath, args) => {
+        fallbackNsis = { exePath, args };
+      },
+    });
+
+    await fallbackUpdater.checkForUpdates();
+    if (process.platform === "win32") {
+      const dl = await fallbackUpdater.downloadAndInstall();
+      assert.equal(dl.ok, true);
+      assert.equal(dl.updateMode, "nsis");
+      assert.ok(fallbackNsis);
+      assert.deepEqual(fallbackNsis.args, ["/S", "--updated", "--force-run"]);
+      await rm(fallbackNsis.exePath, { force: true }).catch(() => {});
+    }
+
+    // 3. Electron major mismatch (running 34, target 35) skips ASAR and selects NSIS directly
+    const mismatchUpdater = createAppUpdater({
+      currentVersion: "0.2.5",
+      getGatewayOrigin: () => "https://blushapi.com",
+      githubGraceMs: 40,
+      isPackaged: true,
+      resourcesPath: tempResDir,
+      electronVersion: "34.5.0",
+      appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+      portableExecutableFile: "",
+      fetcher: async (url) => {
+        const str = String(url);
+        if (str === "https://blushapi.com/blushhub-update.json") {
+          return new Response(
+            JSON.stringify({
+              version: "v0.2.6",
+              setup_mirror_url: "https://blushapi.com/downloads/BlushHub-Setup-0.2.6.exe",
+              setup_size_bytes: fullSetupBytes.byteLength,
+              setup_sha256: fullSetupSha,
+              asar_mirror_url: "https://blushapi.com/downloads/BlushHub-App-0.2.6-e35.asar",
+              asar_size_bytes: validAsar.byteLength,
+              asar_sha256: asarSha,
+              asar_electron_major: 35,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+
+    const mismatchChecked = await mismatchUpdater.checkForUpdates();
+    assert.equal(mismatchChecked.ok, true);
+    assert.equal(mismatchChecked.status.updateMode, "nsis");
+  } finally {
+    await rm(tempResDir, { recursive: true, force: true }).catch(() => {});
   }
 });

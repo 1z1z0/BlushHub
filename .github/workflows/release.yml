@@ -31,6 +31,9 @@ jobs:
       - name: Build Windows executables (NSIS + Portable + ZIP)
         run: npm run pack:installer
 
+      - name: Prepare incremental ASAR & update manifest
+        run: npm run prepare:update-artifacts
+
       - name: Upload Release Assets on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -39,3 +42,5 @@ jobs:
             dist/BlushHub-Setup-*.exe
             dist/BlushHub-Portable-*.exe
             dist/BlushHub-*-win-*.zip
+            dist/BlushHub-App-*-e*.asar
+            dist/blushhub-update.json

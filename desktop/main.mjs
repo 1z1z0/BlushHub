@@ -281,6 +281,11 @@ async function startBlushHub() {
     currentVersion: app.getVersion(),
     fetcher: (url, init) => net.fetch(url, init),
     getGatewayOrigin: () => process.env.BLUSHHUB_UPDATE_MIRROR_ORIGIN || DEFAULT_UPDATE_MIRROR_ORIGIN,
+    isPackaged: app.isPackaged,
+    resourcesPath: process.resourcesPath || "",
+    electronVersion: process.versions?.electron || "",
+    appExecPath: process.execPath,
+    portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE || "",
     openExternal: (url) => shell.openExternal(url),
     onAppQuit: () => app.quit(),
     onStatusChange(status) {
