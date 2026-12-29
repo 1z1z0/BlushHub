@@ -39,6 +39,8 @@ contextBridge.exposeInMainWorld("blushHub", {
   diagnoseCodexI18n: () => ipcRenderer.invoke("blushhub:codex-i18n-diagnose"),
   applyCodexI18nFix: () => ipcRenderer.invoke("blushhub:codex-i18n-fix"),
   restoreCodexI18nBackup: () => ipcRenderer.invoke("blushhub:codex-i18n-restore"),
+  moveCodexToSystemDrive: () => ipcRenderer.invoke("blushhub:codex-i18n-move-to-system-drive"),
+  openWindowsSettings: (page) => ipcRenderer.invoke("blushhub:open-windows-settings", page),
   installTool: (target) => ipcRenderer.invoke("blushhub:install-tool", target),
   installLocalToolFile: (target) => ipcRenderer.invoke("blushhub:install-local-file", target),
   cancelInstall: () => ipcRenderer.invoke("blushhub:cancel-install"),

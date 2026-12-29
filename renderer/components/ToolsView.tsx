@@ -59,10 +59,10 @@ function CodexI18nPanel() {
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [confirm, setConfirm] = useState(false);
-  const { network, cache, backup, running, locked } = report ?? {};
+  const { network, cache, backup, running, locked, storage } = report ?? {};
   const blocked = busy || running || locked;
 
-  async function run(action: "check" | "fix" | "restore") {
+  async function run(action: "check" | "fix" | "restore" | "move") {
     setConfirm(false);
     setBusy(true);
     setMessage("");
@@ -70,10 +70,17 @@ function CodexI18nPanel() {
       if (action !== "check") {
         const result = action === "fix"
           ? await window.blushHub.applyCodexI18nFix()
-          : await window.blushHub.restoreCodexI18nBackup();
+          : action === "move"
+            ? await window.blushHub.moveCodexToSystemDrive()
+            : await window.blushHub.restoreCodexI18nBackup();
+        const sysDrive = result.storage?.systemDrive || storage?.systemDrive || "C:";
         setMessage(result.error || (action === "restore" ? "已还原本地存储，请重新打开 Codex。" :
-          (result.unchanged ? "缓存已启用。" : "已备份并写入缓存。") +
-            "请重启 Codex，必要时在 Settings → General → Language 中选择简体中文。"));
+          action === "move"
+            ? (result.unchanged
+              ? `Codex 已位于系统盘（${sysDrive}），无需迁移。`
+              : `已将 Codex 迁移至系统盘（${sysDrive}）。请启动一次 Codex（确认登录）后从托盘彻底退出，再点击「检测」和「一键修复中文」。`)
+            : (result.unchanged ? "缓存已启用。" : "已备份并写入缓存。") +
+              "请重启 Codex，必要时在 Settings → General → Language 中选择简体中文。"));
       }
       setReport(await window.blushHub.diagnoseCodexI18n());
     } catch {
@@ -91,9 +98,18 @@ function CodexI18nPanel() {
         {report && (
           <div className={s.rowTitleLine}>
             <span className={s.statusChip} title={report.dir ?? undefined}>
-              <span className={s.statusDot} data-tone={report.readable ? "ok" : "warn"} />
+              <span className={s.statusDot} data-tone={report.readable && !storage?.crossDrive ? "ok" : "warn"} />
               {report.readable ? "数据可读" : report.exists ? "数据不可读" : "未找到目录"}
             </span>
+            {storage?.crossDrive && (
+              <span
+                className={s.statusChip}
+                title={storage.localCacheRealPath ?? storage.packageVolume ?? undefined}
+              >
+                <span className={s.statusDot} data-tone="warn" />
+                非系统盘 · {storage.isWpSystem ? `${storage.actualDrive || "非系统盘"}\\WpSystem` : (storage.actualDrive || "跨盘")}
+              </span>
+            )}
             {network && <span className={s.statusChip} title={network.addresses?.join(", ")}>
               <span className={s.statusDot} data-tone={network.reachable && !network.suspicious ? "ok" : "warn"} />
               ab.chatgpt.com {network.suspicious ? "解析异常" : !network.dns ? "DNS 失败" : network.reachable ? `HTTPS 可达 · ${network.httpStatus}` : "HTTPS 不可达"}
@@ -107,6 +123,11 @@ function CodexI18nPanel() {
           </div>
         )}
         {(running || locked) && <span className={s.hintNote}>Codex 正在运行或数据被占用，请从托盘退出后重新检测。</span>}
+        {!storage?.crossDrive && storage?.defaultVolumeIsSystem === false && report?.code === "NOT_FOUND" && (
+          <span className={s.hintNote}>
+            提示：当前 Windows「新应用默认保存位置」为 {storage.defaultVolume || "非系统盘"}。通过 BlushHub 安装 Codex 时会自动部署到系统盘（{storage.systemDrive || "C:"}）；若从微软商店安装，请先改回系统盘以免触发跨盘 EXDEV 导致无法缓存。
+          </span>
+        )}
         {message && <span className={s.hintNote}>{message}</span>}
         {report?.error && report.error !== message && <span className={s.hintNote}>{report.error}</span>}
         {confirm && <span className={s.hintNote}>将覆盖此备份之后的全部本地存储更改，确认还原？</span>}
@@ -119,6 +140,21 @@ function CodexI18nPanel() {
           <Button variant="soft" color="gray" disabled={busy} onClick={() => void run("check")}>
             {busy ? <Spinner size="1" /> : <RefreshCw size={14} />}检测
           </Button>
+          {storage?.crossDrive && storage.canMovePackage && (
+            <Button disabled={blocked} onClick={() => void run("move")}>
+              迁移到 {storage.systemDrive || "C:"} 盘
+            </Button>
+          )}
+          {storage?.crossDrive && (
+            <Button
+              variant="soft"
+              color="gray"
+              disabled={busy}
+              onClick={() => void window.blushHub.openWindowsSettings("savelocations")}
+            >
+              打开存储设置
+            </Button>
+          )}
           <Button disabled={blocked || report?.ok === false} onClick={() => void run("fix")}>一键修复中文</Button>
           <Button variant="soft" color="gray" disabled={blocked || !backup} onClick={() => setConfirm(true)}>
             <RotateCcw size={14} />还原备份

@@ -19,13 +19,16 @@
 .\Codex中文修复工具.exe --check --json
 .\Codex中文修复工具.exe --fix --close-codex
 .\Codex中文修复工具.exe --restore
+.\Codex中文修复工具.exe --move-to-c --close-codex
 npm run codex-i18n -- --check
 node tools/codex-i18n-fixer/cli.mjs --fix --dir "D:\副本\Local Storage\leveldb" --json
 ```
 
-不带参数进入菜单。`--close-codex` 只尝试正常关闭桌面窗口，仍在运行或锁冲突时拒绝写入。`--restore` 在命令行直接还原最近一次修复前的完整快照。`--dir` 必须指向已有的 LevelDB 目录。
+不带参数进入菜单。`--close-codex` 只尝试正常关闭桌面窗口，仍在运行或锁冲突时拒绝写入。`--restore` 在命令行直接还原最近一次修复前的完整快照。`--move-to-c` 将安装在非系统盘（如 `D:\WpSystem`）的商店版 Codex 迁回系统盘（`C:`），解决跨盘 `EXDEV` 导致 Local Storage 无法落盘的问题。`--dir` 必须指向已有的 LevelDB 目录。
 
 ## 适用范围
+
+- 若 Windows「设置 → 系统 → 存储 → 高级存储设置 → 保存新内容的地方 → 新的应用将保存到」曾改为非系统盘（如 D 盘），商店版 Codex 会落入 `D:\WpSystem`，触发跨盘 `EXDEV` 错误并导致 Local Storage 无法落盘、离线缓存修复失效。工具会自动检测该状态并提供 `--move-to-c` 迁移能力。
 
 - 检测使用系统解析和直连 HTTPS HEAD。失败可能源于 DNS 污染、代理或防火墙，无法单独证明污染。修复和还原无需联网。
 - 经 Codex 26.1218 的 SDK 模块验证，界面通过 `getLayer("72216192").get("enable_i18n", false)` 取值。新记录使用 `init-v2` 的 `layer_configs` 和 `values`，已有记录保留其他开关与配置。SDK 根据用户、设备与客户端标识生成缓存键，后缀不固定。工具合并匹配的已有评估，并为当前设备推导匿名和 API 密钥登录的候选键。检测结果是磁盘缓存状态，实际界面需重启确认。

@@ -8,7 +8,7 @@
  * fencing, and manages built-in balance recharge, GPT top-up, and self-updates.
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
-import { applyCodexI18nFix, diagnoseCodexI18n, restoreCodexI18nBackup } from "./codex-i18n-fix.mjs";
+import { applyCodexI18nFix, diagnoseCodexI18n, moveCodexToSystemDrive, restoreCodexI18nBackup } from "./codex-i18n-fix.mjs";
 import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -428,6 +428,22 @@ async function startBlushHub() {
   handleTrusted("blushhub:codex-i18n-diagnose", () => diagnoseCodexI18n());
   handleTrusted("blushhub:codex-i18n-fix", () => applyCodexI18nFix());
   handleTrusted("blushhub:codex-i18n-restore", () => restoreCodexI18nBackup());
+  handleTrusted("blushhub:codex-i18n-move-to-system-drive", () => moveCodexToSystemDrive());
+  handleTrusted("blushhub:open-windows-settings", async (page) => {
+    if (process.platform !== "win32") return { ok: false, error: "仅支持 Windows 系统设置。" };
+    const uri = page === "savelocations"
+      ? "ms-settings:savelocations"
+      : page === "appsfeatures"
+        ? "ms-settings:appsfeatures"
+        : null;
+    if (!uri) return { ok: false, error: "不支持的系统设置页面。" };
+    try {
+      await shell.openExternal(uri);
+      return { ok: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
 
   handleTrusted("blushhub:claude-desktop-proxy-status", () => claudeDesktopProxy.getPublicStatus());
 

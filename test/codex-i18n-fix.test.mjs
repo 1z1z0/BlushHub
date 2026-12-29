@@ -2,14 +2,21 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { promisify } from "node:util";
 import {
   appendBatch, crc32c, maskedCRC, PREFIX, readDatabase, records, tableEntries, unsnappy,
 } from "../desktop/codex-leveldb.mjs";
 import {
-  applyCodexI18nFix, findCodexLevelDB, mergeEvaluation, restoreCodexI18nBackup, statsigHash,
+  applyCodexI18nFix,
+  diagnoseCodexI18n,
+  findCodexLevelDB,
+  formatCrossDriveError,
+  inspectCodexStorage,
+  mergeEvaluation,
+  restoreCodexI18nBackup,
+  statsigHash,
 } from "../desktop/codex-i18n-fix.mjs";
 
 const windows = { skip: process.platform !== "win32" };
@@ -187,4 +194,117 @@ test("CLI check, offline fix from stable ID, restore and invalid args", windows,
   assert.equal((await cli("--restore")).ok, true);
   assert.equal((await readDatabase(dir)).entries.size, 1);
   await assert.rejects(cli("--fix", "--restore"), { code: 2 });
+});
+
+test("inspectCodexStorage detects WpSystem junctions, non-system Appx volumes, and avoids false positives", async t => {
+  const root = resolve("dist");
+  await mkdir(root, { recursive: true });
+  const temp = await mkdtemp(join(root, "i18n-storage-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+
+  const localAppData = join(temp, "LocalAppData");
+  const pkgDir = join(localAppData, "Packages", "OpenAI.Codex_test");
+  await mkdir(pkgDir, { recursive: true });
+  const wpTarget = join(temp, "WpSystem", "S-1-5-21-1000", "AppData", "Local", "Packages", "OpenAI.Codex_test", "LocalCache");
+  await mkdir(wpTarget, { recursive: true });
+  const localCache = join(pkgDir, "LocalCache");
+  await symlink(wpTarget, localCache, process.platform === "win32" ? "junction" : "dir");
+
+  const env = { SystemDrive: "C:", LOCALAPPDATA: localAppData, APPDATA: join(temp, "Roaming") };
+
+  // 1. Real NTFS junction into WpSystem (even when package volume reports C: or is unknown)
+  const wpRes = await inspectCodexStorage({
+    env,
+    appxStorage: {
+      packageFullName: "OpenAI.Codex_26.1218.6710.0_x64__test",
+      packageFamilyName: "OpenAI.Codex_test",
+      packageVolume: "C:\\Program Files\\WindowsApps",
+      packageOnSystemVolume: true,
+      defaultVolume: "D:\\WindowsApps",
+      defaultVolumeIsSystem: false,
+      systemVolume: "C:\\Program Files\\WindowsApps",
+    },
+  });
+  assert.equal(wpRes.crossDrive, true);
+  assert.equal(wpRes.isWpSystem, true);
+  assert.equal(wpRes.reason, "wp_system_junction");
+  assert.equal(wpRes.canMovePackage, false);
+  assert.match(formatCrossDriveError(wpRes), /WpSystem/);
+  assert.match(formatCrossDriveError(wpRes), /保存新内容的地方/);
+
+  // 2. Non-system Appx volume (D:\WindowsApps) with D:\WpSystem junction offers one-click move
+  const movable = await inspectCodexStorage({
+    env: { SystemDrive: "C:", LOCALAPPDATA: localAppData },
+    lstatFn: async () => ({ isSymbolicLink: () => true }),
+    readlinkFn: async () => "\\??\\D:\\WpSystem\\S-1-5-21-1000\\AppData\\Local\\Packages\\OpenAI.Codex_test\\LocalCache",
+    appxStorage: {
+      packageFullName: "OpenAI.Codex_26.1218.6710.0_x64__test",
+      packageFamilyName: "OpenAI.Codex_test",
+      packageVolume: "D:\\WindowsApps",
+      packageOnSystemVolume: false,
+      defaultVolume: "D:\\WindowsApps",
+      defaultVolumeIsSystem: false,
+      systemVolume: "C:\\Program Files\\WindowsApps",
+    },
+  });
+  assert.equal(movable.crossDrive, true);
+  assert.equal(movable.isWpSystem, true);
+  assert.equal(movable.actualDrive, "D:");
+  assert.equal(movable.canMovePackage, true);
+  assert.match(formatCrossDriveError(movable), /D:\\WpSystem/);
+  assert.match(formatCrossDriveError(movable), /迁移 Codex 到 C: 盘/);
+
+  // 3. Healthy C: install even when Windows default Appx volume is D:\WindowsApps must NOT false-positive
+  const healthy = await inspectCodexStorage({
+    env: { SystemDrive: "C:", LOCALAPPDATA: localAppData },
+    lstatFn: async () => ({ isSymbolicLink: () => false }),
+    realpathFn: async () => "C:\\Users\\Alice\\AppData\\Local\\Packages\\OpenAI.Codex_test\\LocalCache",
+    appxStorage: {
+      packageFullName: "OpenAI.Codex_26.1218.6710.0_x64__test",
+      packageFamilyName: "OpenAI.Codex_test",
+      packageVolume: "C:\\Program Files\\WindowsApps",
+      packageOnSystemVolume: true,
+      defaultVolume: "D:\\WindowsApps",
+      defaultVolumeIsSystem: false,
+      systemVolume: "C:\\Program Files\\WindowsApps",
+    },
+  });
+  assert.equal(healthy.crossDrive, false);
+  assert.equal(healthy.defaultVolumeIsSystem, false);
+  assert.equal(healthy.canMovePackage, false);
+
+  // 4. Custom --dir override must not be flagged as MSIX cross-drive
+  const custom = await inspectCodexStorage({
+    dir: "F:\\backup\\leveldb",
+    env,
+    customDir: true,
+  });
+  assert.equal(custom.crossDrive, false);
+});
+
+test("diagnoseCodexI18n and applyCodexI18nFix report CROSS_DRIVE instead of NOT_FOUND for WpSystem Codex", windows, async t => {
+  const root = resolve("dist");
+  await mkdir(root, { recursive: true });
+  const temp = await mkdtemp(join(root, "i18n-crossdrive-"));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+
+  const localAppData = join(temp, "LocalAppData");
+  const pkgDir = join(localAppData, "Packages", "OpenAI.Codex_test");
+  await mkdir(pkgDir, { recursive: true });
+  const wpTarget = join(temp, "WpSystem", "S-1-5-21-1000", "AppData", "Local", "Packages", "OpenAI.Codex_test", "LocalCache");
+  await mkdir(wpTarget, { recursive: true });
+  await symlink(wpTarget, join(pkgDir, "LocalCache"), "junction");
+
+  const env = { ...process.env, SystemDrive: "C:", LOCALAPPDATA: localAppData, APPDATA: join(temp, "Roaming") };
+  const diag = await diagnoseCodexI18n({ env });
+  assert.equal(diag.ok, false);
+  assert.equal(diag.code, "CROSS_DRIVE");
+  assert.equal(diag.storage?.crossDrive, true);
+  assert.equal(diag.storage?.isWpSystem, true);
+  assert.match(diag.error, /EXDEV/);
+
+  const applied = await applyCodexI18nFix({ env });
+  assert.equal(applied.ok, false);
+  assert.equal(applied.code, "CROSS_DRIVE");
+  assert.equal(applied.storage?.crossDrive, true);
 });

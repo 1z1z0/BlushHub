@@ -982,6 +982,66 @@ export async function createDesktopShortcut(
   };
 }
 
+export function buildMsixDeployPowerShellScript() {
+  return `
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$pkgPath = $env:__BLUSHHUB_MSIX_PATH
+if (-not (Test-Path -LiteralPath $pkgPath)) { throw "MSIX package not found: $pkgPath" }
+$escapedPkgPath = [Management.Automation.WildcardPattern]::Escape($pkgPath)
+$depsRaw = $env:__BLUSHHUB_MSIX_DEPS
+$deps = @()
+if ($depsRaw) {
+  $parsedDeps = $depsRaw | ConvertFrom-Json
+  foreach ($depItem in $parsedDeps) {
+    if ($depItem -and (Test-Path -LiteralPath ([string]$depItem))) {
+      $deps += [Management.Automation.WildcardPattern]::Escape([string]$depItem)
+    }
+  }
+}
+$targetVolume = $null
+if ($env:__BLUSHHUB_FORCE_SYSTEM_VOLUME -eq '1') {
+  try {
+    $vols = @(Get-AppxVolume -ErrorAction SilentlyContinue)
+    $sysVol = $vols | Where-Object { $_.IsSystemVolume -and -not $_.IsOffline } | Select-Object -First 1
+    $defVol = Get-AppxDefaultVolume -ErrorAction SilentlyContinue
+    if ($sysVol) {
+      foreach ($v in $vols) {
+        if ($v.IsSystemVolume -or $v.IsOffline) { continue }
+        $existing = Get-AppxPackage -Name 'OpenAI.Codex' -Volume $v -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($existing) {
+          Write-Output "检测到已安装的 Codex 位于非系统盘（$($v.PackageStorePath)），正在先迁移回系统盘（$($sysVol.PackageStorePath)）…"
+          try {
+            Move-AppxPackage -Package $existing.PackageFullName -Volume $sysVol
+          } catch {
+            Write-Output "预迁移旧版 Codex 失败，将继续尝试向系统盘部署：$($_.Exception.Message)"
+          }
+          break
+        }
+      }
+      if ($null -eq $defVol -or -not $defVol.IsSystemVolume) {
+        $targetVolume = $sysVol
+        $defPath = if ($defVol) { $defVol.PackageStorePath } else { '非系统盘' }
+        Write-Output "检测到 Windows 默认应用保存位置在非系统盘（$defPath），将强制把 Codex 部署到系统盘（$($sysVol.PackageStorePath)）以避免跨盘 EXDEV 与 Local Storage 无法落盘问题…"
+      }
+    }
+  } catch {}
+}
+$addParams = @{
+  Path = $escapedPkgPath
+  ForceApplicationShutdown = $true
+}
+if ($deps.Count -gt 0) {
+  $addParams.DependencyPath = $deps
+}
+if ($null -ne $targetVolume) {
+  $addParams.Volume = $targetVolume
+}
+Add-AppxPackage @addParams
+Write-Output "MSIX 桌面包部署完成。"
+`;
+}
+
 /**
  * createToolInstaller coordinates 3-tier desktop client installation (local
  * bundled offline packages -> domestic mirror `installers.json` -> official
@@ -1488,29 +1548,7 @@ export function createToolInstaller({
     if (installerType === "msix") {
       emit(target, "installing", `正在通过 Windows 系统部署引擎静默安装 ${basename(packagePath)}…`, { percent: 98 });
       // Add-AppxPackage accepts `-Path` (NOT `-LiteralPath`), so escape wildcard chars via WildcardPattern::Escape.
-      const psScript = `
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$pkgPath = $env:__BLUSHHUB_MSIX_PATH
-if (-not (Test-Path -LiteralPath $pkgPath)) { throw "MSIX package not found: $pkgPath" }
-$escapedPkgPath = [Management.Automation.WildcardPattern]::Escape($pkgPath)
-$depsRaw = $env:__BLUSHHUB_MSIX_DEPS
-$deps = @()
-if ($depsRaw) {
-  $parsedDeps = $depsRaw | ConvertFrom-Json
-  foreach ($depItem in $parsedDeps) {
-    if ($depItem -and (Test-Path -LiteralPath ([string]$depItem))) {
-      $deps += [Management.Automation.WildcardPattern]::Escape([string]$depItem)
-    }
-  }
-}
-if ($deps.Count -gt 0) {
-  Add-AppxPackage -Path $escapedPkgPath -DependencyPath $deps -ForceApplicationShutdown
-} else {
-  Add-AppxPackage -Path $escapedPkgPath -ForceApplicationShutdown
-}
-Write-Output "MSIX 桌面包部署完成。"
-`;
+      const psScript = buildMsixDeployPowerShellScript();
       const appxRes = await runInstallerProcess(
         target,
         "powershell.exe",
@@ -1518,6 +1556,7 @@ Write-Output "MSIX 桌面包部署完成。"
         {
           __BLUSHHUB_MSIX_PATH: packagePath,
           __BLUSHHUB_MSIX_DEPS: JSON.stringify(dependencies),
+          __BLUSHHUB_FORCE_SYSTEM_VOLUME: target === "codex" ? "1" : "0",
         },
         { signal },
       );
@@ -1541,7 +1580,9 @@ Write-Output "MSIX 桌面包部署完成。"
       emit(
         target,
         "completed",
-        `已唤起 Windows 原生应用安装器打开 ${basename(packagePath)}，点击「安装」即可完成部署。`,
+        target === "codex"
+          ? `已唤起 Windows 原生应用安装器打开 ${basename(packagePath)}，点击「安装」即可完成部署。提示：如 Windows「设置 → 系统 → 存储 → 保存新内容的地方」曾将新应用改到 D 盘，请先改回 C 盘以避免 Codex 跨盘 EXDEV 与中文缓存失效。`
+          : `已唤起 Windows 原生应用安装器打开 ${basename(packagePath)}，点击「安装」即可完成部署。`,
         { percent: 100 },
       );
       return { ok: true, openedAppInstaller: true, retainPackageFile: true };

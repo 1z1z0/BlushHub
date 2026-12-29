@@ -224,6 +224,23 @@ export interface DetectedToolInfo {
   config?: ToolConfigStatus;
 }
 
+export interface CodexStorageDiagnostics {
+  crossDrive: boolean;
+  reason?: string | null;
+  systemDrive?: string | null;
+  actualDrive?: string | null;
+  localCachePath?: string | null;
+  localCacheRealPath?: string | null;
+  isWpSystem?: boolean;
+  packageFullName?: string | null;
+  packageFamilyName?: string | null;
+  packageVolume?: string | null;
+  packageOnSystemVolume?: boolean | null;
+  defaultVolume?: string | null;
+  defaultVolumeIsSystem?: boolean | null;
+  canMovePackage?: boolean;
+}
+
 export interface CodexI18nResult {
   ok: boolean;
   code?: string;
@@ -234,6 +251,8 @@ export interface CodexI18nResult {
   locked?: boolean;
   running?: boolean;
   unchanged?: boolean;
+  moved?: boolean;
+  storage?: CodexStorageDiagnostics | null;
   cache?: { keys: string[]; total: number; enabled: number };
   backup?: { at: number; path: string } | null;
   network?: { dns: boolean; reachable: boolean; suspicious: boolean; addresses?: string[]; httpStatus?: number; reason?: string };
@@ -637,6 +656,8 @@ export interface BlushHubBridge {
   diagnoseCodexI18n: () => Promise<CodexI18nResult>;
   applyCodexI18nFix: () => Promise<CodexI18nResult>;
   restoreCodexI18nBackup: () => Promise<CodexI18nResult>;
+  moveCodexToSystemDrive: () => Promise<CodexI18nResult>;
+  openWindowsSettings: (page: "savelocations" | "appsfeatures") => Promise<BasicActionResult>;
   installTool: (target: InstallerTarget | ClientId) => Promise<InstallToolResult>;
   installLocalToolFile: (target: InstallerTarget | ClientId) => Promise<InstallToolResult>;
   cancelInstall: () => Promise<BasicActionResult>;

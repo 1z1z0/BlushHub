@@ -9,6 +9,7 @@ import {
   PUBLIC_CDN_MANIFEST_URLS,
   buildDesktopShortcutEnv,
   buildDesktopShortcutSpec,
+  buildMsixDeployPowerShellScript,
   createDesktopShortcut,
   createToolInstaller,
   findBundledInstaller,
@@ -292,4 +293,15 @@ test("PUBLIC_CDN_MANIFEST_URLS and builtin default-installers.json cover all 3 c
   }
   assert.equal(isTrustedInstallerUrl("https://storage.googleapis.com/untrusted-bucket/evil.exe"), false);
   assert.equal(isTrustedInstallerUrl("https://storage.googleapis.com/antigravity-public/antigravity-hub/1.0/Antigravity.exe"), true);
+});
+
+test("buildMsixDeployPowerShellScript forces Codex MSIX onto Windows system volume when default volume is off-C", () => {
+  const script = buildMsixDeployPowerShellScript();
+  assert.match(script, /__BLUSHHUB_FORCE_SYSTEM_VOLUME/);
+  assert.match(script, /Get-AppxVolume/);
+  assert.match(script, /IsSystemVolume/);
+  assert.match(script, /Get-AppxDefaultVolume/);
+  assert.match(script, /Move-AppxPackage/);
+  assert.match(script, /\$addParams\.Volume\s*=\s*\$targetVolume/);
+  assert.match(script, /Add-AppxPackage\s+@addParams/);
 });
