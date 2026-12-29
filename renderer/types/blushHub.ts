@@ -418,7 +418,8 @@ export interface TopupProduct {
   name_i18n: Localized<string>;
   description_i18n?: Localized<string>;
   features_i18n?: Localized<string[]>;
-  upstream_provider?: string;
+  product_kind?: string;
+  upstream_provider?: string | null;
   upstream_plan: string;
   payment_country: string;
   sms_max_attempts?: number;
@@ -454,7 +455,8 @@ export interface TopupOrder {
   card_status?: string;
   product_id: number;
   product_name?: string;
-  upstream_provider?: string;
+  product_kind?: string;
+  upstream_provider?: string | null;
   currency: string;
   pay_amount: number;
   created_at: string;
@@ -489,7 +491,8 @@ export interface TopupSms {
 
 export interface TopupPreview {
   product_name: string;
-  upstream_provider?: string;
+  product_kind?: string;
+  upstream_provider?: string | null;
   upstream_plan: string;
   payment_country: string;
   card_status: string;

@@ -1,7 +1,54 @@
-import type { TopupSms, TopupStatus } from "../types/blushHub.js";
+import type { TopupOrder, TopupPreview, TopupProduct, TopupSms, TopupStatus } from "../types/blushHub.js";
 
 export const pollInterval = 3000;
-export const isSms = (item?: { upstream_provider?: string }) => item?.upstream_provider?.trim().toLowerCase() === "fivesim";
+type ProductKind = Pick<TopupProduct, "product_kind" | "upstream_provider">;
+
+export function isSms(item?: ProductKind) {
+  const kind = item?.product_kind?.trim().toLowerCase();
+  if (kind === "sms" || kind === "topup") return kind === "sms";
+  return item?.upstream_provider?.trim().toLowerCase() === "fivesim";
+}
+
+export function isSmsOrder(order: TopupOrder, products: TopupProduct[]) {
+  // The order snapshot takes precedence over a catalog that may have changed since purchase.
+  if (order.product_kind?.trim() || order.upstream_provider?.trim()) return isSms(order);
+  return isSms(products.find(p => p.id === order.product_id));
+}
+
+export const isSmsPreview = (preview?: TopupPreview) => !!preview?.sms || isSms(preview);
+
+const VENDOR_BRAND_RE =
+  /(?:https?:\/\/)?(?:[a-z0-9-]+\.)*(?:zovocard\.com|5sim\.net)(?:\/[^\s,;}"'）)]*)?|\b(?:zovocard|5sim|fivesim)\b/gi;
+
+export function sanitizePublicTopupText(text?: string | null): string {
+  if (typeof text !== "string" || !text) return "";
+  return text
+    .replace(VENDOR_BRAND_RE, "")
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/（\s+/g, "（")
+    .replace(/\s+）/g, "）")
+    .replace(/\(\s+/g, "(")
+    .replace(/\s+\)/g, ")")
+    .replace(/（\s*）|\(\s*\)/g, "")
+    .replace(/[ \t]+([：:，,。.;；])/g, "$1")
+    .split("\n")
+    .map(line => line.trim())
+    .join("\n")
+    .trim();
+}
+
+const CONFIRMED_PRECHECK_ERRORS = new Set([
+  "TOPUP_PAUSED",
+  "PAYMENT_GATEWAY_ERROR",
+  "NO_AVAILABLE_INSTANCE",
+  "TOPUP_STOCK_UNAVAILABLE",
+]);
+
+export function isUnconfirmedPurchase({ status, code }: { status?: number; code: string }) {
+  if (CONFIRMED_PRECHECK_ERRORS.has(code)) return false;
+  return !status || status >= 500 || code === "PAYMENT_CREATE_UNCONFIRMED";
+}
+
 export const displayOrderStatus = (order: { status: string; card_status?: string }) =>
   order.status.startsWith("REFUND") ? order.status : order.card_status || order.status;
 

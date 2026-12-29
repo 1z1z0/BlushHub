@@ -21,12 +21,37 @@ const apiErrors = {
   429: "请求过于频繁，请稍后重试。",
 };
 
+// Only these exact public codes may cross IPC. Never use remote messages or metadata.
+const businessMessages = new Map(Object.entries({
+  PAYMENT_QUOTE_CHANGED: "报价已变动，请刷新商品并重新确认金额。",
+  INVALID_PAYMENT_QUOTE: "支付金额或币种无效，请刷新商品并重新确认。",
+  PAYMENT_CREATE_UNCONFIRMED: "支付请求尚未确认，请先核对订单。",
+  PAYMENT_CREATE_FAILED: "发起支付失败，订单未收款，请稍后重试。",
+  TOPUP_PAUSED: "当前暂停购卡，请稍后再试。",
+  PAYMENT_GATEWAY_ERROR: "当前支付通道暂时不可用，请稍后重试或切换支付方式。",
+  NO_AVAILABLE_INSTANCE: "当前支付通道繁忙，请稍后重试。",
+  TOPUP_STOCK_UNAVAILABLE: "当前商品库存或通道暂时不可用，请稍后再试。",
+  UPSTREAM_UNAVAILABLE: "服务暂时不可用，请稍后再试。",
+  RATE_LIMITED: apiErrors[429],
+  COUPON_NOT_FOUND: "未找到优惠码，请检查输入。",
+  COUPON_INVALID: "优惠码无效，请更换或移除。",
+  COUPON_DISABLED: "优惠码已停用，请更换或移除。",
+  COUPON_NOT_STARTED: "优惠码尚未生效，请核对使用时间。",
+  COUPON_EXPIRED: "优惠码已过期，请更换或移除。",
+  COUPON_PRODUCT_MISMATCH: "优惠码不适用于当前商品。",
+  COUPON_MIN_AMOUNT_NOT_MET: "未达到优惠码的最低消费金额。",
+  COUPON_EXHAUSTED: "优惠码的使用次数已用尽。",
+  COUPON_EMAIL_LIMIT_REACHED: "此邮箱已达到优惠码使用次数上限。",
+  COUPON_CURRENCY_MISMATCH: "优惠码与商品币种不匹配。",
+  COUPON_DISCOUNT_EXCEEDS_PRICE: "优惠金额须低于商品价格，请更换优惠码。",
+}));
+
 function changed() {
   return new TopupError("账号或站点已切换，请重试。", "SESSION_CHANGED");
 }
 
 function quoteChanged() {
-  return new TopupError("报价已变动，请刷新商品并重新确认金额。", "PAYMENT_QUOTE_CHANGED", 409);
+  return new TopupError(businessMessages.get("PAYMENT_QUOTE_CHANGED"), "PAYMENT_QUOTE_CHANGED", 409);
 }
 
 function csrfCookie(response, csrf, origin) {
@@ -149,13 +174,18 @@ export function createGptTopupController({
     });
     check(ctx);
     const status = response.status;
-    if (status === 403) ctx.cookie = null;
+    // Refresh CSRF on the next manual action only. Never replay a purchase.
+    if (status === 403 && headers.Cookie === ctx.cookie?.pair) ctx.cookie = null;
     if (status === 401 && authorized) void Promise.resolve(revalidateAuth?.()).catch(() => {});
     const json = await response.json().catch(() => null);
     check(ctx);
     if (!response.ok || json?.code !== 0) {
-      if (path === "/orders" && body && (status === 409 || json?.reason === "PAYMENT_QUOTE_CHANGED")) throw quoteChanged();
-      // Never reflect provider errors, exception messages or submitted secrets into UI/logs.
+      const code = [json?.reason, json?.code].find(value => businessMessages.has(value));
+      if (code) throw new TopupError(businessMessages.get(code), code, status);
+      // A proxy can return HTML or an incomplete envelope with HTTP 200 after a successful POST.
+      if (response.ok && path === "/orders" && body) {
+        throw new TopupError("未收到有效的下单回执。", "INVALID_RESPONSE");
+      }
       const message = apiErrors[status] ?? "代充服务暂时不可用，请稍后再试。";
       throw new TopupError(message, "API_ERROR", status);
     }
@@ -185,6 +215,9 @@ export function createGptTopupController({
     check(ctx);
     const { pay_url, client_secret, jsapi, qr_code, ...order } = data;
     const id = order.out_trade_no;
+    if (typeof order.status !== "string" || !order.status) {
+      throw new TopupError("订单状态缺失，请刷新订单。", "INVALID_RESPONSE");
+    }
     orderPath(id);
     const options = { gatewayOrigin: ctx.origin, allowLoopbackHttp: ctx.origin.startsWith("http:") };
     const url = paymentUrl(pay_url, options);
@@ -242,7 +275,13 @@ export function createGptTopupController({
         const product = ctx.catalog.products.find(p => p.id === input.product_id);
         if (!product) throw quoteChanged();
         ctx.coupon = null;
-        if (!result.valid) return result;
+        if (!result.valid) {
+          const reason = result.reason_code;
+          if (businessMessages.has(reason) && reason.startsWith("COUPON_")) {
+            throw new TopupError(businessMessages.get(reason), reason, 400);
+          }
+          return { valid: false };
+        }
         if (!(result.final_price > 0) || result.currency !== product.currency) throw quoteChanged();
         ctx.coupon = { ...result, product_id: product.id, quotes: paymentOptions(ctx.catalog, product, result.final_price) };
         return ctx.coupon;

@@ -7,7 +7,7 @@ import {
 } from "../types/blushHub";
 import { encodeQrSvg } from "../ui/qrCode";
 import { TopupRedeem, type RedeemTarget } from "./TopupRedeem";
-import { displayOrderStatus, isSms, statusLabel } from "./topupState";
+import { displayOrderStatus, isSms, isSmsOrder, isUnconfirmedPurchase, sanitizePublicTopupText, statusLabel } from "./topupState";
 import s from "../App.module.css";
 
 function jumpTo(id: string) {
@@ -20,9 +20,24 @@ function localized<T extends string | unknown[]>(values?: Record<string, T>): T 
     typeof value === "string" ? value.trim() : Array.isArray(value) && value.length);
 }
 
+function localizedText(values?: Record<string, string>): string | undefined {
+  const value = localized(values);
+  return value ? sanitizePublicTopupText(value) : undefined;
+}
+
+function localizedList(values?: Record<string, string[]>): string[] | undefined {
+  const value = localized(values);
+  return value?.map(item => sanitizePublicTopupText(item)).filter(Boolean);
+}
+
+function localizedFaq(values?: Record<string, { q: string; a: string }[]>): { q: string; a: string }[] | undefined {
+  const value = localized(values);
+  return value?.map(({ q, a }) => ({ q: sanitizePublicTopupText(q), a: sanitizePublicTopupText(a) }));
+}
+
 const methods: Record<string, string> = { alipay: "支付宝", wxpay: "微信支付", wechat: "微信支付", stripe: "Stripe" };
 const money = (value: number, currency: string) => `${value} ${currency}`;
-const name = (product: TopupProduct) => localized(product.name_i18n) || product.code;
+const name = (product: TopupProduct) => localizedText(product.name_i18n) || product.code;
 
 function PaymentQr({ value }: { value?: string }) {
   const image = value?.startsWith("data:image/");
@@ -43,8 +58,9 @@ interface Actions {
   copy: (text: string) => void;
 }
 
-function Checkout({ catalog, canBuy, call, web, created, reload }: Pick<Actions, "call" | "web"> & {
+function Checkout({ catalog, canBuy, call, web, created, reload, refreshOrders }: Pick<Actions, "call" | "web"> & {
   catalog: TopupCatalog; canBuy: boolean; created: (order: TopupOrder) => void; reload: () => void;
+  refreshOrders: () => void;
 }) {
   const [id, select] = useState(catalog.products.find(p => p.enabled)?.id);
   const [method, setMethod] = useState("");
@@ -52,19 +68,20 @@ function Checkout({ catalog, canBuy, call, web, created, reload }: Pick<Actions,
   const [coupon, apply] = useState<TopupCoupon>();
   const [accepted, accept] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
+  const [issue, setIssue] = useState<{ message: string; unconfirmed?: boolean }>();
   const product = catalog.products.find(p => p.id === id);
   const options = coupon?.quotes ?? product?.quotes ?? [];
   const quote = options.find(q => q.available && q.type === method)
     ?? options.find(q => q.available && !q.webOnly) ?? options.find(q => q.available);
   const sms = isSms(product);
-  const notice = localized(catalog.notice_i18n);
+  const notice = localizedText(catalog.notice_i18n);
   const paused = !catalog.enabled || !catalog.allow_purchase;
+  const blocked = busy || (!!code.trim() && !coupon) || (sms && !accepted);
 
   function clearCoupon(value = "") {
     setCode(value);
     apply(undefined);
-    setMessage("");
+    setIssue(undefined);
   }
   async function validate() {
     if (!product || busy) return;
@@ -73,16 +90,16 @@ function Checkout({ catalog, canBuy, call, web, created, reload }: Pick<Actions,
     if (res.ok && res.data.valid) {
       apply(res.data);
       setCode(res.data.code);
-      setMessage("");
+      setIssue(undefined);
     } else {
-      setMessage(res.ok ? "优惠码不可用，请检查有效期、适用商品和使用次数。" : res.error);
+      setIssue({ message: res.ok ? "优惠码不可用，请检查有效期、适用商品和使用次数。" : res.error });
     }
     setBusy(false);
   }
   async function buy() {
-    if (!product || !quote || busy) return;
+    if (!product || !quote || blocked) return;
     setBusy(true);
-    setMessage("");
+    setIssue(undefined);
     const res = await call({
       action: "create", product_id: product.id, payment_type: quote.type,
       expected_pay_amount: quote.total, expected_currency: quote.currency, coupon_code: coupon?.code,
@@ -92,11 +109,17 @@ function Checkout({ catalog, canBuy, call, web, created, reload }: Pick<Actions,
       clearCoupon();
       accept(false);
     } else {
-      if (res.code === "PAYMENT_QUOTE_CHANGED") {
+      const unconfirmed = isUnconfirmedPurchase(res);
+      if (unconfirmed) {
+        accept(false);
+        refreshOrders();
+      } else if (res.code === "PAYMENT_QUOTE_CHANGED" || res.code === "INVALID_PAYMENT_QUOTE") {
         apply(undefined);
         reload();
+      } else if (res.code.startsWith("COUPON_")) {
+        apply(undefined);
       }
-      setMessage(res.error + (!res.status || res.status >= 500 ? " 下单结果未确认，请先查单，避免重复付款。" : ""));
+      setIssue({ message: res.error, unconfirmed });
     }
     setBusy(false);
   }
@@ -118,11 +141,11 @@ function Checkout({ catalog, canBuy, call, web, created, reload }: Pick<Actions,
             }}>
             <span className={s.planCardTop}>
               <span className={s.planCardBrand}>{isSms(p) ? <Smartphone size={16} /> : <Sparkles size={16} />}{name(p)}</span>
-              <span className={s.statusChip}>{paused || !p.enabled ? "停售" : isSms(p) ? "5sim 接码" : p.upstream_plan}</span>
+              <span className={s.statusChip}>{paused || !p.enabled ? "停售" : isSms(p) ? "短信接码" : p.upstream_plan}</span>
             </span>
-            <span className={s.rowDesc}>{localized(p.description_i18n)}</span>
+            <span className={s.rowDesc}>{localizedText(p.description_i18n)}</span>
             <span className={s.planFeatureList}>
-              {localized(p.features_i18n)?.map((f, i) => <span className={s.planFeatureItem} key={i}><span className={s.planFeatureDot} />{f}</span>)}
+              {localizedList(p.features_i18n)?.map((f, i) => <span className={s.planFeatureItem} key={i}><span className={s.planFeatureDot} />{f}</span>)}
             </span>
             <span className={s.planPriceLine}>
               <strong className={s.planPriceMain}>{money(p.price, p.currency)}</strong>
@@ -156,10 +179,18 @@ function Checkout({ catalog, canBuy, call, web, created, reload }: Pick<Actions,
             </div> : <span className={s.rowDesc}>暂无可用支付方式，请检查限额或稍后刷新。</span>}
             {sms && <label className={s.switchRow}><input type="checkbox" checked={accepted} disabled={busy} onChange={e => accept(e.target.checked)} />
               我已了解接码卡不可退款，最多取号 {product.sms_max_attempts || 5} 次，收到首条短信即核销。</label>}
-            {message && <div role="alert" className={s.banner} data-tone="danger">{message}</div>}
+            {issue && <div role="alert" className={s.banner} data-tone="danger">
+              <span>{issue.message}{issue.unconfirmed && " 下单结果未确认，已请求刷新「我的订单」。请先核对订单，避免重复付款。"}</span>
+              {issue.unconfirmed && <div className={s.rowControls}>
+                <Button size="1" variant="soft" onClick={() => { refreshOrders(); jumpTo("topup-orders"); }}>
+                  <RefreshCw size={13} />立即刷新订单
+                </Button>
+                <Button size="1" variant="outline" onClick={web}>前往网页版下单 <ArrowUpRight size={13} /></Button>
+              </div>}
+            </div>}
             {canBuy && quote && (quote.webOnly
               ? <Button variant="soft" onClick={web}>该方式需在网页版下单支付 <ArrowUpRight size={15} /></Button>
-              : <Button disabled={busy || (!!code.trim() && !coupon) || (sms && !accepted)} onClick={buy}>
+              : <Button disabled={blocked} onClick={buy}>
                   <CreditCard size={16} />确认下单 · {money(quote.total, quote.currency)}
                 </Button>)}
           </div>
@@ -178,13 +209,16 @@ function Orders({ call, copy, web, created, useCard, revision, products }: Actio
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [listError, setListError] = useState("");
+  const [refreshing, setRefreshing] = useState(true);
   const seq = useRef(0);
   const listSeq = useRef(0);
   const panel = useRef<HTMLElement>(null);
   const refresh = useCallback(async () => {
     const id = ++listSeq.current;
+    setRefreshing(true);
     const res = await call({ action: "orders" });
     if (id !== listSeq.current) return;
+    setRefreshing(false);
     if (res.ok) {
       setList(res.data);
       setOrder(old => {
@@ -210,8 +244,8 @@ function Orders({ call, copy, web, created, useCard, revision, products }: Actio
     panel.current?.scrollIntoView({ block: "start" });
   }, [created]);
 
-  const provider = (o: TopupOrder) => isSms(o.upstream_provider ? o : products.find(p => p.id === o.product_id));
-  const title = (o: TopupOrder) => o.product_name || localized(products.find(p => p.id === o.product_id)?.name_i18n) || "商品 #" + o.product_id;
+  const provider = (o: TopupOrder) => isSmsOrder(o, products);
+  const title = (o: TopupOrder) => sanitizePublicTopupText(o.product_name) || localizedText(products.find(p => p.id === o.product_id)?.name_i18n) || "商品 #" + o.product_id;
   const receive = useCallback((o: TopupOrder) => {
     setOrder(o);
     setList(prev => [o, ...prev.filter(item => item.out_trade_no !== o.out_trade_no)]);
@@ -271,7 +305,7 @@ function Orders({ call, copy, web, created, useCard, revision, products }: Actio
     <section id="topup-orders" className={s.sectionBlock} ref={panel}>
       <div className={s.modelChipHeader}>
         <h2 className={s.sectionHeading}>2. 我的订单</h2>
-        <Button variant="ghost" size="1" onClick={refresh}><RefreshCw size={13} />刷新列表</Button>
+        <Button variant="ghost" size="1" disabled={refreshing} onClick={refresh}><RefreshCw size={13} />{refreshing ? "正在查单…" : "刷新列表"}</Button>
       </div>
       {listError && <div className={s.banner} role="alert">{listError}</div>}
       {error && <div className={s.banner} role="alert">{error} 请手动刷新订单。</div>}
@@ -318,7 +352,7 @@ function Orders({ call, copy, web, created, useCard, revision, products }: Actio
             {o.status === "PENDING" ? "继续支付" : "查看订单"}
           </Button>
         </div>)}
-        {!list.length && !listError && <div className={s.groupRow}><span className={s.rowDesc}>暂无订单</span></div>}
+        {!refreshing && !list.length && !listError && <div className={s.groupRow}><span className={s.rowDesc}>暂无订单</span></div>}
       </div>
     </section>
   );
@@ -330,6 +364,7 @@ export function GptTopupView({ auth, onShowToast }: { auth: AuthStatus; onShowTo
   const [error, setError] = useState("");
   const [created, setCreated] = useState<TopupOrder>();
   const [revision, setRevision] = useState(0);
+  const refreshOrders = () => setRevision(v => v + 1);
   const [target, setTarget] = useState<RedeemTarget>({});
   const [key, setKey] = useState(0);
   const canBuy = auth.credentialKind === "web_jwt";
@@ -358,8 +393,8 @@ export function GptTopupView({ auth, onShowToast }: { auth: AuthStatus; onShowTo
     const res = await window.blushHub.writeClipboardText(text);
     onShowToast({ message: res.ok ? "已复制到剪贴板，请注意保管。" : "复制失败。", tone: res.ok ? "success" : "error" });
   }
-  const announcement = localized(catalog?.announcement_i18n);
-  const faq = localized(catalog?.faq_i18n);
+  const announcement = localizedText(catalog?.announcement_i18n);
+  const faq = localizedFaq(catalog?.faq_i18n);
   return (
     <section className={s.pageRail} aria-label="GPT 账号代充">
       <header className={s.pageHeader}>
@@ -378,12 +413,12 @@ export function GptTopupView({ auth, onShowToast }: { auth: AuthStatus; onShowTo
       {announcement && <div className={s.topupNotice}><strong>公告</strong>　{announcement}</div>}
       {loading ? <div className={s.rowDesc}>正在加载商品…</div> : error
         ? <div className={s.banner} role="alert">{error}</div>
-        : catalog && <Checkout catalog={catalog} canBuy={canBuy} call={call} web={web} created={setCreated}
+        : catalog && <Checkout catalog={catalog} canBuy={canBuy} call={call} web={web} created={setCreated} refreshOrders={refreshOrders}
             reload={() => { onShowToast({ message: "报价已变化，请重新核对商品、优惠与应付金额。" }); void load(); }} />}
       {canBuy && <Orders call={call} copy={copy} web={web} created={created} revision={revision}
         products={catalog?.products ?? []} useCard={next => { setTarget(next); setKey(k => k + 1); }} />}
       <TopupRedeem key={key} call={call} copy={copy} web={web} origin={auth.origin ?? ""}
-        target={target} clearTarget={() => setTarget({})} settled={() => setRevision(v => v + 1)} />
+        target={target} clearTarget={() => setTarget({})} settled={refreshOrders} />
       {!!faq?.length && <section className={s.sectionBlock}>
         <h2 className={s.sectionHeading}>常见问题</h2>
         {faq.map(({ q, a }, i) => <details key={i} className={s.topupNotice}><summary>{q}</summary>{a}</details>)}

@@ -5,7 +5,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { createGptTopupController } from "../desktop/gpt-topup.mjs";
 import { paymentOptions } from "../desktop/topup-quote.mjs";
-import { displayOrderStatus, progress, pollInterval, isSms, statusLabel } from "../renderer/components/topupState.ts";
+import {
+  displayOrderStatus, progress, pollInterval, isSms, isSmsOrder, isSmsPreview, isUnconfirmedPurchase, sanitizePublicTopupText, statusLabel,
+} from "../renderer/components/topupState.ts";
 
 const product = { id: 1, currency: "USD", price: 10, enabled: true };
 const catalog = {
@@ -24,8 +26,8 @@ const approval = { signature: "example", expires_at: "2099-01-01T00:00:00Z" };
 const token = "A".repeat(26);
 const configPath = "/public/config";
 const ok = data => Response.json({ code: 0, data });
-const config = (csrf = token, cookie = "__Host-topup-csrf=" + csrf) => {
-  const res = ok({ catalog, csrf });
+const config = (csrf = token, cookie = "__Host-topup-csrf=" + csrf, shop = catalog) => {
+  const res = ok({ catalog: shop, csrf });
   res.headers.append("Set-Cookie", "unrelated=ignore; Path=/");
   res.headers.append("Set-Cookie", cookie + "; Secure; HttpOnly; Path=/");
   return res;
@@ -167,7 +169,7 @@ test("coalesced config cannot leak delayed credentials or requests across genera
   assert.equal(calls.some(c => c.headers.Cookie?.includes("ZZZ")), false);
 });
 
-test("owner 401 revalidates once, 409 asks for confirmation and errors never reflect secrets", async () => {
+test("owner 401 revalidates once, a generic 409 need not be a price change and errors never reflect secrets", async () => {
   let count = 0;
   const { call, calls } = harness((path, req) => {
     if (path === "/orders") return Response.json({ message: session_json, reason: code }, { status: req.body ? 409 : 401 });
@@ -176,7 +178,10 @@ test("owner 401 revalidates once, 409 asks for confirmation and errors never ref
   assert.equal(failed.status, 401);
   assert.equal(count, 1);
   assert.doesNotMatch(JSON.stringify(failed), /secret|card-private/);
-  assert.equal((await call("create", purchase)).code, "PAYMENT_QUOTE_CHANGED");
+  const conflict = await call("create", purchase);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.code, "API_ERROR");
+  assert.doesNotMatch(JSON.stringify(conflict), /secret|card-private|报价/);
   assert.equal(calls.length, 3);
   assert.equal((await call("order", { number: "../public/config" })).ok, false);
 });
@@ -230,7 +235,107 @@ test("preview, preflight, recovery, approval, 3DS polling and retry use distinct
   assert.equal(calls.length, 7);
 });
 
-test("5sim routes are bound to a card or owned order and never require a GPT session", async () => {
+test("SMS snapshots prefer product_kind, then legacy provider, then catalog. Embedded SMS previews never require GPT", () => {
+  const products = [{ id: 1, product_kind: "sms" }, { id: 2, product_kind: "topup" }];
+  for (const fields of [
+    { product_kind: "sms" }, { product_kind: " SMS ", upstream_provider: null },
+    { upstream_provider: " FiveSIM " }, { product_kind: " ", upstream_provider: "fivesim" },
+  ]) {
+    assert.ok(isSms(fields));
+    assert.ok(isSmsOrder({ ...fields, product_id: 2 }, products));
+    assert.ok(isSmsPreview(fields));
+  }
+  assert.ok(isSmsOrder({ product_id: 1, upstream_provider: null }, products));
+  assert.ok(isSmsOrder({ product_id: 1, upstream_provider: " " }, products));
+  assert.ok(!isSmsOrder({ product_id: 1, upstream_provider: "zovocard" }, products));
+  assert.ok(!isSmsOrder({ product_id: 1, product_kind: " TOPUP ", upstream_provider: "fivesim" }, products));
+  assert.ok(!isSmsOrder({ product_id: 3 }, products));
+  assert.ok(isSmsPreview({ sms: { card_status: "ISSUED" } }));
+  assert.ok(!isSmsPreview({ product_kind: "topup" }));
+});
+
+test("5 CNY SMS checkout sends only the signed-in checkout fields and keeps the public kind on receipts and previews", async () => {
+  const sms = { ...product, code: "codex-sms", price: 5, currency: "CNY", product_kind: "sms", upstream_provider: null, sms_max_attempts: 5 };
+  const shop = { ...catalog, products: [sms], methods: { alipay: { currency: "CNY" } } };
+  const receipt = { ...order, product_id: 1, pay_amount: 5, product_kind: "sms" };
+  const { calls, call } = harness((path, req) => {
+    if (path === configPath) return config(token, undefined, shop);
+    if (path === "/orders") return ok(req.method === "POST" ? receipt : [receipt]);
+    if (path === "/public/redemption/preview") return ok({ product_kind: "sms", card_status: "ISSUED" });
+  });
+  const products = (await call("catalog")).data.products;
+  assert.ok(isSms(products[0]));
+  assert.equal(products[0].quotes[0].total, 5);
+  const input = { ...purchase, expected_pay_amount: 5 };
+  const created = await call("create", { ...input, product_kind: "sms", email: "ignored", session_json });
+  assert.ok(isSmsOrder(created.data, []));
+  const req = calls[1];
+  assert.equal(req.url, "https://shop.example/api/v1/topup/orders");
+  assert.equal(req.method, "POST");
+  assert.deepEqual(req.body, { ...input, locale: "zh", is_mobile: false });
+  assert.equal(req.headers.Authorization, "Bearer login-token");
+  assert.equal(req.headers["Content-Type"], "application/json");
+  assert.equal(req.headers.Cookie, "__Host-topup-csrf=" + token);
+  assert.equal(req.headers["X-Topup-CSRF"], token);
+  assert.ok(isSmsOrder((await call("orders")).data[0], []));
+  assert.ok(isSmsPreview((await call("preview", { code })).data));
+});
+
+test("checkout maps only explicitly permitted reason/code values, including coupon conflicts", async () => {
+  for (const [status, fields, expected, message] of [
+    [409, { reason: "PAYMENT_QUOTE_CHANGED" }, "PAYMENT_QUOTE_CHANGED", /报价/],
+    [400, { code: "INVALID_PAYMENT_QUOTE" }, "INVALID_PAYMENT_QUOTE", /金额/],
+    [400, { reason: "COUPON_EXPIRED" }, "COUPON_EXPIRED", /过期/],
+    [409, { reason: "COUPON_EXHAUSTED" }, "COUPON_EXHAUSTED", /用尽/],
+    [429, { reason: "RATE_LIMITED", code: 429 }, "RATE_LIMITED", /频繁/],
+    [400, { reason: "COUPON_secret", code: "constructor" }, "API_ERROR", /校验/],
+    [503, { reason: "TOPUP_PAUSED" }, "TOPUP_PAUSED", /暂停购卡/],
+    [503, { reason: "PAYMENT_GATEWAY_ERROR" }, "PAYMENT_GATEWAY_ERROR", /支付通道暂时不可用/],
+    [503, { reason: "NO_AVAILABLE_INSTANCE" }, "NO_AVAILABLE_INSTANCE", /支付通道繁忙/],
+    [503, { reason: "TOPUP_STOCK_UNAVAILABLE" }, "TOPUP_STOCK_UNAVAILABLE", /库存或通道暂时不可用/],
+  ]) {
+    const { call } = harness(path => path === "/orders" ?
+      Response.json({ ...fields, message: session_json, metadata: { code } }, { status }) : undefined);
+    const result = await call("create", purchase);
+    assert.equal(result.status, status);
+    assert.equal(result.code, expected);
+    assert.match(result.error, message);
+    assert.ok(!isUnconfirmedPurchase(result));
+    assert.doesNotMatch(JSON.stringify(result), /secret|card-private/);
+  }
+  const { call } = harness(path => path.endsWith("/validate") ?
+    ok({ valid: false, reason_code: "COUPON_EMAIL_LIMIT_REACHED", message: session_json }) : undefined);
+  const invalid = await call("coupon", { code: "SAVE", product_id: 1 });
+  assert.match(invalid.error, /邮箱/);
+  assert.doesNotMatch(JSON.stringify(invalid), /secret/);
+});
+
+test("ambiguous checkout responses stay unconfirmed, sanitized and never replay the POST", async () => {
+  for (const [status, respond] of [
+    [503, () => Response.json({ code: 503, reason: "HTTP_503", message: session_json }, { status: 503 })],
+    [502, () => new Response(session_json, { status: 502 })],
+    [500, () => Response.json({ reason: "PAYMENT_QUOTE_CHANGED", message: code }, { status: 500 })],
+    [503, () => Response.json({ reason: "PAYMENT_CREATE_FAILED" }, { status: 503 })],
+    [409, () => Response.json({ reason: "PAYMENT_CREATE_UNCONFIRMED" }, { status: 409 })],
+    [0, () => new Response("unexpected " + session_json)],
+    [0, () => ok(null)],
+    [0, () => ok({ out_trade_no: "tp_01", message: session_json })],
+    [undefined, () => { throw new Error(session_json); }],
+  ]) {
+    const { call, calls } = harness((path, req) => {
+      if (path === "/orders") return req.method === "POST" ? respond() : ok([order]);
+    });
+    const result = await call("create", purchase);
+    assert.equal(result.ok, false);
+    assert.equal(result.status, status);
+    assert.ok(isUnconfirmedPurchase(result));
+    assert.doesNotMatch(JSON.stringify(result), /secret|card-private|HTTP_503|login-token/);
+    assert.equal((await call("orders")).data[0].out_trade_no, order.out_trade_no);
+    assert.deepEqual(calls.map(req => req.method), ["GET", "POST", "GET"]);
+  }
+});
+
+test("SMS routes are bound to a card or owned order and never require a GPT session", async () => {
   const { call, calls } = harness();
   assert.ok(isSms({ upstream_provider: "fivesim" }));
   assert.ok(progress(null, { session: { status: "PENDING_SMS" } }).poll);
@@ -267,6 +372,24 @@ test("refund order status takes precedence over card_status and payment display_
   const viewSource = await readFile(new URL("../renderer/components/GptTopupView.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(viewSource, /statusLabel\(order\.card_status\s*\|\|\s*order\.status\)/);
   assert.ok((viewSource.match(/statusLabel\(displayOrderStatus\(/g) ?? []).length >= 2);
+});
+
+test("sanitizePublicTopupText strips upstream vendor names cleanly from server-provided notice/product copy", async () => {
+  assert.equal(
+    sanitizePublicTopupText("3. Codex 接码（5sim Smart Buy）：一次性短信验证码服务"),
+    "3. Codex 接码（Smart Buy）：一次性短信验证码服务",
+  );
+  assert.equal(
+    sanitizePublicTopupText("3. Codex SMS Verification (5sim Smart Buy): One-time SMS verification."),
+    "3. Codex SMS Verification (Smart Buy): One-time SMS verification.",
+  );
+  assert.equal(sanitizePublicTopupText("Codex 接码（5sim）"), "Codex 接码");
+  assert.equal(sanitizePublicTopupText("ZovoCard https://5sim.net/api 接码"), "接码");
+  assert.equal(sanitizePublicTopupText("第一行\n第二行 (fivesim)"), "第一行\n第二行");
+  for (const path of ["renderer/components/GptTopupView.tsx", "renderer/components/TopupRedeem.tsx"]) {
+    const source = await readFile(new URL("../" + path, import.meta.url), "utf8");
+    assert.doesNotMatch(source, /5sim|zovocard/i);
+  }
 });
 
 test("only pending approved cashiers open, isolated window closes on logout, no disk/log sinks", async () => {

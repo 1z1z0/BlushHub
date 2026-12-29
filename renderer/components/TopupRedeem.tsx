@@ -4,7 +4,7 @@ import {
   formatDateTime, type SmsOperation, type TopupCall, type TopupPreflight, type TopupPreview,
   type TopupSms, type TopupStatus,
 } from "../types/blushHub";
-import { isSms, pollInterval, progress, statusLabel } from "./topupState";
+import { isSmsPreview, pollInterval, progress, sanitizePublicTopupText, statusLabel } from "./topupState";
 import s from "../App.module.css";
 
 export interface RedeemTarget { number?: string; code?: string; sms?: boolean }
@@ -25,7 +25,7 @@ function SmsPanel({ state, run, copy, busy }: { state: TopupSms; run: SmsAction;
   return (
     <div className={s.slotGroup}>
       <div className={s.modelChipHeader}>
-        <strong className={s.rowTitle}>5sim 接码 · {state.product_name || state.service}</strong>
+        <strong className={s.rowTitle}>短信接码 · {sanitizePublicTopupText(state.product_name) || state.service}</strong>
         <span className={s.statusChip}>{statusLabel(state.card_status)}</span>
       </div>
       <div className={s.rowDesc}>
@@ -77,7 +77,7 @@ export function TopupRedeem({ target, origin, call, web, copy, clearTarget, sett
   const recovery = check?.subscription_recovery_required;
   const approval = check?.approval;
   const approved = !!approval && !expired && check?.status !== "pending" && (recovery ? consent : check.eligible);
-  const smsMode = !!sms || isSms(preview) || (!!number && target.sms);
+  const smsMode = !!sms || isSmsPreview(preview) || (!!number && target.sms);
 
   function clearSession() {
     setRaw("");
@@ -141,7 +141,7 @@ export function TopupRedeem({ target, origin, call, web, copy, clearTarget, sett
     if (!res.ok) return setError(res.error);
     const p = res.data;
     setPreview(p);
-    if (isSms(p)) {
+    if (isSmsPreview(p)) {
       if (p.sms) setSms(p.sms);
       else await smsRequest(id, "status");
     } else if (p.card_status !== "ISSUED") {
@@ -228,7 +228,7 @@ export function TopupRedeem({ target, origin, call, web, copy, clearTarget, sett
         <div className={s.groupRow}>
           {number ? <span className={s.rowDesc}>订单 {number}</span> :
             <TextField.Root className={s.inputGrow} type="password" autoComplete="off" spellCheck={false}
-              aria-label="代充卡密" placeholder="输入代充卡或 5sim 接码卡卡密" value={code}
+              aria-label="代充卡或接码卡卡密" placeholder="输入代充卡或接码卡卡密" value={code}
               disabled={busy || poll} onChange={e => reset(e.target.value)} />}
           {!number && !sms && !status &&
             <Button disabled={busy || !code.trim()} onClick={() => run(lookup)}>预览卡密</Button>}
@@ -236,7 +236,7 @@ export function TopupRedeem({ target, origin, call, web, copy, clearTarget, sett
             smsMode ? smsRequest(id, "status") : refresh(id))}>查询进度</Button>}
         </div>
         {preview && !status && !sms && <div className={s.groupRow}>
-          <strong className={s.rowTitle}>{preview.product_name} · {preview.upstream_plan} · {preview.payment_country}</strong>
+          <strong className={s.rowTitle}>{sanitizePublicTopupText(preview.product_name)} · {preview.upstream_plan} · {preview.payment_country}</strong>
           <span className={s.statusChip}>{statusLabel(preview.card_status)}</span>
         </div>}
         {sms && <SmsPanel state={sms} run={(op, reason) => run(id => smsRequest(id, op, reason))} busy={busy} copy={copy} />}
@@ -275,7 +275,7 @@ export function TopupRedeem({ target, origin, call, web, copy, clearTarget, sett
           </div>}
         </>}
         {status && <div className={s.groupRow + " " + s.groupRowStack} aria-live="polite">
-          <strong className={s.rowTitle}>{status.product_name} · {statusLabel(status.status)} {stage && " · " + statusLabel(stage)}</strong>
+          <strong className={s.rowTitle}>{sanitizePublicTopupText(status.product_name)} · {statusLabel(status.status)} {stage && " · " + statusLabel(stage)}</strong>
           {status.target_account_masked && <span className={s.rowDesc}>{status.target_account_masked}</span>}
           {status.upstream_renewal_status && <span className={s.rowDesc}>续费状态 {status.upstream_renewal_status}</span>}
           {captcha && <div className={s.banner}>
@@ -283,7 +283,7 @@ export function TopupRedeem({ target, origin, call, web, copy, clearTarget, sett
             <Button onClick={web}>前往网页版验证</Button>
           </div>}
           {retry && <>
-            <span className={s.rowDesc}>{status.last_error_message || status.last_error_code}</span>
+            <span className={s.rowDesc}>{sanitizePublicTopupText(status.last_error_message) || status.last_error_code}</span>
             {number ? <span className={s.rowDesc}>卡密仍可使用，请在订单中提取并填入核销区。</span>
               : <Button disabled={busy} onClick={() => run(lookup)}>重新预览并预检</Button>}
           </>}

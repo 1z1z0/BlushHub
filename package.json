@@ -1,6 +1,6 @@
 {
   "name": "blush-hub",
-  "version": "0.2.7",
+  "version": "0.2.8",
   "author": "BlushAPI",
   "private": true,
   "description": "BlushHub — AI 编程工具（Codex / Claude Code / Antigravity）一键下载、BlushAPI 模型一键导入与内置充值启动器",
