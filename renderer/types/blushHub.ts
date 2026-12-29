@@ -224,6 +224,21 @@ export interface DetectedToolInfo {
   config?: ToolConfigStatus;
 }
 
+export interface CodexI18nResult {
+  ok: boolean;
+  code?: string;
+  error?: string;
+  dir?: string | null;
+  exists?: boolean;
+  readable?: boolean;
+  locked?: boolean;
+  running?: boolean;
+  unchanged?: boolean;
+  cache?: { keys: string[]; total: number; enabled: number };
+  backup?: { at: number; path: string } | null;
+  network?: { dns: boolean; reachable: boolean; suspicious: boolean; addresses?: string[]; httpStatus?: number; reason?: string };
+}
+
 export interface ToolsInspectionResult {
   ok: boolean;
   error?: string;
@@ -619,6 +634,9 @@ export interface BlushHubBridge {
   getCatalog: () => Promise<{ ok: boolean; catalog?: CatalogData; error?: string; code?: string }>;
 
   inspectTools: () => Promise<ToolsInspectionResult>;
+  diagnoseCodexI18n: () => Promise<CodexI18nResult>;
+  applyCodexI18nFix: () => Promise<CodexI18nResult>;
+  restoreCodexI18nBackup: () => Promise<CodexI18nResult>;
   installTool: (target: InstallerTarget | ClientId) => Promise<InstallToolResult>;
   installLocalToolFile: (target: InstallerTarget | ClientId) => Promise<InstallToolResult>;
   cancelInstall: () => Promise<BasicActionResult>;

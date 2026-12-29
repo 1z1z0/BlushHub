@@ -8,6 +8,7 @@
  * fencing, and manages built-in balance recharge, GPT top-up, and self-updates.
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
+import { applyCodexI18nFix, diagnoseCodexI18n, restoreCodexI18nBackup } from "./codex-i18n-fix.mjs";
 import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -424,6 +425,9 @@ async function startBlushHub() {
   }
 
   handleTrusted("blushhub:inspect-tools", inspectAllTools);
+  handleTrusted("blushhub:codex-i18n-diagnose", () => diagnoseCodexI18n());
+  handleTrusted("blushhub:codex-i18n-fix", () => applyCodexI18nFix());
+  handleTrusted("blushhub:codex-i18n-restore", () => restoreCodexI18nBackup());
 
   handleTrusted("blushhub:claude-desktop-proxy-status", () => claudeDesktopProxy.getPublicStatus());
 

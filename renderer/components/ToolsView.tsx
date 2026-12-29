@@ -34,6 +34,7 @@ import {
   type ClaudeDesktopMode,
   type ClaudeDesktopProxyStatus,
   type ClientId,
+  type CodexI18nResult,
   type CodexReasoningEffort,
   type ImportToolConfigPayload,
   type InstallProgressEvent,
@@ -52,6 +53,81 @@ const BRAND_ICONS: Record<"openai" | "anthropic" | "google", string> = {
 };
 
 const EMPTY_SENTINEL = "__none__";
+
+function CodexI18nPanel() {
+  const [report, setReport] = useState<CodexI18nResult>();
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [confirm, setConfirm] = useState(false);
+  const { network, cache, backup, running, locked } = report ?? {};
+  const blocked = busy || running || locked;
+
+  async function run(action: "check" | "fix" | "restore") {
+    setConfirm(false);
+    setBusy(true);
+    setMessage("");
+    try {
+      if (action !== "check") {
+        const result = action === "fix"
+          ? await window.blushHub.applyCodexI18nFix()
+          : await window.blushHub.restoreCodexI18nBackup();
+        setMessage(result.error || (action === "restore" ? "已还原本地存储，请重新打开 Codex。" :
+          (result.unchanged ? "缓存已启用。" : "已备份并写入缓存。") +
+            "请重启 Codex，必要时在 Settings → General → Language 中选择简体中文。"));
+      }
+      setReport(await window.blushHub.diagnoseCodexI18n());
+    } catch {
+      setMessage("无法完成操作，请重新检测或重启 BlushHub。");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className={s.groupRow}>
+      <div className={s.rowCopy} aria-live="polite">
+        <span className={s.rowTitle}>中文界面修复（DNS 污染绕过）</span>
+        <span className={s.rowDesc}>自动备份并更新本地语言开关。联网刷新可能覆盖修复，操作前请退出 Codex 桌面端。</span>
+        {report && (
+          <div className={s.rowTitleLine}>
+            <span className={s.statusChip} title={report.dir ?? undefined}>
+              <span className={s.statusDot} data-tone={report.readable ? "ok" : "warn"} />
+              {report.readable ? "数据可读" : report.exists ? "数据不可读" : "未找到目录"}
+            </span>
+            {network && <span className={s.statusChip} title={network.addresses?.join(", ")}>
+              <span className={s.statusDot} data-tone={network.reachable && !network.suspicious ? "ok" : "warn"} />
+              ab.chatgpt.com {network.suspicious ? "解析异常" : !network.dns ? "DNS 失败" : network.reachable ? `HTTPS 可达 · ${network.httpStatus}` : "HTTPS 不可达"}
+            </span>}
+            {cache && <span className={s.statusChip}>
+              enable_i18n {cache.total ? `${cache.enabled}/${cache.total} 已启用` : "暂无缓存"}
+            </span>}
+            <span className={s.statusChip} title={backup?.path}>
+              {backup ? "备份 " + formatDateTime(new Date(backup.at).toISOString()) : "暂无备份"}
+            </span>
+          </div>
+        )}
+        {(running || locked) && <span className={s.hintNote}>Codex 正在运行或数据被占用，请从托盘退出后重新检测。</span>}
+        {message && <span className={s.hintNote}>{message}</span>}
+        {report?.error && report.error !== message && <span className={s.hintNote}>{report.error}</span>}
+        {confirm && <span className={s.hintNote}>将覆盖此备份之后的全部本地存储更改，确认还原？</span>}
+      </div>
+      <div className={s.rowControls}>
+        {confirm ? <>
+          <Button variant="soft" color="gray" onClick={() => setConfirm(false)}>取消</Button>
+          <Button color="red" onClick={() => void run("restore")}>确认还原</Button>
+        </> : <>
+          <Button variant="soft" color="gray" disabled={busy} onClick={() => void run("check")}>
+            {busy ? <Spinner size="1" /> : <RefreshCw size={14} />}检测
+          </Button>
+          <Button disabled={blocked || report?.ok === false} onClick={() => void run("fix")}>一键修复中文</Button>
+          <Button variant="soft" color="gray" disabled={blocked || !backup} onClick={() => setConfirm(true)}>
+            <RotateCcw size={14} />还原备份
+          </Button>
+        </>}
+      </div>
+    </div>
+  );
+}
 
 export interface InstallDrawerState {
   visible: boolean;
@@ -498,6 +574,8 @@ export function ToolsView({
                 </Button>
               </div>
             </div>
+
+            {clientId === "codex" && <CodexI18nPanel />}
 
             {/* Inline Download & Install Progress */}
             {showDrawerHere && (

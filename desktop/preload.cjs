@@ -36,6 +36,9 @@ contextBridge.exposeInMainWorld("blushHub", {
 
   // Tool detection, one-click download/install, config import/restore & launch
   inspectTools: () => ipcRenderer.invoke("blushhub:inspect-tools"),
+  diagnoseCodexI18n: () => ipcRenderer.invoke("blushhub:codex-i18n-diagnose"),
+  applyCodexI18nFix: () => ipcRenderer.invoke("blushhub:codex-i18n-fix"),
+  restoreCodexI18nBackup: () => ipcRenderer.invoke("blushhub:codex-i18n-restore"),
   installTool: (target) => ipcRenderer.invoke("blushhub:install-tool", target),
   installLocalToolFile: (target) => ipcRenderer.invoke("blushhub:install-local-file", target),
   cancelInstall: () => ipcRenderer.invoke("blushhub:cancel-install"),

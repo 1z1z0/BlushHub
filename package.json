@@ -1,6 +1,6 @@
 {
   "name": "blush-hub",
-  "version": "0.2.8",
+  "version": "0.2.9",
   "author": "BlushAPI",
   "private": true,
   "description": "BlushHub — AI 编程工具（Codex / Claude Code / Antigravity）一键下载、BlushAPI 模型一键导入与内置充值启动器",
@@ -11,6 +11,8 @@
   "main": "desktop/main.mjs",
   "productName": "BlushHub",
   "scripts": {
+    "codex-i18n": "node tools/codex-i18n-fixer/cli.mjs",
+    "build:codex-i18n-tool": "node tools/codex-i18n-fixer/build.mjs",
     "build:renderer": "vite build",
     "dev:renderer": "vite",
     "desktop": "npm run build:renderer && electron .",
@@ -90,6 +92,7 @@
     "electron": "^35.2.0",
     "electron-builder": "^26.0.12",
     "lucide-react": "^1.96.0",
+    "postject": "1.0.0-alpha.6",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "typescript": "^5.8.3",
