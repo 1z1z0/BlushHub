@@ -8,7 +8,8 @@
  * fencing, and manages built-in balance recharge, GPT top-up, and self-updates.
  */
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, net, protocol, safeStorage, session, shell } from "electron";
-import { applyCodexI18nFix, diagnoseCodexI18n, moveCodexToSystemDrive, restoreCodexI18nBackup } from "./codex-i18n-fix.mjs";
+import { applyCodexI18nFix, diagnoseCodexI18n, findCodexLevelDB, moveCodexToSystemDrive, restoreCodexI18nBackup } from "./codex-i18n-fix.mjs";
+import { createClientProcessManager, isManagedDesktopClient } from "./client-process.mjs";
 import { appendFileSync, existsSync, mkdirSync, statSync, writeFileSync } from "node:fs";
 import { isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -402,6 +403,26 @@ async function startBlushHub() {
   });
 
   // Tool inspection, installation, config import/restore & launch IPC
+  const clients = createClientProcessManager({ detectTools: detectRuntimeAndTools, launchTool: installer.launchTool });
+  function withConfigRestart(target, mutate) {
+    return clients.runWithAutoRestart(target, mutate, { enabled: settingsStore.get().autoRestartClients });
+  }
+
+  function runCodexMaintenance(action) {
+    return withIpcClientLock("codex", () => clients.runWithAutoRestart("codex", action, {
+      lockReleased: async () => clients.codexLockReleased(await findCodexLevelDB()),
+    }));
+  }
+
+  async function inspectClientProcesses(detected = {}) {
+    const statuses = await clients.inspectAll(detected);
+    statuses["claude-code"] = await clients.inspectClient("claude-code");
+    return Object.fromEntries(Object.entries(statuses).map(([id, status]) => {
+      const { supported, running, desktopRunning, appServerRunning, desktopCount, appServerCount, error } = status;
+      return [id, { supported, running, desktopRunning, appServerRunning, desktopCount, appServerCount, error }];
+    }));
+  }
+
   async function inspectAllTools() {
     const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
     const [detected, codexCfg, claudeCodeCfg, claudeDesktopCfg, agyCfg] = await Promise.all([
@@ -411,24 +432,33 @@ async function startBlushHub() {
       configManager.inspectToolConfig("claude-desktop", expectedOrigin),
       configManager.inspectToolConfig("antigravity", expectedOrigin),
     ]);
+    const status = await inspectClientProcesses(detected);
     return {
       ok: true,
       runtime: detected.runtime,
       tools: {
-        codex: { ...detected.tools.codex, config: codexCfg },
-        "claude-code": { ...detected.tools.claude, config: claudeCodeCfg },
-        "claude-desktop": { ...detected.tools.claude, config: claudeDesktopCfg },
-        antigravity: { ...detected.tools.antigravity, config: agyCfg },
+        codex: { ...detected.tools.codex, config: codexCfg, processStatus: status.codex },
+        "claude-code": { ...detected.tools.claude, config: claudeCodeCfg, processStatus: status["claude-code"] },
+        "claude-desktop": { ...detected.tools.claude, config: claudeDesktopCfg, processStatus: status["claude-desktop"] },
+        antigravity: { ...detected.tools.antigravity, config: agyCfg, processStatus: status.antigravity },
       },
       claudeDesktopProxy: claudeDesktopProxy.getPublicStatus(),
     };
   }
 
   handleTrusted("blushhub:inspect-tools", inspectAllTools);
+  handleTrusted("blushhub:inspect-client-processes", () => inspectClientProcesses());
+  handleTrusted("blushhub:restart-tool", (clientId) => {
+    if (!isManagedDesktopClient(clientId)) return { ok: false, error: "不支持的重启目标。" };
+    return withIpcClientLock(clientId, async () => {
+      const result = await clients.restartClient(clientId);
+      return { ...result, inspection: await inspectAllTools().catch(() => undefined) };
+    });
+  });
   handleTrusted("blushhub:codex-i18n-diagnose", () => diagnoseCodexI18n());
-  handleTrusted("blushhub:codex-i18n-fix", () => applyCodexI18nFix());
-  handleTrusted("blushhub:codex-i18n-restore", () => restoreCodexI18nBackup());
-  handleTrusted("blushhub:codex-i18n-move-to-system-drive", () => moveCodexToSystemDrive());
+  handleTrusted("blushhub:codex-i18n-fix", () => runCodexMaintenance(applyCodexI18nFix));
+  handleTrusted("blushhub:codex-i18n-restore", () => runCodexMaintenance(restoreCodexI18nBackup));
+  handleTrusted("blushhub:codex-i18n-move-to-system-drive", () => runCodexMaintenance(moveCodexToSystemDrive));
   handleTrusted("blushhub:open-windows-settings", async (page) => {
     if (process.platform !== "win32") return { ok: false, error: "仅支持 Windows 系统设置。" };
     const uri = page === "savelocations"
@@ -450,10 +480,10 @@ async function startBlushHub() {
   handleTrusted("blushhub:claude-desktop-proxy-toggle", (action) =>
     withIpcClientLock("claude-desktop", async () => {
       if (action !== "start" && action !== "stop") return { ok: false, error: "不支持的本地路由操作。" };
-      const res = action === "start"
-        ? await claudeDesktopProxy.start({ allowPortFallback: false })
-        : await claudeDesktopProxy.stop({ disablePersistence: true });
-      return { ok: res.ok, error: res.error, status: claudeDesktopProxy.getPublicStatus() };
+      const res = await withConfigRestart("claude-desktop", () => action === "start"
+        ? claudeDesktopProxy.start({ allowPortFallback: false })
+        : claudeDesktopProxy.stop({ disablePersistence: true }));
+      return { ok: res.ok, error: res.error, restartResult: res.restartResult, status: claudeDesktopProxy.getPublicStatus() };
     }),
   );
 
@@ -629,7 +659,7 @@ async function startBlushHub() {
         return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，已中止写入配置。" };
       }
 
-      const imported = await configManager.importConfig(clientId, {
+      const config = {
         origin: gateway.origin,
         apiKey: cred.apiKey,
         enableImageGen: clientId === "codex" ? Boolean(codexImageApiKey) : false,
@@ -662,6 +692,12 @@ async function startBlushHub() {
         selectedModels: selectedModelItems.length > 0 ? selectedModelItems : [compatibleModelMap.get(primaryModelId)],
         generateEffortVariants,
         groupHeader: cred.groupHeader,
+      };
+      const imported = await withConfigRestart(clientId, () => {
+        if (auth.getSessionGeneration() !== expectedGen) {
+          return { ok: false, code: "SESSION_CHANGED", error: "登录状态已变化，已中止写入配置。" };
+        }
+        return configManager.importConfig(clientId, config);
       });
       if (!imported.ok) return imported;
 
@@ -749,8 +785,10 @@ async function startBlushHub() {
         keyMode: cred.mode,
         keyName: cred.keyName,
         effectiveMode: imported.effectiveMode,
-        requiresRestart: Boolean(imported.requiresRestart),
-        restartHint: `${imported.restartHint || ""}${codexImageWarning}`,
+        restartResult: imported.restartResult,
+        requiresRestart: Boolean(imported.requiresRestart && !imported.restartResult.restarted &&
+          imported.restartResult.skippedReason !== "not_running"),
+        restartHint: (imported.restartHint || "").replace(/，请重启[^。]*。$/, "。") + codexImageWarning,
         ...(prefRes && !prefRes.ok ? { preferencesWarning: prefRes.error || "本地偏好记忆保存失败，不影响本次导入。" } : {}),
         filesWritten: imported.filesWritten,
         configStatus: imported.status,
@@ -765,7 +803,7 @@ async function startBlushHub() {
     const clientId = normalizeClientId(rawClientId);
     return withIpcClientLock(clientId, async () => {
       const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
-      return await configManager.restoreConfig(clientId, expectedOrigin);
+      return withConfigRestart(clientId, () => configManager.restoreConfig(clientId, expectedOrigin));
     });
   });
 
@@ -774,26 +812,32 @@ async function startBlushHub() {
       return { ok: false, error: "不支持的客户端类型。" };
     }
     const names = target === "all" ? Object.values(CLIENT_NAMES).join("、") : CLIENT_NAMES[target];
+    const desktopHint = settingsStore.get().autoRestartClients && process.platform === "win32"
+      ? "请先保存工作。运行中的桌面客户端将自动退出，并在切换后重新打开。"
+      : "请先退出相关桌面客户端，完成后重新打开。";
+    const hint = (target === "claude-code" ? "" : desktopHint) +
+      (target === "claude-code" || target === "all" ? "Claude Code 请在切换后新开终端。" : "");
     const { response } = await dialog.showMessageBox(window, {
       type: "warning",
       title: "切回官方配置",
       message: target === "all" ? "清空所有客户端的接入配置？" : `将 ${names} 切回官方配置？`,
-      detail: `将先备份，再清除 ${names} 的中转地址、接口密钥和模型覆盖设置，包括手动填写的接入项。保留官方登录、项目、无关插件及原有备份。\n\n请先退出相关客户端，完成后重新打开并按提示登录官方账号。`,
+      detail: `将先备份，再清除 ${names} 的中转地址、接口密钥和模型覆盖设置，包括手动填写的接入项。保留官方登录、项目、无关插件及原有备份。\n\n${hint}请按提示登录官方账号。`,
       buttons: ["取消", "清空并切回官方"],
       defaultId: 0,
       cancelId: 0,
     });
     if (response !== 1 || closing) return { ok: false, canceled: true };
-    return withIpcClientLock(target, () =>
+    return withIpcClientLock(target, () => withConfigRestart(target, () =>
       configManager.switchToOfficial(target, auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin),
-    );
+    ));
   });
 
   handleTrusted("blushhub:launch-tool", async (rawTarget) => {
     if (!VALID_INSTALL_TARGETS.has(rawTarget)) {
       return { ok: false, error: "不支持的启动目标。" };
     }
-    return await installer.launchTool(normalizeInstallerTarget(rawTarget));
+    const target = normalizeInstallerTarget(rawTarget);
+    return withIpcClientLock(target === "claude" ? "claude-desktop" : target, () => installer.launchTool(target));
   });
 
   handleTrusted("blushhub:open-official-docs", async (rawTarget) => {

@@ -146,14 +146,14 @@ export function createClientProcessManager({
     return supported(id) ? (await inspectAll(detectedTools))[id] : unsupported();
   }
 
-  async function stopClient(id, { detectedTools, timeoutMs = 3000 } = {}) {
+  async function stopClient(id, { detectedTools, timeoutMs = 3000 } = {}, snapshot) {
     const result = {
       ok: true, supported: supported(id), wasRunning: false,
       stoppedDesktopPids: [], stoppedAppServerPids: [], stoppedAppServerCount: 0,
     };
     if (!result.supported) return result;
     try {
-      const [rows, detected] = await Promise.all([runPs(QUERY), detectedTools ?? detectTools()]);
+      const [rows, detected] = await (snapshot ?? Promise.all([runPs(QUERY), detectedTools ?? detectTools()]));
       const before = classify(rows, id, detected);
       if (!before.running) return result;
       result.wasRunning = true;
@@ -193,5 +193,68 @@ export function createClientProcessManager({
     return relaunch(id, result);
   }
 
-  return { inspectAll, inspectClient, stopClient, restartClient };
+  async function codexLockReleased(dir) {
+    if (!dir) return true;
+    const locked = await runPs(`
+      try {
+        $handle = [IO.File]::Open($env:BH_LOCK, 'Open', 'Read', 'None')
+        $handle.Dispose()
+        '[]'
+      } catch [IO.FileNotFoundException] { '[]' }
+        catch [IO.IOException] { '[1]' }
+    `, { BH_LOCK: win32.join(dir, "LOCK") });
+    return !locked.length;
+  }
+
+  async function runWithAutoRestart(target, mutate, { enabled = true, lockReleased } = {}) {
+    const ids = target === "all" ? [...DESKTOP_MANAGED_CLIENTS] : [target];
+    const outcome = {
+      ok: true, supported: supported(ids[0]), attempted: false, wasRunning: false,
+      restarted: false, stoppedAppServerCount: 0,
+    };
+    if (!outcome.supported || !enabled) {
+      outcome.skippedReason = outcome.supported ? "disabled" : "unsupported";
+      return { ...await mutate(), restartResult: outcome };
+    }
+
+    // Take one snapshot for the entire batch. Never open a client started after this point.
+    const snapshot = Promise.all([runPs(QUERY), detectTools()]);
+    const stops = await Promise.all(ids.map(id => stopClient(id, {}, snapshot)));
+    const stopped = ids.filter((_, index) => stops[index].ok && stops[index].wasRunning);
+    const failed = stops.find(stop => !stop.ok);
+    outcome.wasRunning = stops.some(stop => stop.wasRunning);
+    outcome.attempted = outcome.wasRunning;
+    outcome.stoppedAppServerCount = stops.reduce((sum, stop) => sum + stop.stoppedAppServerCount, 0);
+    let result;
+    try {
+      if (failed) {
+        outcome.ok = false;
+        outcome.error = failed.error;
+        result = { ok: false, error: failed.error };
+      } else {
+        // The fixer acquires its own exclusive guard again during the actual write.
+        if (lockReleased) {
+          for (let attempt = 0; !await lockReleased(); attempt++) {
+            if (attempt >= 5) throw new Error("Codex 数据库仍被占用，请稍后重试。");
+            await waitMs(250);
+          }
+        }
+        result = await mutate();
+      }
+    } catch (error) {
+      result = { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally {
+      const launches = await Promise.all(stopped.map(id => relaunch(id, outcome)));
+      const launchFailure = launches.find(launch => !launch.ok);
+      if (launchFailure) {
+        outcome.ok = false;
+        outcome.error = launchFailure.error || "重新打开客户端失败。";
+      }
+      outcome.restarted = outcome.ok && stopped.length > 0;
+      if (outcome.ok && !outcome.wasRunning) outcome.skippedReason = "not_running";
+    }
+    return { ...result, restartResult: outcome };
+  }
+
+  return { inspectAll, inspectClient, stopClient, restartClient, runWithAutoRestart, codexLockReleased };
 }

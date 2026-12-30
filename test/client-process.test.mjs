@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createSettingsStore } from "../desktop/settings.mjs";
@@ -79,8 +79,9 @@ function fixture(initial, options = {}) {
       assert.match(script, /Stop-Process/);
       const ids = JSON.parse(env.BH_FORCE_PIDS);
       events.push(["stop", JSON.parse(env.BH_DESKTOP_PIDS), ids]);
-      if (!options.stuck) rows = rows.filter(row => !ids.includes(row.ProcessId));
-      return options.stuck ? ids : [];
+      const stuck = options.stuck === true || ids.includes(options.stuck);
+      if (!stuck) rows = rows.filter(row => !ids.includes(row.ProcessId));
+      return stuck ? ids : [];
     },
     async launchTool(id) { events.push(["launch", id]); return { ok: true }; },
     ...options,
@@ -115,4 +116,75 @@ test("unsupported targets never invoke PowerShell or launch", async () => {
     assert.equal((await manager.restartClient(id)).supported, false);
     assert.deepEqual(events, []);
   }
+});
+
+test("auto restart stops all active desktops before writing, then relaunches only those stopped", async () => {
+  const { manager, events } = fixture([desktop, server, claude, ...external]);
+  const result = await manager.runWithAutoRestart("all", () => {
+    events.push("write");
+    return { ok: true, marker: 1 };
+  });
+  assert.equal(result.marker, 1);
+  assert.equal(result.restartResult.restarted, true);
+  assert.deepEqual(events, [["stop", [10], [10, 11]], ["stop", [20], [20]], "write",
+    ["launch", "codex"], ["launch", "claude-desktop"]]);
+});
+
+test("disabled, unsupported and idle clients mutate without stopping or launching", async () => {
+  for (const [id, reason] of [["codex", "disabled"], ["claude-code", "unsupported"], ["antigravity", "not_running"]]) {
+    const { manager, events } = fixture([desktop]);
+    const result = await manager.runWithAutoRestart(id, () => ({ ok: true }), { enabled: id !== "codex" });
+    assert.equal(result.ok, true);
+    assert.equal(result.restartResult.skippedReason, reason);
+    assert.deepEqual(events, []);
+  }
+});
+
+test("write failure reopens the stopped client and keeps the original failure", async () => {
+  const { manager, events } = fixture([desktop]);
+  const result = await manager.runWithAutoRestart("codex", () => { throw new Error("write failed"); });
+  assert.equal(result.ok, false);
+  assert.equal(result.error, "write failed");
+  assert.equal(result.restartResult.restarted, true);
+  assert.deepEqual(events.at(-1), ["launch", "codex"]);
+});
+
+test("stop failure prevents mutation, launch failure preserves a successful write", async () => {
+  const { manager } = fixture([desktop], { stuck: true });
+  const failed = await manager.runWithAutoRestart("codex", () => ({ ok: true }));
+  assert.equal(failed.ok, false);
+  assert.equal(failed.restartResult.ok, false);
+  const second = fixture([desktop], { launchTool: async () => ({ ok: false, error: "launch failed" }) });
+  const written = await second.manager.runWithAutoRestart("codex", () => ({ ok: true }));
+  assert.equal(written.ok, true);
+  assert.equal(written.restartResult.error, "launch failed");
+});
+
+test("Codex repair waits for the LevelDB lock after exit and reopens even on BUSY", async () => {
+  const { manager, events } = fixture([desktop], { waitMs: async () => events.push("wait") });
+  let locked = true;
+  const result = await manager.runWithAutoRestart("codex", () => {
+    events.push("fix");
+    return { ok: false, code: "BUSY" };
+  }, { lockReleased: async () => { const ready = !locked; locked = false; return ready; } });
+  assert.equal(result.code, "BUSY");
+  assert.deepEqual(events, [["stop", [10], [10]], "wait", "fix", ["launch", "codex"]]);
+});
+
+test("batch stop failure recovers only clients successfully stopped and skips the write", async () => {
+  const { manager, events } = fixture([desktop, claude], { stuck: 20 });
+  const result = await manager.runWithAutoRestart("all", () => events.push("unexpected"));
+  assert.equal(result.ok, false);
+  assert.deepEqual(events, [["stop", [10], [10]], ["stop", [20], [20]], ["launch", "codex"]]);
+});
+
+test("IPC exposes trusted restart and serializes all Codex repairs with config changes", async () => {
+  const source = await readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8");
+  const preload = await readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8");
+  assert.match(preload, /restartTool: .*invoke\("blushhub:restart-tool", target\)/);
+  assert.match(source, /handleTrusted\("blushhub:restart-tool"[^]*?isManagedDesktopClient\(clientId\)[^]*?withIpcClientLock\(clientId,/);
+  assert.match(source, /withIpcClientLock\("codex", .*runWithAutoRestart\("codex"/);
+  assert.equal(source.match(/handleTrusted\("blushhub:codex-i18n-.*runCodexMaintenance/g)?.length, 3);
+  const section = source.slice(source.indexOf('"blushhub:import-tool-config"'), source.indexOf('"blushhub:restore-tool-config"'));
+  assert.match(section, /if \(!cred.ok\)[^]*?withConfigRestart\(clientId,[^]*?auth.getSessionGeneration\(\)[^]*?configManager.importConfig/);
 });
