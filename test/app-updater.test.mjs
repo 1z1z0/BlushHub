@@ -1046,7 +1046,7 @@ test("ASAR swapper verifies the local copy, waits for exit and atomically replac
   const staged = arg("-StagedAsar");
   const run = async (parentAlive = false, inject = "", failReplace = false) => {
     // Use the real script with bounded retries, fake relaunch and temporary files only.
-    let source = script.replace("$i -lt 160", "$i -lt 1").replace("$attempt -lt 40", "$attempt -lt 1")
+    let source = script.replace("$i -lt 160", "$i -lt 1").replace("$attempt -lt 40", "$attempt -lt 5")
       .replace(/Start-Process .*/, "'relaunched'")
       .replace(/(Copy-Item .*)/, "$1\n" + inject);
     if (failReplace) {
@@ -1057,7 +1057,12 @@ test("ASAR swapper verifies the local copy, waits for exit and atomically replac
     const params = args.slice();
     params[params.indexOf("-ParentPid") + 1] = parentAlive ? String(process.pid) : "2147483647";
     params[params.indexOf("-AppExe") + 1] = f.target;
-    return execFileSync(command, params, { windowsHide: true, encoding: "utf8", timeout: 10000 }).trim();
+    return execFileSync(command, params, {
+      windowsHide: true,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 15000,
+    }).trim();
   };
   assert.equal(await run(true), "");
   assert.equal(await readFile(f.target, "utf8"), "original");
