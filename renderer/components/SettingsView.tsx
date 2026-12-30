@@ -17,6 +17,7 @@ interface SettingsViewProps {
   settingsMeta: SettingsMeta | null;
   updateStatus: AppUpdateStatus | null;
   onOneClickUpdate: (options?: { interactive?: boolean }) => void;
+  onRestartToApplyUpdate: () => void;
   onCancelUpdate: () => void;
   onChangeTheme: (theme: ThemePreference) => void;
   onShowToast: (toast: ToastInput) => void;
@@ -28,6 +29,7 @@ export function SettingsView({
   settingsMeta,
   updateStatus,
   onOneClickUpdate,
+  onRestartToApplyUpdate,
   onCancelUpdate,
   onChangeTheme,
   onShowToast,
@@ -39,6 +41,23 @@ export function SettingsView({
   const [savingOrigin, setSavingOrigin] = useState(false);
   const [savingManifest, setSavingManifest] = useState(false);
   const [savingRestart, setSavingRestart] = useState(false);
+  const [savingAutoUpdate, setSavingAutoUpdate] = useState(false);
+
+  async function handleAutoDownloadUpdates(autoDownloadUpdates: boolean) {
+    setSavingAutoUpdate(true);
+    try {
+      const res = await window.blushHub.updateSettings({ autoDownloadUpdates });
+      onShowToast(res.ok
+        ? {
+            message: autoDownloadUpdates
+              ? "已开启自动更新：发现新版时将在后台静默下载，完成后提醒重启。"
+              : "已关闭后台自动下载更新，你仍可随时手动检查更新。",
+          }
+        : { message: res.error || "自动更新设置保存失败。", tone: "error" });
+    } finally {
+      setSavingAutoUpdate(false);
+    }
+  }
 
   async function handleAutoRestart(autoRestartClients: boolean) {
     setSavingRestart(true);
@@ -184,7 +203,16 @@ export function SettingsView({
                 <span className={s.rowTitle}>
                   当前版本 v{updateStatus?.currentVersion || settingsMeta?.version || "0.2.0"}
                 </span>
-                {updateStatus?.hasUpdate && updateStatus.latestVersion && (
+                {updateStatus?.phase === "ready" && updateStatus.latestVersion && (
+                  <span className={s.statusChip}>
+                    <span className={s.statusDot} data-tone="ok" />
+                    <span>
+                      v{updateStatus.latestVersion} 已就绪 · 待重启
+                      {updateStatus.updateMode === "asar" ? "（增量包）" : ""}
+                    </span>
+                  </span>
+                )}
+                {updateStatus?.phase !== "ready" && updateStatus?.hasUpdate && updateStatus.latestVersion && (
                   <span className={s.statusChip}>
                     <span className={s.statusDot} data-tone="ok" />
                     <span>
@@ -220,20 +248,30 @@ export function SettingsView({
                 </Button>
               ) : (
                 <>
-                  <Button
-                    type="button"
-                    disabled={updateStatus?.phase === "checking" || updateStatus?.phase === "installing"}
-                    onClick={() => onOneClickUpdate({ interactive: false })}
-                  >
-                    {updateStatus?.phase === "checking" ? (
+                  {updateStatus?.phase === "ready" && updateStatus.latestVersion ? (
+                    <Button
+                      type="button"
+                      onClick={onRestartToApplyUpdate}
+                    >
                       <RefreshCw size={14} />
-                    ) : (
-                      <ArrowDownToLine size={14} />
-                    )}
-                    {updateStatus?.hasUpdate && updateStatus.latestVersion
-                      ? `一键更新至 v${updateStatus.latestVersion}`
-                      : "检查并拉取最新版本"}
-                  </Button>
+                      立即重启并更新至 v{updateStatus.latestVersion}
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      disabled={updateStatus?.phase === "checking" || updateStatus?.phase === "installing"}
+                      onClick={() => onOneClickUpdate({ interactive: false })}
+                    >
+                      {updateStatus?.phase === "checking" ? (
+                        <RefreshCw size={14} />
+                      ) : (
+                        <ArrowDownToLine size={14} />
+                      )}
+                      {updateStatus?.hasUpdate && updateStatus.latestVersion
+                        ? `一键更新至 v${updateStatus.latestVersion}`
+                        : "检查并拉取最新版本"}
+                    </Button>
+                  )}
                   {updateStatus?.hasUpdate && (
                     <Button
                       type="button"
@@ -269,6 +307,19 @@ export function SettingsView({
               />
             </div>
           )}
+
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle} id="autoUpdateLabel">自动检查并后台下载更新</span>
+              <span className={s.rowDesc}>启动及运行期间自动检查新版本并在后台静默下载校验，准备就绪后提醒你点击按钮一键重启升级。</span>
+            </div>
+            <Switch
+              aria-labelledby="autoUpdateLabel"
+              checked={settings?.autoDownloadUpdates ?? true}
+              disabled={!settings || savingAutoUpdate}
+              onCheckedChange={(value) => void handleAutoDownloadUpdates(value)}
+            />
+          </div>
 
           {updateStatus?.releaseNotes && updateStatus.hasUpdate && (
             <div className={`${s.groupRow} ${s.groupRowStack}`}>

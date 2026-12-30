@@ -698,3 +698,299 @@ test("app.asar incremental hot-update validates header & SHA-256, applies atomic
     await rm(tempResDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("background downloadUpdate stages verified update into ready phase and applyStagedUpdate re-verifies before quitting", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "blushhub-bg-update-"));
+  const tempResDir = join(tempRoot, "resources");
+  const tempUpdatesDir = join(tempRoot, "updates");
+  const existingAsarPath = join(tempResDir, "app.asar");
+  const validAsar = buildValidAsarBuffer();
+  const asarSha = sha256Hex(validAsar);
+  const fullSetupBytes = Buffer.from("simulated-full-setup-v0.2.11");
+  const fullSetupSha = sha256Hex(fullSetupBytes);
+
+  try {
+    await writeFile(join(tempRoot, ".keep"), "");
+    await import("node:fs/promises").then((fs) => fs.mkdir(tempResDir, { recursive: true }));
+    await writeFile(existingAsarPath, validAsar);
+
+    let asarDownloads = 0;
+    let appliedAsar = null;
+    let spawnedNsis = null;
+    let quitCalled = false;
+
+    const updater = createAppUpdater({
+      currentVersion: "0.2.10",
+      getGatewayOrigin: () => "https://blushapi.com",
+      githubGraceMs: 40,
+      isPackaged: true,
+      resourcesPath: tempResDir,
+      installerDirectory: tempUpdatesDir,
+      electronVersion: "35.2.0",
+      appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+      portableExecutableFile: "",
+      fetcher: async (url) => {
+        const str = String(url);
+        if (str === "https://blushapi.com/blushhub-update.json") {
+          return new Response(
+            JSON.stringify({
+              version: "v0.2.11",
+              setup_mirror_url: "https://blushapi.com/downloads/BlushHub-Setup-0.2.11.exe",
+              setup_size_bytes: fullSetupBytes.byteLength,
+              setup_sha256: fullSetupSha,
+              asar_file_name: "BlushHub-App-0.2.11-e35.asar",
+              asar_mirror_url: "https://blushapi.com/downloads/BlushHub-App-0.2.11-e35.asar",
+              asar_size_bytes: validAsar.byteLength,
+              asar_sha256: asarSha,
+              asar_electron_major: 35,
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (str === "https://blushapi.com/downloads/BlushHub-App-0.2.11-e35.asar") {
+          asarDownloads += 1;
+          return new Response(validAsar, {
+            status: 200,
+            headers: { "Content-Length": String(validAsar.byteLength) },
+          });
+        }
+        if (str === "https://blushapi.com/downloads/BlushHub-Setup-0.2.11.exe") {
+          return new Response(fullSetupBytes, {
+            status: 200,
+            headers: { "Content-Length": String(fullSetupBytes.byteLength) },
+          });
+        }
+        return new Response("not found", { status: 404 });
+      },
+      applyAsarUpdate: async (opts) => {
+        appliedAsar = opts;
+      },
+      quitAndInstall: async (exePath, args) => {
+        spawnedNsis = { exePath, args };
+      },
+      onAppQuit: () => {
+        quitCalled = true;
+      },
+    });
+
+    const checked = await updater.checkForUpdates({ background: true });
+    assert.equal(checked.ok, true);
+    assert.equal(checked.hasUpdate, true);
+
+    if (process.platform === "win32") {
+      const staged = await updater.downloadUpdate({ background: true });
+      assert.equal(staged.ok, true);
+      assert.equal(staged.ready, true);
+      assert.equal(staged.updateMode, "asar");
+      assert.equal(updater.getStatus().phase, "ready");
+      assert.equal(quitCalled, false);
+      assert.equal(asarDownloads, 1);
+
+      // Re-checking the same version keeps phase=ready without re-downloading.
+      const rechecked = await updater.checkForUpdates({ background: true });
+      assert.equal(rechecked.ok, true);
+      assert.equal(rechecked.ready, true);
+      assert.equal(updater.getStatus().phase, "ready");
+
+      // Clicking "立即重启更新" applies the staged file directly without re-downloading.
+      const applied = await updater.applyStagedUpdate();
+      assert.equal(applied.ok, true);
+      assert.equal(applied.installing, true);
+      assert.equal(applied.updateMode, "asar");
+      assert.equal(asarDownloads, 1);
+      assert.ok(appliedAsar);
+      assert.ok(appliedAsar.stagedAsarPath.startsWith(tempUpdatesDir));
+      assert.equal(spawnedNsis, null);
+      await new Promise((r) => setTimeout(r, 300));
+      assert.equal(quitCalled, true);
+    }
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("applyStagedUpdate rejects tampered staged binary, recovers missing file, and respects interactive NSIS mode", async () => {
+  const tempRoot = await mkdtemp(join(tmpdir(), "blushhub-stage-guard-"));
+  const tempResDir = join(tempRoot, "resources");
+  const tempUpdatesDir = join(tempRoot, "updates");
+  const existingAsarPath = join(tempResDir, "app.asar");
+  const validAsar = buildValidAsarBuffer();
+  const asarSha = sha256Hex(validAsar);
+  const fullSetupBytes = Buffer.from("simulated-nsis-wizard-v0.2.12");
+  const fullSetupSha = sha256Hex(fullSetupBytes);
+
+  try {
+    await import("node:fs/promises").then((fs) => fs.mkdir(tempResDir, { recursive: true }));
+    await writeFile(existingAsarPath, validAsar);
+
+    let asarDownloads = 0;
+    let appliedAsarCount = 0;
+    let nsisArgs = null;
+    const mkFetcher = () => async (url) => {
+      const str = String(url);
+      if (str === "https://blushapi.com/blushhub-update.json") {
+        return new Response(
+          JSON.stringify({
+            version: "v0.2.12",
+            setup_mirror_url: "https://blushapi.com/downloads/BlushHub-Setup-0.2.12.exe",
+            setup_size_bytes: fullSetupBytes.byteLength,
+            setup_sha256: fullSetupSha,
+            asar_file_name: "BlushHub-App-0.2.12-e35.asar",
+            asar_mirror_url: "https://blushapi.com/downloads/BlushHub-App-0.2.12-e35.asar",
+            asar_size_bytes: validAsar.byteLength,
+            asar_sha256: asarSha,
+            asar_electron_major: 35,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (str.endsWith(".asar")) {
+        asarDownloads += 1;
+        return new Response(validAsar, {
+          status: 200,
+          headers: { "Content-Length": String(validAsar.byteLength) },
+        });
+      }
+      if (str.endsWith(".exe")) {
+        return new Response(fullSetupBytes, {
+          status: 200,
+          headers: { "Content-Length": String(fullSetupBytes.byteLength) },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    };
+
+    if (process.platform === "win32") {
+      // 1. Tampered staged file must be blocked and never applied.
+      const tamperUpdater = createAppUpdater({
+        currentVersion: "0.2.10",
+        getGatewayOrigin: () => "https://blushapi.com",
+        githubGraceMs: 40,
+        isPackaged: true,
+        resourcesPath: tempResDir,
+        installerDirectory: tempUpdatesDir,
+        electronVersion: "35.2.0",
+        appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+        fetcher: mkFetcher(),
+        applyAsarUpdate: async () => {
+          appliedAsarCount += 1;
+        },
+      });
+      await tamperUpdater.checkForUpdates({ background: true });
+      const staged = await tamperUpdater.downloadUpdate({ background: true });
+      assert.equal(staged.ok, true);
+      const { readdir } = await import("node:fs/promises");
+      const files = (await readdir(tempUpdatesDir)).filter((f) => f.endsWith(".asar"));
+      assert.equal(files.length, 1);
+      await writeFile(join(tempUpdatesDir, files[0]), Buffer.from("tampered-bytes"));
+
+      const blocked = await tamperUpdater.applyStagedUpdate();
+      assert.equal(blocked.ok, false);
+      assert.equal(tamperUpdater.getStatus().phase, "error");
+      assert.equal(appliedAsarCount, 0);
+
+      // 2. Missing staged file transparently re-downloads and applies on click.
+      const missingUpdater = createAppUpdater({
+        currentVersion: "0.2.10",
+        getGatewayOrigin: () => "https://blushapi.com",
+        githubGraceMs: 40,
+        isPackaged: true,
+        resourcesPath: tempResDir,
+        installerDirectory: tempUpdatesDir,
+        electronVersion: "35.2.0",
+        appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+        fetcher: mkFetcher(),
+        applyAsarUpdate: async () => {
+          appliedAsarCount += 1;
+        },
+      });
+      await missingUpdater.checkForUpdates({ background: true });
+      await missingUpdater.downloadUpdate({ background: true });
+      for (const f of (await readdir(tempUpdatesDir)).filter((name) => name.endsWith(".asar"))) {
+        await rm(join(tempUpdatesDir, f), { force: true });
+      }
+      const beforeDl = asarDownloads;
+      const recovered = await missingUpdater.applyStagedUpdate();
+      assert.equal(recovered.ok, true);
+      assert.equal(asarDownloads, beforeDl + 1);
+      assert.equal(appliedAsarCount, 1);
+
+      // 3. Interactive wizard mode bypasses staged ASAR and launches NSIS without /S.
+      const wizardUpdater = createAppUpdater({
+        currentVersion: "0.2.10",
+        getGatewayOrigin: () => "https://blushapi.com",
+        githubGraceMs: 40,
+        isPackaged: true,
+        resourcesPath: tempResDir,
+        installerDirectory: tempUpdatesDir,
+        electronVersion: "35.2.0",
+        appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+        fetcher: mkFetcher(),
+        applyAsarUpdate: async () => {
+          appliedAsarCount += 1;
+        },
+        quitAndInstall: async (_exe, args) => {
+          nsisArgs = args;
+        },
+      });
+      await wizardUpdater.checkForUpdates({ background: true });
+      await wizardUpdater.downloadUpdate({ background: true });
+      const wizardRes = await wizardUpdater.applyStagedUpdate({ interactive: true });
+      assert.equal(wizardRes.ok, true);
+      assert.equal(wizardRes.updateMode, "nsis");
+      assert.deepEqual(nsisArgs, []);
+
+      // 4. Background transport error stays quietly in available phase without red error.
+      const quietUpdater = createAppUpdater({
+        currentVersion: "0.2.10",
+        getGatewayOrigin: () => "https://blushapi.com",
+        githubGraceMs: 40,
+        isPackaged: true,
+        resourcesPath: tempResDir,
+        installerDirectory: tempUpdatesDir,
+        electronVersion: "35.2.0",
+        appExecPath: "C:\\Users\\test\\AppData\\Local\\Programs\\BlushHub\\BlushHub.exe",
+        fetcher: async (url) => {
+          if (String(url).endsWith("/blushhub-update.json")) return mkFetcher()(url);
+          return new Response("upstream down", { status: 503 });
+        },
+      });
+      await quietUpdater.checkForUpdates({ background: true });
+      const quietRes = await quietUpdater.downloadUpdate({ background: true });
+      assert.equal(quietRes.ok, false);
+      assert.equal(quietRes.background, true);
+      assert.equal(quietUpdater.getStatus().phase, "available");
+      assert.equal(quietUpdater.getStatus().error, null);
+    }
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("autoDownloadUpdates setting defaults true, validates booleans, persists, and resets", async () => {
+  const { createSettingsStore, defaultSettings } = await import("../desktop/settings.mjs");
+  const tempRoot = await mkdtemp(join(tmpdir(), "blushhub-autoupdate-setting-"));
+  try {
+    assert.equal(defaultSettings.autoDownloadUpdates, true);
+    const store = createSettingsStore(join(tempRoot, "settings.json"));
+    await store.load();
+    assert.equal(store.getPublic().autoDownloadUpdates, true);
+
+    const bad = await store.update({ autoDownloadUpdates: "yes" });
+    assert.equal(bad.ok, false);
+
+    const off = await store.update({ autoDownloadUpdates: false });
+    assert.equal(off.ok, true);
+    assert.equal(store.getPublic().autoDownloadUpdates, false);
+
+    const reloaded = createSettingsStore(join(tempRoot, "settings.json"));
+    await reloaded.load();
+    assert.equal(reloaded.getPublic().autoDownloadUpdates, false);
+
+    const reset = await reloaded.reset();
+    assert.equal(reset.ok, true);
+    assert.equal(reloaded.getPublic().autoDownloadUpdates, true);
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

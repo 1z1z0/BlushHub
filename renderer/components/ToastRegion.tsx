@@ -1,4 +1,5 @@
 import { X } from "lucide-react";
+import type { ToastAction } from "../types/blushHub";
 import s from "../App.module.css";
 
 export interface ToastItem {
@@ -6,6 +7,7 @@ export interface ToastItem {
   heading?: string;
   message: string;
   tone: "info" | "success" | "error";
+  action?: ToastAction;
 }
 
 export function ToastRegion({
@@ -42,6 +44,21 @@ export function ToastRegion({
           <div className={s.toastBody}>
             {toast.heading && <div className={s.toastHeading}>{toast.heading}</div>}
             <div className={s.toastMessage}>{toast.message}</div>
+            {toast.action && (
+              <div className={s.toastActions}>
+                <button
+                  type="button"
+                  className={s.toastActionBtn}
+                  onClick={() => {
+                    const run = toast.action?.onClick;
+                    onDismiss(toast.id);
+                    run?.();
+                  }}
+                >
+                  {toast.action.label}
+                </button>
+              </div>
+            )}
           </div>
           <button
             type="button"

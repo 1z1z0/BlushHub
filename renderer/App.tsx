@@ -356,6 +356,8 @@ export function App() {
   const [installDrawer, setInstallDrawer] = useState<InstallDrawerState>(INITIAL_INSTALL_DRAWER);
   const [drafts, setDrafts] = useState<ToolSelectionsMap>(INITIAL_DRAFTS);
   const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const [dismissedReadyVersion, setDismissedReadyVersion] = useState<string | null>(null);
+  const notifiedReadyVersionRef = useRef<string | null>(null);
   const authGenRef = useRef(0);
   const lastAccountIdentityRef = useRef("");
 
@@ -378,9 +380,9 @@ export function App() {
   }, []);
 
   const showToast = useCallback(
-    ({ heading, message, tone = "info", duration = 4_500 }: ToastInput) => {
+    ({ heading, message, tone = "info", duration = 4_500, action }: ToastInput) => {
       const id = ++toastIdRef.current;
-      setToasts((prev) => [...prev.slice(-3), { id, heading, message, tone }]);
+      setToasts((prev) => [...prev.slice(-3), { id, heading, message, tone, action }]);
       const schedule = (ms: number) => {
         const timer = window.setTimeout(() => {
           if (toastPausedRef.current) {
@@ -930,9 +932,50 @@ export function App() {
     [refreshToolsOnly, showToast],
   );
 
+  const handleRestartToApplyUpdate = useCallback(async () => {
+    if (updateStatus?.phase === "installing") return;
+    const res = await window.blushHub.restartToApplyUpdate({ interactive: false });
+    if (res?.status) setUpdateStatus(res.status);
+    if (!res?.ok && !res?.canceled) {
+      showToast({
+        heading: "重启更新未完成",
+        message: res?.error || "请稍后重试或点击前往 GitHub 发行页手动下载。",
+        tone: "error",
+      });
+    }
+  }, [showToast, updateStatus?.phase]);
+
+  useEffect(() => {
+    if (updateStatus?.phase !== "ready" || !updateStatus.latestVersion) return;
+    const readyVersion = updateStatus.latestVersion;
+    if (notifiedReadyVersionRef.current === readyVersion) return;
+    notifiedReadyVersionRef.current = readyVersion;
+    setDismissedReadyVersion((prev) => (prev === readyVersion ? prev : null));
+    showToast({
+      heading: `BlushHub v${readyVersion} 已准备就绪`,
+      message:
+        updateStatus.updateMode === "asar"
+          ? "增量更新包已在后台下载并校验完成，点击按钮即可自动重启升级。"
+          : "新版本已在后台下载并校验完成，点击按钮即可自动重启升级。",
+      tone: "success",
+      duration: 14_000,
+      action: {
+        label: "立即重启更新",
+        onClick: () => {
+          void handleRestartToApplyUpdate();
+        },
+      },
+    });
+  }, [handleRestartToApplyUpdate, showToast, updateStatus?.latestVersion, updateStatus?.phase, updateStatus?.updateMode]);
+
   const handleOneClickUpdate = useCallback(
     async (options?: { interactive?: boolean }) => {
       if (updateStatus?.phase === "checking" || updateStatus?.phase === "downloading" || updateStatus?.phase === "installing") {
+        return;
+      }
+
+      if (!options?.interactive && updateStatus?.phase === "ready") {
+        await handleRestartToApplyUpdate();
         return;
       }
 
@@ -990,7 +1033,7 @@ export function App() {
         });
       }
     },
-    [settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase, updateStatus?.source, updateStatus?.updateMode],
+    [handleRestartToApplyUpdate, settingsMeta?.version, showToast, updateStatus?.hasUpdate, updateStatus?.phase, updateStatus?.source, updateStatus?.updateMode],
   );
 
   const handleCancelUpdate = useCallback(async () => {
@@ -1050,7 +1093,7 @@ export function App() {
             <button
               type="button"
               className={s.titleUpdateBtn}
-              data-highlight={updateStatus?.hasUpdate ? "true" : "false"}
+              data-highlight={updateStatus?.hasUpdate || updateStatus?.phase === "ready" ? "true" : "false"}
               disabled={
                 updateStatus?.phase === "checking" ||
                 updateStatus?.phase === "installing"
@@ -1058,11 +1101,15 @@ export function App() {
               title={
                 updateStatus?.phase === "downloading"
                   ? "点击取消当前更新下载"
-                  : "点击自动从 GitHub 检查并拉取最新版本"
+                  : updateStatus?.phase === "ready"
+                    ? "新版本已下载校验完成，点击立即重启更新"
+                    : "点击自动从国内镜像或 GitHub 检查并拉取最新版本"
               }
               onClick={() => {
                 if (updateStatus?.phase === "downloading") {
                   void handleCancelUpdate();
+                } else if (updateStatus?.phase === "ready") {
+                  void handleRestartToApplyUpdate();
                 } else {
                   void handleOneClickUpdate({ interactive: false });
                 }
@@ -1084,6 +1131,11 @@ export function App() {
                 <>
                   <RefreshCw size={12} />
                   <span>正在重启升级…</span>
+                </>
+              ) : updateStatus?.phase === "ready" && updateStatus.latestVersion ? (
+                <>
+                  <RefreshCw size={12} />
+                  <span>重启更新 v{updateStatus.latestVersion}</span>
                 </>
               ) : updateStatus?.hasUpdate && updateStatus.latestVersion ? (
                 <>
@@ -1121,6 +1173,42 @@ export function App() {
             </IconAction>
           </div>
         </header>
+
+        {updateStatus?.phase === "ready" &&
+          updateStatus.latestVersion &&
+          dismissedReadyVersion !== updateStatus.latestVersion && (
+            <div className={s.updateReadyBanner} role="status" aria-live="polite">
+              <div className={s.updateReadyCopy}>
+                <span className={s.statusDot} data-tone="ok" />
+                <span className={s.updateReadyTitle}>
+                  BlushHub v{updateStatus.latestVersion} 已准备就绪
+                  {updateStatus.updateMode === "asar" ? "（增量热更）" : ""}
+                </span>
+                <span className={s.updateReadyDesc}>
+                  已在后台完成下载与 SHA-256 校验，重启后自动生效。
+                </span>
+              </div>
+              <div className={s.updateReadyActions}>
+                <Button
+                  type="button"
+                  size="1"
+                  onClick={() => void handleRestartToApplyUpdate()}
+                >
+                  <RefreshCw size={13} />
+                  立即重启更新
+                </Button>
+                <Button
+                  type="button"
+                  size="1"
+                  variant="ghost"
+                  color="gray"
+                  onClick={() => setDismissedReadyVersion(updateStatus.latestVersion)}
+                >
+                  稍后
+                </Button>
+              </div>
+            </div>
+          )}
 
         {/* Main Workspace Body */}
         <div className={s.workspace} data-maximized={maximized ? "true" : "false"}>
@@ -1258,6 +1346,7 @@ export function App() {
                     settingsMeta={settingsMeta}
                     updateStatus={updateStatus}
                     onOneClickUpdate={(opts) => void handleOneClickUpdate(opts)}
+                    onRestartToApplyUpdate={() => void handleRestartToApplyUpdate()}
                     onCancelUpdate={() => void handleCancelUpdate()}
                     onChangeTheme={(theme) => void handleChangeTheme(theme)}
                     onShowToast={showToast}

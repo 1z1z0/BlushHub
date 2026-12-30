@@ -970,6 +970,17 @@ async function startBlushHub() {
     const res = await settingsStore.update(patch, { activeScope });
     if (!res.ok) return res;
     const requiresReauth = syncOriginIfSignedOut();
+    if (
+      patch &&
+      typeof patch === "object" &&
+      patch.autoDownloadUpdates === true &&
+      !closing &&
+      process.platform === "win32" &&
+      app.isPackaged &&
+      appUpdater.getStatus().phase === "available"
+    ) {
+      void appUpdater.downloadUpdate({ background: true }).catch(() => {});
+    }
     return { ...res, meta: settingsMeta(), ...(requiresReauth ? { requiresReauth: true } : {}) };
   });
   handleTrusted("blushhub:reset-settings", async () => {
@@ -985,8 +996,33 @@ async function startBlushHub() {
   handleTrusted("blushhub:update-install", (payload) =>
     appUpdater.downloadAndInstall({ interactive: Boolean(payload?.interactive) }),
   );
+  handleTrusted("blushhub:update-restart-apply", (payload) =>
+    appUpdater.applyStagedUpdate({ interactive: Boolean(payload?.interactive) }),
+  );
   handleTrusted("blushhub:update-cancel", () => appUpdater.cancelDownload());
   handleTrusted("blushhub:update-open-release", () => appUpdater.openReleasePage());
+
+  const AUTO_UPDATE_INTERVAL_MS = 4 * 60 * 60 * 1000;
+  let autoUpdateStartupTimer = null;
+  let autoUpdateIntervalTimer = null;
+  let autoUpdateInFlight = false;
+
+  async function runAutoUpdateCycle() {
+    if (closing || autoUpdateInFlight) return;
+    autoUpdateInFlight = true;
+    try {
+      const checked = await appUpdater.checkForUpdates({ background: true });
+      if (closing || !checked?.ok || !checked.hasUpdate) return;
+      if (settingsStore.get().autoDownloadUpdates === false) return;
+      if (process.platform !== "win32" || !app.isPackaged) return;
+      if (appUpdater.getStatus().phase !== "available") return;
+      await appUpdater.downloadUpdate({ background: true });
+    } catch {
+      // Background auto-update failures never crash or interrupt the app.
+    } finally {
+      autoUpdateInFlight = false;
+    }
+  }
 
   app.on("second-instance", () => {
     if (closing || window.isDestroyed()) return;
@@ -1009,6 +1045,14 @@ async function startBlushHub() {
       }
       return;
     }
+    if (autoUpdateStartupTimer) {
+      clearTimeout(autoUpdateStartupTimer);
+      autoUpdateStartupTimer = null;
+    }
+    if (autoUpdateIntervalTimer) {
+      clearInterval(autoUpdateIntervalTimer);
+      autoUpdateIntervalTimer = null;
+    }
     paymentWindow.close();
     gptTopup.close();
     webLoginWindow.close();
@@ -1024,9 +1068,15 @@ async function startBlushHub() {
 
   if (process.env.BLUSHHUB_SMOKE_TEST !== "1") {
     void auth.restore();
-    setTimeout(() => {
-      if (!closing) void appUpdater.checkForUpdates().catch(() => {});
+    autoUpdateStartupTimer = setTimeout(() => {
+      autoUpdateStartupTimer = null;
+      if (!closing) void runAutoUpdateCycle();
     }, 3_500);
+    autoUpdateStartupTimer.unref?.();
+    autoUpdateIntervalTimer = setInterval(() => {
+      if (!closing) void runAutoUpdateCycle();
+    }, AUTO_UPDATE_INTERVAL_MS);
+    autoUpdateIntervalTimer.unref?.();
   }
 }
 

@@ -114,6 +114,44 @@
   font-weight: 550;
 }
 
+.updateReadyBanner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 16px;
+  background: var(--selected);
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--accent);
+  font: var(--activity-font);
+  color: var(--ink);
+  flex-shrink: 0;
+}
+
+.updateReadyCopy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.updateReadyTitle {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.updateReadyDesc {
+  color: var(--secondary);
+}
+
+.updateReadyActions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
 .winCloseBtn:hover {
   color: var(--danger) !important;
   background: var(--red-a3) !important;
@@ -815,6 +853,32 @@
 .toastMessage {
   color: var(--secondary);
   overflow-wrap: anywhere;
+}
+
+.toastActions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.toastActionBtn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 99px;
+  border: 1px solid var(--accent);
+  background: var(--selected);
+  color: var(--ink);
+  font: var(--activity-font);
+  font-weight: 550;
+  cursor: pointer;
+}
+
+.toastActionBtn:hover {
+  background: var(--hover);
 }
 
 .toastClose {

@@ -112,6 +112,7 @@ export interface ToolSelectionsMap {
 
 export interface PublicSettings {
   autoRestartClients: boolean;
+  autoDownloadUpdates: boolean;
   theme: ThemePreference;
   npmRegistry: string;
   authBaseUrlOverride: string;
@@ -660,6 +661,7 @@ export type UpdatePhase =
   | "available"
   | "up-to-date"
   | "downloading"
+  | "ready"
   | "installing"
   | "error";
 
@@ -787,6 +789,16 @@ export interface BlushHubBridge {
   getUpdateStatus: () => Promise<AppUpdateStatus>;
   checkForUpdates: () => Promise<{ ok: boolean; hasUpdate?: boolean; error?: string; status?: AppUpdateStatus }>;
   downloadAndInstallUpdate: (payload?: { interactive?: boolean }) => Promise<{
+    ok: boolean;
+    installing?: boolean;
+    updateMode?: "asar" | "nsis" | "portable" | null;
+    upToDate?: boolean;
+    openedBrowser?: boolean;
+    canceled?: boolean;
+    error?: string;
+    status?: AppUpdateStatus;
+  }>;
+  restartToApplyUpdate: (payload?: { interactive?: boolean }) => Promise<{
     ok: boolean;
     installing?: boolean;
     updateMode?: "asar" | "nsis" | "portable" | null;
@@ -948,9 +960,15 @@ export function formatDateTime(iso: string | null | undefined): string {
   });
 }
 
+export interface ToastAction {
+  label: string;
+  onClick: () => void;
+}
+
 export interface ToastInput {
   heading?: string;
   message: string;
   tone?: "info" | "success" | "error";
   duration?: number;
+  action?: ToastAction;
 }

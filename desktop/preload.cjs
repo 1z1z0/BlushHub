@@ -86,6 +86,7 @@ contextBridge.exposeInMainWorld("blushHub", {
   getUpdateStatus: () => ipcRenderer.invoke("blushhub:update-status"),
   checkForUpdates: () => ipcRenderer.invoke("blushhub:update-check"),
   downloadAndInstallUpdate: (payload) => ipcRenderer.invoke("blushhub:update-install", payload),
+  restartToApplyUpdate: (payload) => ipcRenderer.invoke("blushhub:update-restart-apply", payload),
   cancelUpdateDownload: () => ipcRenderer.invoke("blushhub:update-cancel"),
   openUpdateReleasePage: () => ipcRenderer.invoke("blushhub:update-open-release"),
   onUpdateStatus: (handler) => subscribe("blushhub:update-status", handler),

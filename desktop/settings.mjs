@@ -27,6 +27,7 @@ export const defaultSettings = Object.freeze({
   customApiKeyScope: null,
   claudeUseAntigravityRoute: false,
   autoRestartClients: true,
+  autoDownloadUpdates: true,
   toolSelections: Object.freeze({
     codex: Object.freeze({
       groupId: null,
@@ -83,6 +84,7 @@ function cloneDefaults() {
     customApiKeyScope: null,
     claudeUseAntigravityRoute: false,
     autoRestartClients: defaultSettings.autoRestartClients,
+    autoDownloadUpdates: defaultSettings.autoDownloadUpdates,
     toolSelections: {
       codex: { ...defaultSettings.toolSelections.codex, catalogModels: [] },
       "claude-code": { ...defaultSettings.toolSelections["claude-code"] },
@@ -177,6 +179,12 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
       return { ok: false, error: "自动重启设置必须为布尔值。" };
     }
     next.autoRestartClients = patch.autoRestartClients;
+  }
+  if (Object.hasOwn(patch, "autoDownloadUpdates")) {
+    if (typeof patch.autoDownloadUpdates !== "boolean") {
+      return { ok: false, error: "自动更新设置必须为布尔值。" };
+    }
+    next.autoDownloadUpdates = patch.autoDownloadUpdates;
   }
 
   if (Object.hasOwn(patch, "claudeUseAntigravityRoute")) {
