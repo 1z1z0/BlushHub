@@ -8,7 +8,7 @@ import { createSettingsStore } from "../desktop/settings.mjs";
 import { classifyClientProcesses, createClientProcessManager } from "../desktop/client-process.mjs";
 
 function proc(ProcessId, ExecutablePath, CommandLine = "", ParentProcessId = 0) {
-  return { ProcessId, ExecutablePath, CommandLine, ParentProcessId, Name: ExecutablePath.split("/").at(-1) };
+  return { Created: String(ProcessId), ProcessId, ExecutablePath, CommandLine, ParentProcessId, Name: ExecutablePath.split("/").at(-1) };
 }
 
 test("autoRestartClients defaults on, rejects non-booleans, persists and resets", async t => {
@@ -27,10 +27,12 @@ test("autoRestartClients defaults on, rejects non-booleans, persists and resets"
 
 const root = "C:/Program Files/WindowsApps/OpenAI.Codex_123/app";
 const desktop = proc(10, root + "/Codex.exe");
-const server = proc(11, root + "/resources/codex.exe", '"codex.exe" app-server --listen stdio://');
+const server = proc(11, root + "/resources/codex.exe", '"codex.exe" app-server --listen stdio://', 10);
 const claude = proc(20, "C:/Users/me/AnthropicClaude/app-1/claude.exe");
 const agy = proc(30, "D:/Programs/Antigravity/Antigravity.exe");
+const orca = proc(60, "C:/Users/13336/AppData/Local/Programs/OpenAI/Codex/bin/codex.exe", "codex.exe app-server", 999);
 const external = [
+  orca,
   proc(50, "C:/Users/me/.npm-global/codex.exe", "codex app-server", 99),
   proc(51, "C:/Program Files/Orca/Codex.exe", "codex app-server", 99),
   proc(52, "C:/Cursor/codex.exe", "codex", 10),
@@ -54,10 +56,10 @@ test("Codex distinguishes desktop, its children and orphaned servers from IDE an
   ];
   const status = classify("codex", rows, { installInfo: { executablePath: "D:\\Apps\\Codex\\Codex.exe" } });
   assert.deepEqual(status.desktopPids, [10, 12]);
-  assert.deepEqual(status.appServerPids, [11, 13, 14]);
+  assert.deepEqual(status.appServerPids, [11, 13]);
   assert.equal(classify("codex", external).running, false);
   assert.equal(classify("codex", [server]).desktopRunning, false);
-  assert.equal(classify("codex", [server]).appServerRunning, true);
+  assert.equal(classify("codex", [server]).appServerRunning, false);
 });
 
 test("desktop paths, self exclusion and unsupported Claude Code", () => {
@@ -80,20 +82,28 @@ function fixture(initial, options = {}) {
   const events = [];
   const manager = createClientProcessManager({
     platform: "win32", selfPid: 100,
+    waitMs: async () => {},
+    detectTools: async () => ({ tools: { codex: { aumid: "Codex!App" }, claude: { aumid: "Claude!App" },
+      antigravity: { executablePath: process.execPath } } }),
     async runPs(script, env) {
       if (script.includes("Get-CimInstance")) return rows;
       assert.match(script, /CloseMainWindow/);
       assert.match(script, /Stop-Process/);
       const ids = JSON.parse(env.BH_FORCE_PIDS);
       events.push(["stop", JSON.parse(env.BH_DESKTOP_PIDS), ids]);
+      if (options.visible && env.BH_FORCE_VISIBLE !== "1") return { stillOpenPids: [ids[0]], exitedPids: [] };
       const stuck = options.stuck === true || ids.includes(options.stuck);
       if (!stuck) rows = rows.filter(row => !ids.includes(row.ProcessId));
-      return stuck ? ids : [];
+      return { stillOpenPids: [], exitedPids: stuck ? [] : ids };
     },
-    async launchTool(id) { events.push(["launch", id]); return { ok: true }; },
+    async launchTool(id) {
+      events.push(["launch", id]);
+      rows = [...rows, { codex: desktop, "claude-desktop": claude, antigravity: agy }[id]];
+      return { ok: true };
+    },
     ...options,
   });
-  return { manager, events };
+  return { manager, events, setRows: next => { rows = next; } };
 }
 
 test("stop limits both graceful and force phases to classified PIDs and verifies exit", async () => {
@@ -107,13 +117,41 @@ test("stop limits both graceful and force phases to classified PIDs and verifies
   assert.equal((await fixture([agy], { stuck: true }).manager.stopClient("antigravity")).ok, false);
 });
 
-test("restart skips idle clients on request, allows manual launch and cleans lingering servers", async () => {
-  const { manager, events } = fixture([server, ...external]);
-  const result = await manager.restartClient("codex", { onlyIfRunning: true });
-  assert.equal(result.restarted, true);
+test("Orca with shared bin path never triggers a stop or launch", async () => {
+  for (const rows of [[orca], [desktop, orca]]) {
+    const { manager, events } = fixture(rows);
+    assert.equal((await manager.inspectAll()).codex.appServerCount, 0);
+    const result = await manager.restartClient("codex", { onlyIfRunning: true });
+    assert.equal(result.restarted, rows.includes(desktop));
+    assert.deepEqual(events, rows.includes(desktop) ? [["stop", [10], [10]], ["launch", "codex"]] : []);
+  }
+});
+
+test("known orphans are cleaned without opening the desktop, PID reuse cancels ownership", async () => {
+  for (const mode of ["auto", "manual", "reuse"]) {
+    const { manager, events, setRows } = fixture([desktop, server, orca]);
+    assert.equal((await manager.inspectAll()).codex.appServerCount, 1);
+    setRows([server, orca]);
+    assert.equal((await manager.inspectClient("codex")).appServerRunning, true);
+    if (mode !== "reuse") {
+      const result = mode === "auto"
+        ? (await manager.runWithAutoRestart("codex", () => ({ ok: true }))).restartResult
+        : await manager.restartClient("codex", { onlyIfRunning: true });
+      assert.equal(result.wasDesktopRunning, false);
+      assert.equal(result.wasAppServerRunning, true);
+      assert.equal(result.restarted, false);
+      assert.deepEqual(events, [["stop", [], [11]]]);
+    }
+    setRows([{ ...server, Created: "999" }]);
+    assert.equal((await manager.inspectClient("codex")).running, false);
+  }
+});
+
+test("manual launch is allowed but automatic restart skips idle clients", async () => {
+  const { manager, events } = fixture([]);
   assert.equal((await manager.restartClient("codex", { onlyIfRunning: true })).skippedReason, "not_running");
   assert.equal((await manager.restartClient("codex")).ok, true);
-  assert.deepEqual(events, [["stop", [], [11]], ["launch", "codex"], ["launch", "codex"]]);
+  assert.deepEqual(events, [["launch", "codex"]]);
 });
 
 test("unsupported targets never invoke PowerShell or launch", async () => {
@@ -196,7 +234,7 @@ test("IPC exposes trusted restart and serializes all Codex repairs with config c
   assert.match(section, /if \(!cred.ok\)[^]*?withConfigRestart\(clientId,[^]*?auth.getSessionGeneration\(\)[^]*?configManager.importConfig/);
 });
 
-test("Windows graceful close only forces survivors and ignores recycled PIDs", { skip: process.platform !== "win32" }, async () => {
+async function simulateWindows(mode, forceVisibleWindows = false) {
   const rows = [desktop, server, { ...desktop, ProcessId: 12 }].map(p => ({ ...p, Created: "20260101000000000000" }));
   let queried = false;
   let actions;
@@ -218,9 +256,11 @@ test("Windows graceful close only forces survivors and ignores recycled PIDs", {
           $created = [datetime]'2026-01-01T00:00:00Z'
           if ($Id -eq 12) { $created = $created.AddSeconds(1) }
           $item = [pscustomobject]@{ Id=$Id; Handle=1; StartTime=$created; HasExited=$false; MainWindowHandle=1 }
+          $item | Add-Member ScriptMethod Refresh {}
           $item | Add-Member ScriptMethod CloseMainWindow {
             [Console]::WriteLine("close " + $this.Id)
-            $this.HasExited = $true
+            if ($env:TEST_MODE -eq 'exit') { $this.HasExited = $true }
+            if ($env:TEST_MODE -eq 'tray') { $this.MainWindowHandle = 0 }
           }
           $item | Add-Member ScriptMethod WaitForExit { $this.HasExited }
           $item
@@ -231,12 +271,78 @@ test("Windows graceful close only forces survivors and ignores recycled PIDs", {
         }
       ` + mocked;
       const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
-        Buffer.from(source, "utf16le").toString("base64")], { windowsHide: true, env: { ...process.env, ...env }, encoding: "utf8" });
+        Buffer.from(source, "utf16le").toString("base64")], { windowsHide: true, env: { ...process.env, ...env, TEST_MODE: mode }, encoding: "utf8" });
       actions = output.trim().split(/\r?\n/);
       return JSON.parse(actions.pop());
     },
   });
-  const result = await manager.stopClient("codex", { timeoutMs: 0 });
-  assert.deepEqual(actions, ["close 10", "force 11"]);
-  assert.equal(result.ok, true);
+  const result = await manager.stopClient("codex", { timeoutMs: 0, forceVisibleWindows });
+  return { result, actions };
+}
+
+test("Windows protects unsaved windows, cleans tray and ignores recycled PIDs",
+  { skip: process.platform !== "win32" }, async () => {
+    assert.deepEqual((await simulateWindows("exit")).actions, ["close 10", "force 11"]);
+    assert.deepEqual((await simulateWindows("tray")).actions, ["close 10", "force 10", "force 11"]);
+    const { result, actions } = await simulateWindows("save");
+    assert.deepEqual(actions, ["close 10"]);
+    assert.equal(result.ok, false);
+    assert.equal(result.code, "WINDOW_OPEN");
+    assert.equal(result.requiresForceConfirm, true);
+    assert.deepEqual(result.stillOpenPids, [10]);
+    assert.deepEqual((await simulateWindows("save", true)).actions, ["close 10", "force 10", "force 11"]);
+  });
+
+test("batch confirmation runs once and cancellation skips the write", async () => {
+  for (const consent of [false, true]) {
+    let prompts = 0;
+    const { manager, events } = fixture([desktop, claude], {
+      visible: true, confirmForce: async ids => { prompts++; assert.deepEqual(ids, ["codex", "claude-desktop"]); return consent; },
+    });
+    const result = await manager.runWithAutoRestart("all", () => { events.push("write"); return { ok: true }; });
+    assert.equal(prompts, 1);
+    assert.equal(result.ok, consent);
+    assert.equal(Boolean(result.canceled), !consent);
+    assert.equal(events.includes("write"), consent);
+    assert.equal(events.filter(e => e[0] === "stop").length, consent ? 4 : 2);
+  }
+});
+
+test("missing launch entry prevents any shutdown in a batch", async () => {
+  const { manager, events } = fixture([desktop, claude], {
+    detectTools: async () => ({ codex: { executablePath: "C:/missing/codex.exe" }, claude: { aumid: "Claude!App" } }),
+  });
+  const result = await manager.runWithAutoRestart("all", () => events.push("write"));
+  assert.equal(result.ok, false);
+  assert.deepEqual(events, []);
+  assert.equal(result.restartResult.failedClients[0].clientId, "codex");
+});
+
+test("stop verification retries dying processes and errors, launch waits for the desktop", async () => {
+  const polls = [[desktop], null, [desktop], [], [], [desktop]];
+  const { manager } = fixture([], { async runPs(script, env) {
+    if (env) return { stillOpenPids: [], exitedPids: [10] };
+    const rows = polls.shift();
+    if (!rows) throw new Error("transient");
+    return rows;
+  }, launchTool: async () => ({ ok: true }) });
+  const result = await manager.restartClient("codex");
+  assert.equal(result.restarted, true);
+  assert.equal(polls.length, 0);
+});
+
+test("desktop exit is recovered despite verification failure or a lingering worker", async () => {
+  for (const remaining of [null, [server]]) {
+    let first = true;
+    const { manager, events } = fixture([], { async runPs(script, env) {
+      if (env) return { stillOpenPids: [], exitedPids: [10] };
+      if (first) { first = false; return [desktop, server]; }
+      if (!remaining) throw new Error("transient");
+      return remaining;
+    } });
+    const result = await manager.runWithAutoRestart("all", () => events.push("unexpected"));
+    assert.equal(result.ok, false);
+    assert.equal(result.restartResult.failedClients[0].clientId, "codex");
+    assert.deepEqual(events, [["launch", "codex"]]);
+  }
 });
