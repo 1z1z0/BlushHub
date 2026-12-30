@@ -1,10 +1,28 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createSettingsStore } from "../desktop/settings.mjs";
 import { classifyClientProcesses, createClientProcessManager } from "../desktop/client-process.mjs";
 
 function proc(ProcessId, ExecutablePath, CommandLine = "", ParentProcessId = 0) {
   return { ProcessId, ExecutablePath, CommandLine, ParentProcessId, Name: ExecutablePath.split("/").at(-1) };
 }
+
+test("autoRestartClients defaults on, rejects non-booleans, persists and resets", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "bh-settings-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, "settings.json");
+  const store = createSettingsStore(path);
+  assert.equal((await store.load()).autoRestartClients, true);
+  assert.equal((await store.update({ autoRestartClients: "false" })).ok, false);
+  assert.equal((await store.update({ autoRestartClients: false })).settings.autoRestartClients, false);
+  const copy = createSettingsStore(path);
+  await copy.load();
+  assert.equal(copy.getPublic().autoRestartClients, false);
+  assert.equal((await copy.reset()).settings.autoRestartClients, true);
+});
 
 const root = "C:/Program Files/WindowsApps/OpenAI.Codex_123/app";
 const desktop = proc(10, root + "/Codex.exe");

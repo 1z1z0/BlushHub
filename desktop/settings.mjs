@@ -26,6 +26,7 @@ export const defaultSettings = Object.freeze({
   customApiKey: "",
   customApiKeyScope: null,
   claudeUseAntigravityRoute: false,
+  autoRestartClients: true,
   toolSelections: Object.freeze({
     codex: Object.freeze({
       groupId: null,
@@ -81,6 +82,7 @@ function cloneDefaults() {
     customApiKey: "",
     customApiKeyScope: null,
     claudeUseAntigravityRoute: false,
+    autoRestartClients: defaultSettings.autoRestartClients,
     toolSelections: {
       codex: { ...defaultSettings.toolSelections.codex, catalogModels: [] },
       "claude-code": { ...defaultSettings.toolSelections["claude-code"] },
@@ -170,6 +172,13 @@ export function validateSettingsPatch(patch, current = cloneDefaults()) {
     if (!VALID_REGISTRIES.has(patch.npmRegistry)) return { ok: false, error: "NPM 镜像源无效。" };
     next.npmRegistry = patch.npmRegistry;
   }
+  if (Object.hasOwn(patch, "autoRestartClients")) {
+    if (typeof patch.autoRestartClients !== "boolean") {
+      return { ok: false, error: "自动重启设置必须为布尔值。" };
+    }
+    next.autoRestartClients = patch.autoRestartClients;
+  }
+
   if (Object.hasOwn(patch, "claudeUseAntigravityRoute")) {
     if (typeof patch.claudeUseAntigravityRoute !== "boolean") {
       return { ok: false, error: "路由开关参数无效。" };
