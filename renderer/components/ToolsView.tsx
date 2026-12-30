@@ -28,6 +28,7 @@ import {
   isClaudeSafeModelId,
   modelMatchesClient,
   restartFeedback,
+  operationError,
   type AntigravityWireProtocol,
   type CatalogData,
   type CatalogGroup,
@@ -55,8 +56,9 @@ const BRAND_ICONS: Record<"openai" | "anthropic" | "google", string> = {
 
 const EMPTY_SENTINEL = "__none__";
 
-function CodexI18nPanel({ busy, setBusy, active, onChanged }: {
+function CodexI18nPanel({ busy, setBusy, active, installed, onChanged }: {
   busy: boolean;
+  installed: boolean;
   setBusy: (value: boolean) => void;
   active?: boolean;
   onChanged: () => Promise<void>;
@@ -65,30 +67,51 @@ function CodexI18nPanel({ busy, setBusy, active, onChanged }: {
   const [message, setMessage] = useState("");
   const [confirm, setConfirm] = useState(false);
   const { network, cache, backup, running, locked, storage } = report ?? {};
+  const checked = useRef(false);
+  useEffect(() => {
+    if (!installed) checked.current = false;
+    if (!installed || busy || checked.current) return;
+    checked.current = true;
+    void run("check");
+  }, [installed, busy]);
 
-  async function run(action: "check" | "fix" | "restore" | "move") {
+  async function run(action: "check" | "fix" | "restore" | "move" | "initialize") {
     setConfirm(false);
     setBusy(true);
     setMessage("");
     try {
-      if (action !== "check") {
+      let moved = false;
+      if (action === "initialize") {
+        const launch = await window.blushHub.launchTool("codex");
+        if (!launch.ok) {
+          setMessage(launch.error || "无法打开 Codex。");
+          return;
+        }
+        void onChanged().catch(() => {});
+      } else if (action !== "check") {
         const result = action === "fix"
           ? await window.blushHub.applyCodexI18nFix()
           : action === "move"
             ? await window.blushHub.moveCodexToSystemDrive()
             : await window.blushHub.restoreCodexI18nBackup();
+        if (result.canceled) return;
+        moved = action === "move" && result.ok;
         const sysDrive = result.storage?.systemDrive || storage?.systemDrive || "C:";
         const detail = !result.ok ? result.error || "操作未完成，请重试。" : (action === "restore" ? "已还原本地存储。" :
           action === "move"
             ? (result.unchanged
               ? `Codex 已位于系统盘（${sysDrive}），无需迁移。`
-              : `已将 Codex 迁移至系统盘（${sysDrive}）。请在 Codex 中确认登录后重新检测并修复中文。`)
+              : `已将 Codex 迁移至系统盘（${sysDrive}）。`)
             : (result.unchanged ? "缓存已启用。" : "已备份并写入缓存。") +
               "必要时请在 Settings → General → Language 中选择简体中文。");
-        setMessage(detail + restartFeedback(result.restartResult, "codex", result.ok));
+        setMessage(result.ok ? detail + restartFeedback(result.restartResult) : operationError(detail, result.restartResult));
         void onChanged().catch(() => {});
       }
-      setReport(await window.blushHub.diagnoseCodexI18n());
+      const next = await window.blushHub.diagnoseCodexI18n();
+      setReport(next);
+      if ((moved || action === "initialize") && next.readable && !next.storage?.crossDrive) {
+        setMessage(previous => previous + "本地数据已就绪，可以直接点击「一键修复中文」。");
+      }
     } catch {
       setMessage("无法完成操作，请重新检测或重启 BlushHub。");
     } finally {
@@ -135,7 +158,9 @@ function CodexI18nPanel({ busy, setBusy, active, onChanged }: {
           </span>
         )}
         {message && <span className={s.hintNote}>{message}</span>}
-        {report?.error && report.error !== message && <span className={s.hintNote}>{report.error}</span>}
+        {report?.code === "NOT_FOUND" && installed
+          ? <span className={s.hintNote}>首次使用需要打开 Codex 完成登录，返回后即可检测本地数据。</span>
+          : report?.error && report.error !== message && <span className={s.hintNote}>{report.error}</span>}
         {confirm && <span className={s.hintNote}>将覆盖此备份之后的全部本地存储更改，确认还原？</span>}
       </div>
       <div className={s.rowControls}>
@@ -146,6 +171,11 @@ function CodexI18nPanel({ busy, setBusy, active, onChanged }: {
           <Button variant="soft" color="gray" disabled={busy} onClick={() => void run("check")}>
             {busy ? <Spinner size="1" /> : <RefreshCw size={14} />}检测
           </Button>
+          {installed && report?.code === "NOT_FOUND" && (
+            <Button disabled={busy} onClick={() => void run("initialize")}>
+              <Play size={14} />打开 Codex 初始化
+            </Button>
+          )}
           {storage?.crossDrive && storage.canMovePackage && (
             <Button disabled={busy} onClick={() => void run("move")}>
               迁移到 {storage.systemDrive || "C:"} 盘
@@ -285,10 +315,12 @@ export function ToolsView({
     }
     const timer = window.setInterval(refreshProcesses, 5000);
     document.addEventListener("visibilitychange", refreshProcesses);
+    window.addEventListener("focus", refreshProcesses);
     return () => {
       disposed = true;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", refreshProcesses);
+      window.removeEventListener("focus", refreshProcesses);
     };
   }, [inspection]);
   const logPreRef = useRef<HTMLPreElement>(null);
@@ -638,7 +670,7 @@ export function ToolsView({
                   onClick={() => void onRestartTool(clientId, Boolean(status?.running))}
                 >
                   {launching ? <Spinner size="1" /> : status?.running ? <RefreshCw size={14} /> : <Play size={14} />}
-                  {launching ? (busyClients[clientId] === "restarting" ? "重启中…" : "打开中…") : status?.running ? "重启" : "打开"}
+                  {launching ? (busyClients[clientId] === "restarting" ? "处理中…" : "打开中…") : lingering ? "清理后台" : status?.running ? "重启" : "打开"}
                 </Button>
                 <Button
                   type="button"
@@ -652,7 +684,15 @@ export function ToolsView({
               </div>
             </div>
 
-            {clientId === "codex" && <CodexI18nPanel busy={busy} setBusy={setCodexBusy} active={status?.running} onChanged={onToolsChanged} />}
+            {clientId === "codex" && (
+              <CodexI18nPanel
+                busy={busy || isInstallingThis}
+                setBusy={setCodexBusy}
+                installed={Boolean(toolData?.installed && inspection?.runtime?.platform === "win32")}
+                active={status?.desktopRunning}
+                onChanged={onToolsChanged}
+              />
+            )}
 
             {/* Inline Download & Install Progress */}
             {showDrawerHere && (

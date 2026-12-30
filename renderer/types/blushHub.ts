@@ -229,6 +229,10 @@ export interface ClientRestartResult extends BasicActionResult {
   supported: boolean;
   attempted: boolean;
   wasRunning: boolean;
+  wasDesktopRunning: boolean;
+  wasAppServerRunning: boolean;
+  failedClients?: { clientId: ClientId; error: string }[];
+  clientResults?: { clientId: ClientId; ok: boolean; desktopExited: boolean; restarted: boolean; error?: string }[];
   restarted: boolean;
   stoppedAppServerCount: number;
   skippedReason?: "disabled" | "unsupported" | "not_running";
@@ -242,12 +246,22 @@ export function restartFeedback(result?: ClientRestartResult, target: ClientId |
   const cli = "请新开终端使用 Claude Code。";
   if (target === "claude-code") return success ? cli : "";
   let hint = "";
-  if (result?.ok === false) hint = "自动重启未完成，请检查客户端并手动重启。";
+  if (result?.failedClients?.length) {
+    const names = { codex: "Codex", "claude-desktop": "Claude 桌面端", antigravity: "Antigravity", "claude-code": "Claude Code" };
+    hint = result.failedClients.map(({ clientId, error }) => names[clientId] + "：" + error).join(" ");
+  } else if (result?.ok === false) hint = result.error || "未能自动重启桌面客户端。";
   else if (result?.restarted) hint = "已自动重启此前运行的桌面客户端。";
   else if (success) hint = result?.skippedReason === "not_running"
     ? "桌面客户端当前未运行，点击「打开」即可使用。"
     : "请手动重启正在运行的桌面客户端。";
   return hint + (success && target === "all" ? cli : "");
+}
+
+export function operationError(message: string, restart?: ClientRestartResult, target: ClientId | "all" = "codex") {
+  const detail = restartFeedback(restart, target, false);
+  if (!detail || detail === message) return message;
+  if (restart?.failedClients?.some(client => client.error === message)) return detail;
+  return message + " " + detail;
 }
 
 export interface DetectedToolInfo {
@@ -279,6 +293,7 @@ export interface CodexStorageDiagnostics {
 }
 
 export interface CodexI18nResult {
+  canceled?: boolean;
   restartResult?: ClientRestartResult;
   ok: boolean;
   code?: string;
@@ -317,6 +332,7 @@ export interface InstallProgressEvent {
 }
 
 export interface InstallToolResult {
+  restartResult?: ClientRestartResult;
   ok: boolean;
   canceled?: boolean;
   error?: string;
@@ -358,6 +374,7 @@ export interface ImportToolConfigPayload {
 }
 
 export interface ImportToolConfigResult {
+  canceled?: boolean;
   restartResult?: ClientRestartResult;
   ok: boolean;
   error?: string;
@@ -666,6 +683,7 @@ export interface AppUpdateStatus {
 }
 
 export interface BasicActionResult {
+  canceled?: boolean;
   ok: boolean;
   error?: string;
   message?: string;
@@ -713,7 +731,7 @@ export interface BlushHubBridge {
   getClaudeDesktopProxyStatus: () => Promise<ClaudeDesktopProxyStatus>;
   toggleClaudeDesktopProxy: (
     action: "start" | "stop",
-  ) => Promise<{ ok: boolean; error?: string; status?: ClaudeDesktopProxyStatus; restartResult?: ClientRestartResult }>;
+  ) => Promise<{ ok: boolean; canceled?: boolean; error?: string; status?: ClaudeDesktopProxyStatus; restartResult?: ClientRestartResult }>;
   onClaudeDesktopProxyChange: (handler: (status: ClaudeDesktopProxyStatus) => void) => () => void;
 
   openChatGptSessionPage: () => Promise<BasicActionResult>;

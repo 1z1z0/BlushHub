@@ -32,9 +32,11 @@ import {
   formatBalance,
   modelMatchesClient,
   restartFeedback,
+  operationError,
   type ActiveView,
   type AppUpdateStatus,
   type AuthStatus,
+  type ClientRestartResult,
   type BasicActionResult,
   type CatalogData,
   type ClaudeDesktopProxyStatus,
@@ -49,6 +51,10 @@ import {
   type ToolsInspectionResult,
 } from "./types/blushHub";
 import s from "./App.module.css";
+
+function deploymentFeedback(result?: ClientRestartResult) {
+  return result?.attempted || result?.ok === false ? restartFeedback(result) : "";
+}
 
 const INITIAL_DRAFTS: ToolSelectionsMap = {
   codex: {
@@ -686,6 +692,10 @@ export function App() {
       try {
         const res = await window.blushHub.installTool(target);
         finishedOk = Boolean(res?.ok);
+        if (res?.canceled) {
+          setInstallDrawer(prev => ({ ...prev, visible: false }));
+          return;
+        }
         if (res?.inspection?.ok) {
           setInspection(res.inspection);
           if (res.inspection.claudeDesktopProxy) setClaudeDesktopProxy(res.inspection.claudeDesktopProxy);
@@ -699,19 +709,19 @@ export function App() {
                 : res.openedBrowser
                   ? "已打开官方下载页"
                   : `${title} 安装完成`,
-            message: res.openedStore
+            message: (res.openedStore
               ? "在弹出的 Microsoft Store 窗口点击「获取 / 安装」即可一键完成桌面端部署。"
               : res.openedAppInstaller
                 ? "在弹出的 Windows 安装窗口点击「安装」即可完成离线部署。"
                 : res.openedBrowser
                   ? "完成安装包引导后点击「刷新检测与模型目录」即可。"
-                  : "桌面客户端安装完成并已自动创建桌面快捷方式，现在可直接一键导入配置并启动客户端。",
-            tone: "success",
+                  : "桌面客户端安装完成并已自动创建桌面快捷方式。") + deploymentFeedback(res.restartResult),
+            tone: res.restartResult?.ok === false ? "info" : "success",
           });
         } else {
           showToast({
             heading: `${title} 下载或安装未完成`,
-            message: res?.error || "请查看进度面板说明后重试。",
+            message: operationError(res?.error || "请查看进度面板说明后重试。", res?.restartResult),
             tone: "error",
           });
         }
@@ -745,15 +755,15 @@ export function App() {
         if (res?.ok) {
           showToast({
             heading: res.openedAppInstaller ? "已打开 Windows 应用安装器" : `${title} 安装完成`,
-            message: res.openedAppInstaller
+            message: (res.openedAppInstaller
               ? "在弹出的安装窗口点击「安装」即可完成离线部署。"
-              : "离线安装包已部署完成并已自动创建桌面快捷方式，现在可直接一键导入配置。",
-            tone: "success",
+              : "离线安装包已部署完成并已自动创建桌面快捷方式。") + deploymentFeedback(res.restartResult),
+            tone: res.restartResult?.ok === false ? "info" : "success",
           });
         } else {
           showToast({
             heading: "离线安装包部署未完成",
-            message: res?.error || "请检查安装包文件是否完整。",
+            message: operationError(res?.error || "请检查安装包文件是否完整。", res?.restartResult),
             tone: "error",
           });
         }
@@ -783,16 +793,20 @@ export function App() {
       const action = restart ? "重启" : "打开";
       setBusyClients(prev => ({ ...prev, [clientId]: restart ? "restarting" : "opening" }));
       try {
-        const result: BasicActionResult & { inspection?: ToolsInspectionResult } = restart && clientId !== "claude-code"
+        const result: BasicActionResult & Partial<ClientRestartResult> & { inspection?: ToolsInspectionResult } = restart && clientId !== "claude-code"
           ? await window.blushHub.restartTool(clientId)
           : await window.blushHub.launchTool(clientId);
         if (authGenRef.current !== gen) return;
         if (result.inspection?.ok) setInspection(result.inspection);
+        if (result.canceled) return;
         if (!result.ok) {
           showToast({ heading: action + "客户端失败", message: result.error || "请重试。", tone: "error" });
           return;
         }
-        showToast({ message: `已${action}桌面客户端。`, tone: "success" });
+        const message = restart && !result.wasDesktopRunning
+          ? result.stoppedAppServerCount ? "已清理 Codex 桌面端残留的 app-server。" : "桌面客户端已退出。"
+          : `已${action}桌面客户端。`;
+        showToast({ message, tone: "success" });
         if (!result.inspection?.ok) void refreshToolsOnly().catch(() => {});
       } catch {
         showToast({ message: `${action}客户端失败，请重试。`, tone: "error" });
@@ -814,11 +828,11 @@ export function App() {
       setBusyClients((prev) => ({ ...prev, [clientId]: "importing" }));
       try {
         const res = await window.blushHub.importToolConfig(payload);
-        if (authGenRef.current !== gen) return;
+        if (authGenRef.current !== gen || res?.canceled) return;
         if (!res?.ok) {
           showToast({
             heading: "配置导入未完成",
-            message: (res?.error || "请检查网络或分组权限。") + restartFeedback(res?.restartResult, clientId, false),
+            message: operationError(res?.error || "请检查网络或分组权限。", res?.restartResult, clientId),
             tone: "error",
           });
           return;
@@ -868,7 +882,7 @@ export function App() {
         if (!res?.ok) {
           showToast({
             heading: official ? "切回官方配置失败" : "还原失败",
-            message: (res?.error || "无法恢复配置。") + restartFeedback(res?.restartResult, target, false),
+            message: operationError(res?.error || "无法恢复配置。", res?.restartResult, target),
             tone: "error",
           });
           return;
@@ -897,10 +911,11 @@ export function App() {
     async (action: "start" | "stop") => {
       const res = await window.blushHub.toggleClaudeDesktopProxy(action);
       if (res?.status) setClaudeDesktopProxy(res.status);
+      if (res?.canceled) return;
       if (!res?.ok) {
         showToast({
           heading: action === "start" ? "启动本地路由失败" : "停止本地路由失败",
-          message: (res?.error || "请先为 Claude 桌面端导入本地路由配置。") + restartFeedback(res?.restartResult, "claude-desktop", false),
+          message: operationError(res?.error || "请先为 Claude 桌面端导入本地路由配置。", res?.restartResult, "claude-desktop"),
           tone: "error",
         });
         return;

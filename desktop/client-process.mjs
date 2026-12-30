@@ -253,13 +253,15 @@ export function createClientProcessManager({
 
   async function launchClient(id, { skipIfRunning = false } = {}) {
     try {
-      if (skipIfRunning && (await inspectClient(id, {})).desktopRunning) return { ok: true };
+      if (skipIfRunning && (await inspectClient(id)).desktopRunning) return { ok: true };
       const launch = await launchTool(id);
       if (!launch.ok || !supported(id)) return launch;
       const detected = await detectTools();
+      const deadline = Date.now() + 3000;
       for (let attempt = 0; attempt <= 10; attempt++) {
-        if (attempt) await waitMs(300);
         if ((await inspectClient(id, detected)).desktopRunning) return launch;
+        if (Date.now() >= deadline || attempt === 10) break;
+        await waitMs(300);
       }
       return { ok: false, error: "已发送启动请求，但未检测到客户端运行。" };
     } catch {
@@ -272,7 +274,7 @@ export function createClientProcessManager({
       skippedReason: "unsupported", error: "不支持重启此客户端。" };
     const result = await runWithAutoRestart(id, () => ({ ok: true }), options);
     const outcome = result.restartResult;
-    if (outcome.ok && !outcome.wasDesktopRunning && !options.onlyIfRunning) {
+    if (outcome.ok && !outcome.wasRunning && !options.onlyIfRunning) {
       const launch = await launchClient(id);
       return { ...outcome, ...launch, attempted: true, restarted: launch.ok, skippedReason: undefined };
     }

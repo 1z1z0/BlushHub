@@ -91,7 +91,9 @@ function fixture(initial, options = {}) {
       assert.match(script, /Stop-Process/);
       const ids = JSON.parse(env.BH_FORCE_PIDS);
       events.push(["stop", JSON.parse(env.BH_DESKTOP_PIDS), ids]);
-      if (options.visible && env.BH_FORCE_VISIBLE !== "1") return { stillOpenPids: [ids[0]], exitedPids: [] };
+      if ((options.visible === true || ids.includes(options.visible)) && env.BH_FORCE_VISIBLE !== "1") {
+        return { stillOpenPids: [ids[0]], exitedPids: [] };
+      }
       const stuck = options.stuck === true || ids.includes(options.stuck);
       if (!stuck) rows = rows.filter(row => !ids.includes(row.ProcessId));
       return { stillOpenPids: [], exitedPids: stuck ? [] : ids };
@@ -128,7 +130,7 @@ test("Orca with shared bin path never triggers a stop or launch", async () => {
 });
 
 test("known orphans are cleaned without opening the desktop, PID reuse cancels ownership", async () => {
-  for (const mode of ["auto", "manual", "reuse"]) {
+  for (const mode of ["auto", "manual", "explicit", "reuse"]) {
     const { manager, events, setRows } = fixture([desktop, server, orca]);
     assert.equal((await manager.inspectAll()).codex.appServerCount, 1);
     setRows([server, orca]);
@@ -136,7 +138,7 @@ test("known orphans are cleaned without opening the desktop, PID reuse cancels o
     if (mode !== "reuse") {
       const result = mode === "auto"
         ? (await manager.runWithAutoRestart("codex", () => ({ ok: true }))).restartResult
-        : await manager.restartClient("codex", { onlyIfRunning: true });
+        : await manager.restartClient("codex", { onlyIfRunning: mode !== "explicit" });
       assert.equal(result.wasDesktopRunning, false);
       assert.equal(result.wasAppServerRunning, true);
       assert.equal(result.restarted, false);
@@ -313,6 +315,38 @@ test("batch confirmation runs once and cancellation skips the write", async () =
   }
 });
 
+test("restart feedback names every failing client and reason on a partial batch", async () => {
+  const ts = await import("typescript");
+  const source = await readFile(new URL("../renderer/types/blushHub.ts", import.meta.url), "utf8");
+  const js = ts.transpile(source, { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 });
+  const { restartFeedback, operationError } = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+  const message = restartFeedback({ ok: false, failedClients: [
+    { clientId: "claude-desktop", error: "entry missing" },
+    { clientId: "antigravity", error: "timeout" },
+  ] }, "all");
+  assert.match(message, /Claude 桌面端.*entry missing/);
+  assert.match(message, /Antigravity.*timeout/);
+  assert.match(message, /Claude Code/);
+  const failure = { ok: false, failedClients: [{ clientId: "codex", error: "launch failed" }] };
+  assert.match(operationError("write failed", failure, "codex"), /write failed.*launch failed/);
+  assert.equal(operationError("launch failed", failure, "codex").match(/launch failed/g).length, 1);
+});
+
+test("cancel during batch recovers desktops already closed and never runs the mutation", async () => {
+  const { manager, events } = fixture([desktop, claude], { visible: 20, confirmForce: async () => false });
+  const result = await manager.runWithAutoRestart("all", () => events.push("unexpected"));
+  assert.equal(result.canceled, true);
+  assert.deepEqual(events, [["stop", [10], [10]], ["stop", [20], [20]], ["launch", "codex"]]);
+});
+
+test("tools refresh on focus and offer initialization when Codex has no database", async () => {
+  const source = await readFile(new URL("../renderer/components/ToolsView.tsx", import.meta.url), "utf8");
+  assert.match(source, /window.addEventListener\("focus", refreshProcesses\)/);
+  assert.match(source, /window.removeEventListener\("focus", refreshProcesses\)/);
+  assert.match(source, /NOT_FOUND[^]*?打开 Codex 初始化/);
+  assert.match(source, /useEffect\(\(\) => \{[^]*?installed[^]*?run\("check"\)/);
+});
+
 test("batch restart retains successful config and identifies the failed launch", async () => {
   const { manager, setRows } = fixture([desktop, claude], {
     async launchTool(id) {
@@ -364,6 +398,19 @@ test("stop verification retries dying processes and errors, launch waits for the
   const result = await manager.restartClient("codex");
   assert.equal(result.restarted, true);
   assert.equal(polls.length, 0);
+});
+
+test("deployment does not duplicate an installer-started desktop, including detected custom paths", async () => {
+  const custom = proc(70, "D:/Custom/Antigravity.exe");
+  const { manager, events, setRows } = fixture([agy], {
+    detectTools: async () => ({ antigravity: { executablePath: process.execPath } }),
+  });
+  const result = await manager.runWithAutoRestart("antigravity", () => {
+    setRows([{ ...custom, ExecutablePath: process.execPath }]);
+    return { ok: true };
+  }, { deployment: true });
+  assert.equal(result.restartResult.restarted, true);
+  assert.deepEqual(events, [["stop", [30], [30]]]);
 });
 
 test("desktop exit is recovered despite verification failure or a lingering worker", async () => {
