@@ -30,7 +30,9 @@ export function isCodexDesktopProcess(proc, info) {
 
 export function isCodexDesktopAppServerProcess(proc, desktopPids, info) {
   if (!/^codex(?:\.exe)?$/i.test(proc.Name) || !serverArg.test(proc.CommandLine)) return false;
-  if (desktopPids.has(proc.ParentProcessId)) return true;
+  // A parent PID may have been reused by a desktop started AFTER this server.
+  const parentCreated = desktopPids.get?.(proc.ParentProcessId);
+  if (desktopPids.has(proc.ParentProcessId) && !(parentCreated > proc.Created)) return true;
   const path = pathKey(proc.ExecutablePath);
   const exe = pathKey(info?.executablePath);
   const root = exe && win32.dirname(exe);
@@ -56,8 +58,9 @@ const classifiers = {
 export function classifyClientProcesses(processes, { clientId, installInfo, selfPid = process.pid }) {
   const supported = isManagedDesktopClient(clientId);
   const rows = supported ? processes.filter(({ ProcessId: id }) => Number.isSafeInteger(id) && id > 0 && id !== selfPid) : [];
-  const desktopPids = rows.filter(p => classifiers[clientId](p, installInfo)).map(p => p.ProcessId);
-  const parents = new Set(desktopPids);
+  const desktops = rows.filter(p => classifiers[clientId](p, installInfo));
+  const desktopPids = desktops.map(p => p.ProcessId);
+  const parents = new Map(desktops.map(p => [p.ProcessId, p.Created]));
   const appServerPids = clientId === "codex"
     ? rows.filter(p => isCodexDesktopAppServerProcess(p, parents, installInfo)).map(p => p.ProcessId)
     : [];
@@ -85,7 +88,8 @@ ConvertTo-Json -InputObject $rows -Compress
 
 // Keep process handles through both phases. A recycled PID must never be enough to stop a process.
 const STOP = String.raw`
-$desktop = @($env:BH_DESKTOP_PIDS | ConvertFrom-Json)
+# Windows PowerShell 5.1 returns a single array object. Wrapping it in @() nests the PIDs.
+$desktop = $env:BH_DESKTOP_PIDS | ConvertFrom-Json
 $created = $env:BH_CREATED | ConvertFrom-Json
 $targets = @(foreach ($id in ($env:BH_FORCE_PIDS | ConvertFrom-Json)) {
   $p = Get-Process -Id $id -ErrorAction SilentlyContinue
@@ -111,7 +115,8 @@ ConvertTo-Json -InputObject $left -Compress
 
 async function runPowerShell(script, env) {
   const source = "$ErrorActionPreference='Stop'\n[Console]::OutputEncoding=[Text.Encoding]::UTF8\n" + script;
-  const { stdout } = await promisify(execFile)("powershell.exe", [
+  const shell = win32.join(process.env.SystemRoot, "System32/WindowsPowerShell/v1.0/powershell.exe");
+  const { stdout } = await promisify(execFile)(shell, [
     "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(source, "utf16le").toString("base64"),
   ], { windowsHide: true, timeout: 15000, env: { ...process.env, ...env } });
   const rows = JSON.parse(stdout);

@@ -1,4 +1,5 @@
 import test from "node:test";
+import { execFileSync } from "node:child_process";
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -66,6 +67,12 @@ test("desktop paths, self exclusion and unsupported Claude Code", () => {
   assert.deepEqual(classify("antigravity", rows).pids, [30]);
   assert.equal(classify("claude-code", rows).supported, false);
   assert.equal(classify("claude-code", rows).running, false);
+});
+
+test("a recycled desktop PID cannot claim an older external server", () => {
+  const older = { ...external[0], ParentProcessId: 10, Created: "20260101000000000000" };
+  const newer = { ...desktop, Created: "20260102000000000000" };
+  assert.deepEqual(classify("codex", [older, newer]).pids, [10]);
 });
 
 function fixture(initial, options = {}) {
@@ -187,4 +194,49 @@ test("IPC exposes trusted restart and serializes all Codex repairs with config c
   assert.equal(source.match(/handleTrusted\("blushhub:codex-i18n-.*runCodexMaintenance/g)?.length, 3);
   const section = source.slice(source.indexOf('"blushhub:import-tool-config"'), source.indexOf('"blushhub:restore-tool-config"'));
   assert.match(section, /if \(!cred.ok\)[^]*?withConfigRestart\(clientId,[^]*?auth.getSessionGeneration\(\)[^]*?configManager.importConfig/);
+});
+
+test("Windows graceful close only forces survivors and ignores recycled PIDs", { skip: process.platform !== "win32" }, async () => {
+  const rows = [desktop, server, { ...desktop, ProcessId: 12 }].map(p => ({ ...p, Created: "20260101000000000000" }));
+  let queried = false;
+  let actions;
+  const manager = createClientProcessManager({
+    platform: "win32", selfPid: 100,
+    async runPs(script, env) {
+      if (!env) {
+        if (queried) return [];
+        queried = true;
+        return rows;
+      }
+      // Exercise Windows PowerShell's JSON semantics against fake process objects only.
+      const mocked = script.replaceAll("Get-Process", "Get-TestWindow").replaceAll("Stop-Process", "Stop-TestWindow");
+      assert.doesNotMatch(mocked, /(?:Get|Stop)-Process/i);
+      const source = `
+        $ErrorActionPreference = 'Stop'
+        $ProgressPreference = 'SilentlyContinue'
+        function Get-TestWindow($Id) {
+          $created = [datetime]'2026-01-01T00:00:00Z'
+          if ($Id -eq 12) { $created = $created.AddSeconds(1) }
+          $item = [pscustomobject]@{ Id=$Id; Handle=1; StartTime=$created; HasExited=$false; MainWindowHandle=1 }
+          $item | Add-Member ScriptMethod CloseMainWindow {
+            [Console]::WriteLine("close " + $this.Id)
+            $this.HasExited = $true
+          }
+          $item | Add-Member ScriptMethod WaitForExit { $this.HasExited }
+          $item
+        }
+        function Stop-TestWindow($InputObject, [switch]$Force) {
+          [Console]::WriteLine("force " + $InputObject.Id)
+          $InputObject.HasExited = $true
+        }
+      ` + mocked;
+      const output = execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand",
+        Buffer.from(source, "utf16le").toString("base64")], { windowsHide: true, env: { ...process.env, ...env }, encoding: "utf8" });
+      actions = output.trim().split(/\r?\n/);
+      return JSON.parse(actions.pop());
+    },
+  });
+  const result = await manager.stopClient("codex", { timeoutMs: 0 });
+  assert.deepEqual(actions, ["close 10", "force 11"]);
+  assert.equal(result.ok, true);
 });
