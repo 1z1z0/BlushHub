@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import childProcess, { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { EventEmitter } from "node:events";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -879,7 +882,6 @@ test("applyStagedUpdate rejects tampered staged binary, recovers missing file, a
       await tamperUpdater.checkForUpdates({ background: true });
       const staged = await tamperUpdater.downloadUpdate({ background: true });
       assert.equal(staged.ok, true);
-      const { readdir } = await import("node:fs/promises");
       const files = (await readdir(tempUpdatesDir)).filter((f) => f.endsWith(".asar"));
       assert.equal(files.length, 1);
       await writeFile(join(tempUpdatesDir, files[0]), Buffer.from("tampered-bytes"));
@@ -966,6 +968,340 @@ test("applyStagedUpdate rejects tampered staged binary, recovers missing file, a
     await rm(tempRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+const windowsOnly = { skip: process.platform !== "win32" };
+
+async function updateFixture(t, options = {}) {
+  const root = await mkdtemp(join(tmpdir(), "blushhub-update-test-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const updates = join(root, "updates");
+  const target = join(root, "app.asar");
+  await writeFile(target, "original");
+  const asar = buildValidAsarBuffer();
+  const setup = Buffer.from("fake NSIS");
+  const manifest = {
+    version: "0.2.11",
+    notes: "first",
+    setup_mirror_url: "/setup.exe",
+    setup_size_bytes: setup.length,
+    setup_sha256: sha256Hex(setup),
+    asar_mirror_url: "/patch.asar",
+    asar_size_bytes: asar.length,
+    asar_sha256: sha256Hex(asar),
+    asar_electron_major: 35,
+  };
+  const downloads = [];
+  const launches = [];
+  const fixture = { root, updates, target, asar, setup, manifest, downloads, launches };
+  fixture.updater = createAppUpdater({
+    currentVersion: "0.2.10",
+    isPackaged: true,
+    resourcesPath: root,
+    installerDirectory: updates,
+    electronVersion: "35.2.0",
+    portableExecutableFile: "",
+    appExecPath: join(root, "missing.exe"),
+    fetcher: async (url, init) => {
+      if (url.includes("api.github.com")) return new Response(null, { status: 503 });
+      if (url.endsWith("/blushhub-update.json")) {
+        await fixture.check?.();
+        return Response.json(manifest);
+      }
+      downloads.push({ url, redirect: init.redirect });
+      if (fixture.fetchAsset) return fixture.fetchAsset(url, init);
+      return new Response(url.endsWith(".asar") ? asar : setup);
+    },
+    applyAsarUpdate: async (args) => launches.push(args),
+    quitAndInstall: async (filePath, args) => launches.push({ filePath, args }),
+    ...options,
+  });
+  return fixture;
+}
+
+test("ASAR swapper verifies the local copy, waits for exit and atomically replaces only valid bytes", windowsOnly, async (t) => {
+  const f = await updateFixture(t, { applyAsarUpdate: undefined });
+  const spawn = t.mock.method(childProcess, "spawn", () => {
+    const child = new EventEmitter();
+    child.unref = () => {};
+    queueMicrotask(() => child.emit("spawn"));
+    return child;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await f.updater.downloadAndInstall()).updateMode, "asar");
+  } finally {
+    spawn.mock.restore();
+    syncBuiltinESMExports();
+  }
+  const [command, args] = spawn.mock.calls[0].arguments;
+  assert.equal(command, "powershell.exe");
+  const arg = (key) => args[args.indexOf(key) + 1];
+  const scriptPath = arg("-File");
+  assert.ok(scriptPath.startsWith(f.updates));
+  assert.equal(arg("-ExpectedBytes"), String(f.asar.length));
+  assert.equal(arg("-ExpectedSha256"), sha256Hex(f.asar));
+  const script = await readFile(scriptPath, "ascii");
+  assert.match(script, /\[System\.IO\.File\]::Replace\(\$tempTarget, \$TargetAsar, \$backupAsar, \$true\)/);
+  assert.doesNotMatch(script, /Move-Item -LiteralPath \$TargetAsar /);
+  const staged = arg("-StagedAsar");
+  const run = async (parentAlive = false, inject = "", failReplace = false) => {
+    // Use the real script with bounded retries, fake relaunch and temporary files only.
+    let source = script.replace("$i -lt 160", "$i -lt 1").replace("$attempt -lt 40", "$attempt -lt 1")
+      .replace(/Start-Process .*/, "'relaunched'")
+      .replace(/(Copy-Item .*)/, "$1\n" + inject);
+    if (failReplace) {
+      source = source.replace(/\[System\.IO\.File\]::Replace.*/,
+        "[IO.File]::Move($TargetAsar, $backupAsar)\nthrow 'simulated replacement failure'");
+    }
+    await writeFile(scriptPath, source);
+    const params = args.slice();
+    params[params.indexOf("-ParentPid") + 1] = parentAlive ? String(process.pid) : "2147483647";
+    params[params.indexOf("-AppExe") + 1] = f.target;
+    return execFileSync(command, params, { windowsHide: true, encoding: "utf8", timeout: 10000 }).trim();
+  };
+  assert.equal(await run(true), "");
+  assert.equal(await readFile(f.target, "utf8"), "original");
+  for (const inject of [
+    "[IO.File]::AppendAllText($tempTarget, 'x')",
+    "[IO.File]::WriteAllBytes($tempTarget, (New-Object byte[] $ExpectedBytes))",
+  ]) {
+    assert.equal(await run(false, inject), "relaunched");
+    assert.equal(await readFile(f.target, "utf8"), "original");
+    assert.ok(!(await readdir(f.root)).some(name => name.endsWith(".new")));
+    assert.deepEqual(await readFile(staged), f.asar);
+  }
+  assert.equal(await run(false, "", true), "relaunched");
+  assert.equal(await readFile(f.target, "utf8"), "original");
+  assert.equal(await readFile(f.target + ".bak", "utf8"), "original");
+  assert.deepEqual(await readFile(staged), f.asar);
+  assert.equal(await run(), "relaunched");
+  assert.deepEqual(await readFile(f.target), f.asar);
+  await assert.rejects(readFile(staged), { code: "ENOENT" });
+  await assert.rejects(readFile(f.target + ".bak"), { code: "ENOENT" });
+  await rm(f.target);
+  await writeFile(staged, f.asar);
+  assert.equal(await run(), "relaunched");
+  assert.deepEqual(await readFile(f.target), f.asar);
+});
+
+test("ASAR needs an exact positive safe length before download", windowsOnly, async (t) => {
+  const f = await updateFixture(t);
+  for (const size of [undefined, 0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    f.manifest.asar_size_bytes = size;
+    assert.equal((await f.updater.checkForUpdates()).status.updateMode, "nsis");
+  }
+  assert.equal((await f.updater.downloadUpdate()).updateMode, "nsis");
+  assert.deepEqual(f.downloads.map(d => d.url), ["https://blushapi.com/setup.exe"]);
+});
+
+for (const method of ["downloadUpdate", "downloadAndInstall"]) {
+  test(method + " blocks bad ASAR headers, hash and length without a second request", windowsOnly, async (t) => {
+    for (const fault of ["header", "hash", "length", "zero", "short", "long", "truncated"]) {
+      await t.test(fault, async (t) => {
+        const f = await updateFixture(t);
+        const bytes = fault === "header" ? Buffer.alloc(f.asar.length) : f.asar;
+        f.manifest.asar_sha256 = fault === "hash" ? "a".repeat(64) : sha256Hex(bytes);
+        f.manifest.asar_url = "https://github.com/other.asar";
+        f.fetchAsset = () => {
+          if (fault === "truncated") {
+            return new Response(new ReadableStream({
+              start(controller) { controller.enqueue(bytes.subarray(1)); },
+              pull(controller) { controller.error(new Error("terminated")); },
+            }), { headers: { "Content-Length": String(bytes.length) } });
+          }
+          if (fault === "long") return new Response(Buffer.concat([bytes, bytes]));
+          const length = fault === "zero" ? 0 : fault === "length" ? bytes.length + 1 : bytes.length;
+          return new Response(fault === "short" ? bytes.subarray(1) : bytes, {
+            headers: { "Content-Length": String(length) },
+          });
+        };
+        const result = await f.updater[method]({ background: true });
+        assert.equal(result.ok, false);
+        assert.equal(result.status.phase, "error");
+        assert.equal(f.downloads.length, 1);
+        assert.deepEqual(f.launches, []);
+        assert.deepEqual(await readdir(f.updates), []);
+      });
+    }
+  });
+
+  test(method + " reserves the candidate before eligibility and ignores concurrent checks", windowsOnly, async (t) => {
+    const f = await updateFixture(t);
+    await f.updater.checkForUpdates();
+    f.manifest.version = "0.2.12";
+    let checks = 0;
+    f.check = () => checks++;
+    const pending = f.updater[method]();
+    await f.updater.checkForUpdates({ background: true });
+    const result = await pending;
+    assert.equal(result.status.latestVersion, "0.2.11");
+    assert.match(result.status.assetName, /0\.2\.11/);
+    assert.equal(checks, 0);
+  });
+}
+
+test("retrying a newer candidate after restoring ready shows the new version throughout download", windowsOnly, async (t) => {
+  const progress = [];
+  const f = await updateFixture(t, {
+    onStatusChange(status) {
+      if (status.phase === "downloading") progress.push(status.latestVersion);
+    },
+  });
+  await f.updater.downloadUpdate();
+  f.manifest.version = "0.2.12";
+  await f.updater.checkForUpdates({ background: true });
+  f.fetchAsset = () => new Response(null, { status: 503 });
+  assert.equal((await f.updater.downloadUpdate({ background: true })).status.latestVersion, "0.2.11");
+  progress.length = 0;
+  f.fetchAsset = null;
+  assert.equal((await f.updater.downloadUpdate()).status.latestVersion, "0.2.12");
+  assert.deepEqual([...new Set(progress)], ["0.2.12"]);
+});
+
+test("a background check already in flight cannot relabel a download", windowsOnly, async (t) => {
+  const f = await updateFixture(t);
+  await f.updater.checkForUpdates();
+  f.manifest.version = "0.2.12";
+  const gate = Promise.withResolvers();
+  f.check = () => gate.promise;
+  const checking = f.updater.checkForUpdates({ background: true });
+  f.fetchAsset = async () => {
+    gate.resolve();
+    await checking;
+    return new Response(f.asar);
+  };
+  const result = await f.updater.downloadUpdate();
+  assert.equal(result.status.latestVersion, "0.2.11");
+  assert.match(result.status.assetName, /0\.2\.11/);
+  assert.equal(f.updater.getStatus().latestVersion, "0.2.11");
+});
+
+test("unsafe redirect destinations are rejected before any second request, including non-OK responses", windowsOnly, async (t) => {
+  for (const location of ["http://127.0.0.1/x", "https://10.0.0.1/x", "http://evil.example/x", "https://[", null]) {
+    const f = await updateFixture(t);
+    f.fetchAsset = () => location
+      ? new Response(null, { status: 302, headers: { location } })
+      : Object.defineProperty(new Response(null, { status: 503 }), "url", { value: "http://127.0.0.1" });
+    const result = await f.updater.downloadUpdate({ background: true });
+    assert.equal(f.downloads.length, 1);
+    assert.match(result.error, /HTTPS/);
+    assert.equal(result.status.phase, "error");
+  }
+});
+
+test("manual redirects resolve relative locations and stop after five hops", windowsOnly, async (t) => {
+  for (const loop of [false, true]) {
+    const f = await updateFixture(t);
+    f.manifest.asar_mirror_url = null;
+    let canceled = 0;
+    f.fetchAsset = () => {
+      const status = [301, 302, 303, 307, 308][f.downloads.length - 1];
+      if (!status && !loop) return new Response(f.setup);
+      return new Response(new ReadableStream({ cancel() { canceled++; } }), {
+        status: status || 302, headers: { location: "./hop" + f.downloads.length },
+      });
+    };
+    const result = await f.updater.downloadUpdate();
+    assert.equal(result.ok, !loop);
+    assert.equal(f.downloads.length, 6);
+    assert.equal(f.downloads[5].url, "https://blushapi.com/hop5");
+    assert.ok(f.downloads.every(d => d.redirect === "manual"));
+    assert.equal(canceled, loop ? 6 : 5);
+  }
+});
+
+test("failed staged ASAR launch falls back to NSIS exactly once", windowsOnly, async (t) => {
+  let attempts = 0;
+  const f = await updateFixture(t, {
+    applyAsarUpdate: () => { attempts++; throw new Error("spawn failed"); },
+  });
+  assert.equal((await f.updater.downloadUpdate()).ready, true);
+  const result = await f.updater.applyStagedUpdate();
+  assert.equal(result.ok, true);
+  assert.equal(result.updateMode, "nsis");
+  assert.equal(attempts, 1);
+  assert.deepEqual(f.downloads.map(d => new URL(d.url).pathname), ["/patch.asar", "/setup.exe"]);
+  assert.equal(f.launches.length, 1);
+  assert.deepEqual(f.launches[0].args, ["/S", "--updated", "--force-run"]);
+});
+
+for (const outcome of ["503", "cancel", "success", "tamper"]) {
+  test("staged update survives until its replacement verifies - " + outcome, windowsOnly, async (t) => {
+    const f = await updateFixture(t);
+    const first = await f.updater.downloadUpdate();
+    const path = join(f.updates, (await readdir(f.updates))[0]);
+    f.manifest.version = "0.2.12";
+    f.manifest.notes = "second";
+    const checked = await f.updater.checkForUpdates({ background: true });
+    assert.equal(checked.status.phase, "available");
+    assert.deepEqual(await readFile(path), f.asar);
+    f.fetchAsset = async () => {
+      if (outcome === "cancel") f.updater.cancelDownload();
+      if (outcome === "tamper") return new Response(Buffer.alloc(f.asar.length));
+      if (outcome === "success") return new Response(f.asar);
+      return new Response(null, { status: 503 });
+    };
+    const result = await f.updater.downloadUpdate({ background: true });
+    if (outcome === "success") {
+      assert.equal(result.status.latestVersion, "0.2.12");
+      assert.equal(result.status.phase, "ready");
+      await assert.rejects(readFile(path), { code: "ENOENT" });
+      return;
+    }
+    assert.equal(result.ok, false);
+    assert.deepEqual(await readFile(path), f.asar);
+    if (outcome === "tamper") {
+      assert.equal(result.status.phase, "error");
+      assert.match(result.error, /SHA-256/);
+      return;
+    }
+    if (outcome === "cancel") assert.equal(result.canceled, true);
+    assert.deepEqual(result.status, first.status);
+    const applied = await f.updater.applyStagedUpdate();
+    assert.equal(applied.ok, true);
+    assert.equal(applied.status.latestVersion, "0.2.11");
+    assert.equal(f.launches[0].stagedAsarPath, path);
+    assert.equal(f.launches[0].expectedBytes, f.asar.length);
+    assert.equal(f.launches[0].expectedSha256, sha256Hex(f.asar));
+  });
+}
+
+for (const fault of ["missing", "tampered"]) {
+  test("background failure never marks a " + fault + " previous file ready", windowsOnly, async (t) => {
+    const f = await updateFixture(t);
+    await f.updater.downloadUpdate();
+    const path = join(f.updates, (await readdir(f.updates))[0]);
+    f.manifest.version = "0.2.12";
+    await f.updater.checkForUpdates({ background: true });
+    if (fault === "missing") await rm(path);
+    else await writeFile(path, Buffer.alloc(f.asar.length));
+    f.fetchAsset = () => new Response(null, { status: 503 });
+    const result = await f.updater.downloadUpdate({ background: true });
+    assert.equal(result.status.phase, fault === "missing" ? "available" : "error");
+    assert.deepEqual(f.launches, []);
+  });
+}
+
+for (const mode of ["asar", "nsis"]) {
+  test("beforeApply drains restarts before " + mode + " launch", windowsOnly, async (t) => {
+    const events = [];
+    const f = await updateFixture(t, {
+      isPackaged: mode === "asar",
+      beforeApply: async () => {
+        events.push("waiting");
+        await new Promise(resolve => setImmediate(resolve));
+        events.push("idle");
+      },
+      applyAsarUpdate: () => events.push("asar"),
+      quitAndInstall: () => events.push("nsis"),
+      onAppQuit: () => events.push("quit"),
+    });
+    await f.updater.downloadUpdate();
+    assert.deepEqual(events, []);
+    assert.equal((await f.updater.applyStagedUpdate()).ok, true);
+    assert.deepEqual(events, ["waiting", "idle", mode]);
+  });
+}
 
 test("autoDownloadUpdates setting defaults true, validates booleans, persists, and resets", async () => {
   const { createSettingsStore, defaultSettings } = await import("../desktop/settings.mjs");

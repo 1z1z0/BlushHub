@@ -301,43 +301,44 @@ const WINDOWS_ASAR_SWAP_SCRIPT = [
   "  [Parameter(Mandatory = $true)][int]$ParentPid,",
   "  [Parameter(Mandatory = $true)][string]$StagedAsar,",
   "  [Parameter(Mandatory = $true)][string]$TargetAsar,",
+  "  [Parameter(Mandatory = $true)][long]$ExpectedBytes,",
+  "  [Parameter(Mandatory = $true)][string]$ExpectedSha256,",
   "  [Parameter(Mandatory = $true)][string]$AppExe",
   ")",
   "$ErrorActionPreference = 'Stop'",
   "$scriptPath = $MyInvocation.MyCommand.Path",
   "$backupAsar = \"$TargetAsar.bak\"",
-  "$tempTarget = \"$TargetAsar.new\"",
+  "$tempTarget = \"$TargetAsar.$([Guid]::NewGuid()).new\"",
+  "$parentExited = $false",
+  "$swapped = $false",
   "try {",
   "  for ($i = 0; $i -lt 160; $i++) {",
   "    $proc = Get-Process -Id $ParentPid -ErrorAction SilentlyContinue",
   "    if (-not $proc) { break }",
   "    Start-Sleep -Milliseconds 150",
   "  }",
+  "  if (Get-Process -Id $ParentPid -ErrorAction SilentlyContinue) { return }",
+  "  $parentExited = $true",
   "  Start-Sleep -Milliseconds 250",
-  "  if (-not (Test-Path -LiteralPath $StagedAsar)) { exit 1 }",
-  "  $swapped = $false",
+  "  if (-not (Test-Path -LiteralPath $StagedAsar)) { return }",
   "  for ($attempt = 0; $attempt -lt 40; $attempt++) {",
   "    try {",
   "      Copy-Item -LiteralPath $StagedAsar -Destination $tempTarget -Force",
-  "      if (Test-Path -LiteralPath $backupAsar) {",
-  "        Remove-Item -LiteralPath $backupAsar -Force -ErrorAction SilentlyContinue",
+  "      if ((Get-Item -LiteralPath $tempTarget).Length -ne $ExpectedBytes -or",
+  "          (Get-FileHash -LiteralPath $tempTarget -Algorithm SHA256).Hash.ToLowerInvariant() -ne $ExpectedSha256.ToLowerInvariant()) {",
+  "        return",
   "      }",
   "      if (Test-Path -LiteralPath $TargetAsar) {",
-  "        Move-Item -LiteralPath $TargetAsar -Destination $backupAsar -Force",
-  "      }",
-  "      try {",
-  "        Move-Item -LiteralPath $tempTarget -Destination $TargetAsar -Force",
-  "      } catch {",
-  "        if ((Test-Path -LiteralPath $backupAsar) -and -not (Test-Path -LiteralPath $TargetAsar)) {",
-  "          Move-Item -LiteralPath $backupAsar -Destination $TargetAsar -Force -ErrorAction SilentlyContinue",
-  "        }",
-  "        throw",
+  "        [System.IO.File]::Replace($tempTarget, $TargetAsar, $backupAsar, $true)",
+  "      } else {",
+  "        Move-Item -LiteralPath $tempTarget -Destination $TargetAsar",
   "      }",
   "      $swapped = $true",
   "      break",
   "    } catch {",
-  "      if (Test-Path -LiteralPath $tempTarget) {",
-  "        Remove-Item -LiteralPath $tempTarget -Force -ErrorAction SilentlyContinue",
+  "      if ((Test-Path -LiteralPath $backupAsar) -and -not (Test-Path -LiteralPath $TargetAsar)) {",
+  "        Copy-Item -LiteralPath $backupAsar -Destination $TargetAsar",
+  "        break",
   "      }",
   "      Start-Sleep -Milliseconds 250",
   "    }",
@@ -347,7 +348,8 @@ const WINDOWS_ASAR_SWAP_SCRIPT = [
   "    Remove-Item -LiteralPath $StagedAsar -Force -ErrorAction SilentlyContinue",
   "  }",
   "} finally {",
-  "  if ($AppExe -and (Test-Path -LiteralPath $AppExe)) {",
+  "  Remove-Item -LiteralPath $tempTarget -Force -ErrorAction SilentlyContinue",
+  "  if ($parentExited -and $AppExe -and (Test-Path -LiteralPath $AppExe)) {",
   "    Start-Process -FilePath $AppExe -ArgumentList '--updated' -ErrorAction SilentlyContinue",
   "  }",
   "  if ($scriptPath -and (Test-Path -LiteralPath $scriptPath)) {",
@@ -357,11 +359,14 @@ const WINDOWS_ASAR_SWAP_SCRIPT = [
   "",
 ].join("\r\n");
 
-async function defaultApplyAsarUpdate({ stagedAsarPath, targetAsarPath, appExecPath, parentPid = process.pid }) {
-  const scriptDir = join(tmpdir(), "blushhub-self-update");
+async function defaultApplyAsarUpdate({
+  stagedAsarPath, targetAsarPath, appExecPath, parentPid = process.pid,
+  expectedBytes, expectedSha256, installerDirectory,
+}) {
+  const scriptDir = installerDirectory || join(tmpdir(), "blushhub-self-update");
   await mkdir(scriptDir, { recursive: true });
   const scriptPath = join(scriptDir, `apply-asar-${Date.now()}-${randomBytes(4).toString("hex")}.ps1`);
-  await writeFile(scriptPath, WINDOWS_ASAR_SWAP_SCRIPT, { encoding: "ascii", mode: 0o600 });
+  await writeFile(scriptPath, WINDOWS_ASAR_SWAP_SCRIPT, { encoding: "ascii", mode: 0o600, flag: "wx" });
 
   const args = [
     "-NoProfile",
@@ -378,6 +383,10 @@ async function defaultApplyAsarUpdate({ stagedAsarPath, targetAsarPath, appExecP
     stagedAsarPath,
     "-TargetAsar",
     targetAsarPath,
+    "-ExpectedBytes",
+    String(expectedBytes),
+    "-ExpectedSha256",
+    expectedSha256,
     "-AppExe",
     appExecPath,
   ];
@@ -604,6 +613,7 @@ export function createAppUpdater({
   openInstaller,
   installerDirectory,
   applyAsarUpdate = defaultApplyAsarUpdate,
+  beforeApply = async () => {},
   onAppQuit = () => {},
   onStatusChange = () => {},
   downloadIdleTimeoutMs = DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS,
@@ -637,13 +647,14 @@ export function createAppUpdater({
   };
 
   let activeDownloadCtrl = null;
+  let checking = false;
   let latestCandidate = null;
   let stagedUpdate = null;
 
-  async function clearStagedUpdate({ removeFile = true } = {}) {
+  async function clearStagedUpdate() {
     const prev = stagedUpdate;
     stagedUpdate = null;
-    if (removeFile && prev?.filePath) {
+    if (prev?.filePath) {
       await rm(prev.filePath, { force: true }).catch(() => {});
     }
   }
@@ -913,6 +924,9 @@ export function createAppUpdater({
     if (!asarAsset?.downloadUrl || !asarAsset.sha256 || !SHA256_HEX_RE.test(asarAsset.sha256)) {
       return { eligible: false, reason: "no-verified-asar" };
     }
+    if (!Number.isSafeInteger(asarAsset.sizeBytes) || asarAsset.sizeBytes <= 0) {
+      return { eligible: false, reason: "missing-asar-size" };
+    }
     if (!runningElectronMajor || !asarAsset.electronMajor || runningElectronMajor !== asarAsset.electronMajor) {
       return { eligible: false, reason: "electron-major-mismatch" };
     }
@@ -934,10 +948,18 @@ export function createAppUpdater({
   }
 
   async function checkForUpdates({ background = false } = {}) {
-    if (state.phase === "checking" || state.phase === "downloading" || state.phase === "installing") {
+    if (checking || activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
       return { ok: true, status: { ...state } };
     }
+    checking = true;
+    try {
+      return await performCheck(background);
+    } finally {
+      checking = false;
+    }
+  }
 
+  async function performCheck(background) {
     const previousSnapshot = { ...state };
     if (!background) {
       updateState({
@@ -947,6 +969,7 @@ export function createAppUpdater({
       });
     }
 
+    const checkingState = state;
     const mirrorCtrl = new AbortController();
     const ghCtrl = new AbortController();
 
@@ -988,6 +1011,11 @@ export function createAppUpdater({
     }
 
     const candidate = mergeCandidates(mirrorCandidate, ghResult.candidate);
+    const asarCheck = candidate && await checkAsarEligibility(candidate);
+    // A download can overtake a background check, even finishing before it returns.
+    if (activeDownloadCtrl || state !== checkingState) {
+      return { ok: true, status: { ...state } };
+    }
 
     if (!candidate) {
       if (background || previousSnapshot.phase === "ready") {
@@ -1007,14 +1035,16 @@ export function createAppUpdater({
       return { ok: false, error: next.error, status: next };
     }
 
+    if (stagedUpdate && compareSemver(candidate.version, stagedUpdate.version) <= 0) {
+      latestCandidate = stagedUpdate.candidate;
+      return { ok: true, hasUpdate: true, ready: true, status: showReady(stagedUpdate) };
+    }
     latestCandidate = candidate;
-    const asarCheck = await checkAsarEligibility(candidate, { interactive: false });
     const preferredAsset = asarCheck.eligible ? candidate.asarAsset : candidate.asset;
     const preferredMode = asarCheck.eligible ? "asar" : (candidate.asset?.installerKind ?? null);
 
     const cmp = compareSemver(candidate.version, state.currentVersion);
     if (cmp <= 0) {
-      await clearStagedUpdate();
       const next = updateState({
         phase: "up-to-date",
         source: candidate.source || null,
@@ -1032,31 +1062,6 @@ export function createAppUpdater({
       return { ok: true, hasUpdate: false, status: next };
     }
 
-    if (stagedUpdate) {
-      const stagedCmp = compareSemver(candidate.version, stagedUpdate.version);
-      if (stagedCmp <= 0) {
-        const next = updateState({
-          phase: "ready",
-          source: stagedUpdate.source || candidate.source || "github",
-          updateMode: stagedUpdate.updateMode,
-          latestVersion: stagedUpdate.version,
-          hasUpdate: true,
-          releaseUrl: candidate.releaseUrl,
-          releaseNotes: candidate.releaseNotes,
-          publishedAt: candidate.publishedAt,
-          assetName: stagedUpdate.assetName,
-          assetSizeBytes: stagedUpdate.downloadedBytes,
-          percent: 100,
-          downloadedBytes: stagedUpdate.downloadedBytes,
-          speedMBps: 0,
-          error: null,
-          message: `v${stagedUpdate.version} ${stagedUpdate.updateMode === "asar" ? "增量更新" : "新版本"}已下载并校验完成，点击「立即重启更新」即可升级。`,
-        });
-        return { ok: true, hasUpdate: true, ready: true, status: next };
-      }
-      await clearStagedUpdate();
-    }
-
     const sizeHint = formatSizeMb(preferredAsset?.sizeBytes || 0);
     const hasVerifiedAsset = Boolean(preferredAsset?.sha256);
     const availableMessage = asarCheck.eligible
@@ -1067,6 +1072,9 @@ export function createAppUpdater({
 
     const next = updateState({
       phase: "available",
+      downloadedBytes: 0,
+      percent: null,
+      speedMBps: 0,
       source: candidate.source || "github",
       updateMode: preferredMode,
       latestVersion: candidate.version,
@@ -1082,13 +1090,44 @@ export function createAppUpdater({
     return { ok: true, hasUpdate: true, status: next };
   }
 
+  async function fetchUpdateAsset(candidateUrl, signal, resetIdleTimer) {
+    const unsafeUrl = () => new SecurityIntegrityError("更新包重定向地址未通过 HTTPS 安全校验。");
+    let currentUrl = validateMirrorDownloadUrl(candidateUrl);
+    if (!currentUrl) throw unsafeUrl();
+    for (let redirects = 0; ; redirects++) {
+      signal.throwIfAborted();
+      const res = await fetcher(currentUrl, {
+        method: "GET",
+        redirect: "manual",
+        headers: { "User-Agent": `BlushHub-Updater/${state.currentVersion}` },
+        signal,
+      });
+      resetIdleTimer();
+      if (res.url && !validateMirrorDownloadUrl(res.url)) {
+        void res.body?.cancel?.().catch(() => {});
+        throw unsafeUrl();
+      }
+      const location = res.headers.get("location");
+      if (![301, 302, 303, 307, 308].includes(res.status) || !location) return res;
+      void res.body?.cancel?.().catch(() => {});
+      try {
+        currentUrl = validateMirrorDownloadUrl(new URL(location, currentUrl).href);
+      } catch {
+        throw unsafeUrl();
+      }
+      if (!currentUrl) throw unsafeUrl();
+      if (redirects >= 5) throw new Error("更新包重定向次数过多。");
+    }
+  }
+
   async function downloadVerifiedAsset({
     asset,
-    version,
+    candidate,
     maxBytes,
     updateMode,
     userCtrl,
   }) {
+    const { version } = candidate;
     if (!asset?.sha256 || !SHA256_HEX_RE.test(asset.sha256)) {
       throw new SecurityIntegrityError(
         "该更新包缺少有效的 SHA-256 完整性校验摘要，为保证安全已拒绝自动安装，请前往 GitHub 发行页手动下载。",
@@ -1119,6 +1158,7 @@ export function createAppUpdater({
       const modeLabel = updateMode === "asar" ? "增量更新包" : "更新包";
 
       updateState({
+        ...releaseDetails(candidate),
         phase: "downloading",
         source: attemptSource,
         updateMode,
@@ -1160,34 +1200,27 @@ export function createAppUpdater({
       const destFile = join(dlDir, `${Date.now()}-${randomBytes(4).toString("hex")}-${safeName}`);
       try {
         resetIdleTimer();
-        const res = await fetcher(candidateUrl, {
-          method: "GET",
-          redirect: "follow",
-          headers: { "User-Agent": `BlushHub-Updater/${state.currentVersion}` },
-          signal: attemptCtrl.signal,
-        });
-        resetIdleTimer();
+        const res = await fetchUpdateAsset(candidateUrl, attemptCtrl.signal, resetIdleTimer);
 
-        if (!res.ok || !res.body) {
+        if (!res.ok) {
           void res.body?.cancel?.().catch(() => {});
           lastTransportErr = new Error(`下载更新包失败（HTTP ${res.status}）。`);
           lastTimedOut = false;
           continue;
         }
 
-        if (!validateMirrorDownloadUrl(res.url || candidateUrl)) {
-          void res.body.cancel?.().catch(() => {});
-          throw new SecurityIntegrityError("更新包重定向地址未通过 HTTPS 安全校验。");
-        }
-
-        const headerContentLength = Number(res.headers.get("content-length")) || 0;
+        const lengthHeader = res.headers.get("content-length");
+        const headerContentLength = Number(lengthHeader);
         const totalBytes = headerContentLength || asset.sizeBytes || 0;
         if (totalBytes > maxBytes) {
-          void res.body.cancel?.().catch(() => {});
+          void res.body?.cancel?.().catch(() => {});
           throw new SecurityIntegrityError("更新包体积超过安全上限，已中止下载。");
         }
-        if (asset.sizeBytes > 0 && headerContentLength > 0 && headerContentLength !== asset.sizeBytes) {
-          void res.body.cancel?.().catch(() => {});
+        if (!res.body || (lengthHeader != null && (
+          !Number.isSafeInteger(headerContentLength) || headerContentLength <= 0 ||
+          (asset.sizeBytes > 0 && headerContentLength !== asset.sizeBytes)
+        ))) {
+          void res.body?.cancel?.().catch(() => {});
           throw new SecurityIntegrityError("更新包文件大小与发布清单不一致，已中止下载。");
         }
 
@@ -1228,46 +1261,33 @@ export function createAppUpdater({
           },
         });
 
+        const nodeReadable = Readable.fromWeb(res.body);
         const writer = createWriteStream(destFile, { flags: "wx", mode: 0o600 });
         try {
-          const nodeReadable = Readable.fromWeb(res.body);
           await pipeline(nodeReadable, inspector, writer, { signal: attemptCtrl.signal });
         } catch (streamErr) {
           try {
             await res.body.cancel?.();
           } catch {}
-          await rm(destFile, { force: true }).catch(() => {});
+          if (!attemptCtrl.signal.aborted && nodeReadable.errored === streamErr &&
+              asset.sizeBytes > 0 && downloadedBytes < asset.sizeBytes) {
+            throw new SecurityIntegrityError("更新安装包体积与官方发布记录不一致，已中止下载。");
+          }
           throw streamErr;
         } finally {
           clearIdleTimer();
         }
 
-        if (userCtrl.signal.aborted) {
-          await rm(destFile, { force: true }).catch(() => {});
-          throw new Error("已取消更新下载。");
-        }
-
-        if (headerContentLength > 0 && downloadedBytes !== headerContentLength) {
-          await rm(destFile, { force: true }).catch(() => {});
-          lastTransportErr = new Error("更新包下载不完整，已自动清理临时文件，请重试。");
-          lastTimedOut = false;
-          continue;
-        }
-        if (asset.sizeBytes > 0 && downloadedBytes !== asset.sizeBytes) {
-          await rm(destFile, { force: true }).catch(() => {});
+        if (totalBytes > 0 && downloadedBytes !== totalBytes) {
           throw new SecurityIntegrityError("更新安装包体积与官方发布记录不一致，已自动拦截并清理临时文件。");
         }
 
         const actualSha256 = hash.digest("hex").toLowerCase();
         if (actualSha256 !== asset.sha256.toLowerCase()) {
-          await rm(destFile, { force: true }).catch(() => {});
           throw new SecurityIntegrityError("更新安装包 SHA-256 校验未通过，已自动拦截并清理临时文件。");
         }
 
-        if (userCtrl.signal.aborted) {
-          await rm(destFile, { force: true }).catch(() => {});
-          throw new Error("已取消更新下载。");
-        }
+        userCtrl.signal.throwIfAborted();
 
         return {
           filePath: destFile,
@@ -1277,11 +1297,11 @@ export function createAppUpdater({
       } catch (err) {
         clearIdleTimer();
         await rm(destFile, { force: true }).catch(() => {});
-        if (userCtrl.signal.aborted) {
-          throw new Error("已取消更新下载。");
-        }
         if (err instanceof SecurityIntegrityError) {
           throw err;
+        }
+        if (userCtrl.signal.aborted) {
+          throw new Error("已取消更新下载。");
         }
         lastTimedOut = attemptTimedOut;
         lastTransportErr = attemptTimedOut
@@ -1333,70 +1353,102 @@ export function createAppUpdater({
     }
   }
 
-  async function applyVerifiedPayload(payload, { interactive = false, signal } = {}) {
-    if (payload.updateMode === "asar") {
-      updateState({
-        phase: "installing",
-        source: payload.source,
-        updateMode: "asar",
-        assetName: payload.assetName,
-        assetSizeBytes: payload.downloadedBytes,
-        percent: 100,
-        downloadedBytes: payload.downloadedBytes,
-        speedMBps: 0,
-        error: null,
-        message: `v${payload.version} 增量包校验完成，正在替换核心文件并重启 BlushHub…`,
-      });
+  function releaseDetails(candidate) {
+    return {
+      latestVersion: candidate.version,
+      releaseUrl: candidate.releaseUrl,
+      releaseNotes: candidate.releaseNotes,
+      publishedAt: candidate.publishedAt,
+    };
+  }
 
-      await Promise.resolve(
-        applyAsarUpdate({
-          stagedAsarPath: payload.filePath,
-          targetAsarPath: payload.targetAsarPath,
-          appExecPath,
-          parentPid: process.pid,
-        }),
-      );
+  function showReady(staged) {
+    return updateState({
+      ...releaseDetails(staged.candidate),
+      phase: "ready",
+      source: staged.source,
+      updateMode: staged.updateMode,
+      hasUpdate: true,
+      assetName: staged.assetName,
+      assetSizeBytes: staged.downloadedBytes,
+      percent: 100,
+      downloadedBytes: staged.downloadedBytes,
+      speedMBps: 0,
+      error: null,
+      message: `v${staged.version} ${staged.updateMode === "asar" ? "增量更新" : "新版本"}已下载并校验完成，点击「立即重启更新」即可升级。`,
+    });
+  }
 
-      setTimeout(() => {
-        onAppQuit();
-      }, 250);
-
-      return { ok: true, installing: true, updateMode: "asar", status: { ...state } };
+  async function recheckStaged(staged) {
+    try {
+      await recheckInstaller(staged.filePath, staged.downloadedBytes, staged.sha256);
+      if (staged.updateMode === "asar") {
+        const header = await verifyAsarHeader(staged.filePath);
+        if (!header.ok) throw new SecurityIntegrityError(header.error || "增量更新包格式校验未通过，已中止安装。");
+      }
+      return true;
+    } catch (err) {
+      if (err?.code === "ENOENT") {
+        stagedUpdate = null;
+        return false;
+      }
+      await clearStagedUpdate();
+      throw err;
     }
+  }
 
+  async function applyVerifiedPayload(payload, { interactive = false, signal } = {}) {
+    const isAsar = payload.updateMode === "asar";
     updateState({
+      ...releaseDetails(payload.candidate),
       phase: "installing",
       source: payload.source,
-      updateMode: payload.installerKind,
+      updateMode: payload.updateMode,
       assetName: payload.assetName,
       assetSizeBytes: payload.downloadedBytes,
       percent: 100,
       downloadedBytes: payload.downloadedBytes,
       speedMBps: 0,
       error: null,
-      message: `v${payload.version} 下载校验完成，正在启动自动覆盖升级…`,
+      message: isAsar
+        ? `v${payload.version} 增量包校验完成，正在替换核心文件并重启 BlushHub…`
+        : `v${payload.version} 下载校验完成，正在启动自动覆盖升级…`,
     });
 
-    const installerArgs =
-      payload.installerKind === "nsis" && !interactive
+    await beforeApply();
+    signal.throwIfAborted();
+    if (isAsar) {
+      await applyAsarUpdate({
+        stagedAsarPath: payload.filePath,
+        targetAsarPath: payload.targetAsarPath,
+        expectedBytes: payload.downloadedBytes,
+        expectedSha256: payload.sha256,
+        installerDirectory,
+        appExecPath,
+        parentPid: process.pid,
+      });
+    } else {
+      const installerArgs = payload.updateMode === "nsis" && !interactive
         ? ["/S", "--updated", "--force-run"]
         : [];
+      // The file may have changed while waiting for desktop clients to stop.
+      await recheckInstaller(payload.filePath, payload.downloadedBytes, payload.sha256);
+      await launchInstaller(payload, payload.sha256, installerArgs, signal);
+    }
 
-    await launchInstaller(
-      { filePath: payload.filePath, downloadedBytes: payload.downloadedBytes },
-      payload.sha256,
-      installerArgs,
-      signal,
-    );
-
-    setTimeout(() => {
-      onAppQuit();
-    }, 250);
-
-    return { ok: true, installing: true, updateMode: payload.installerKind, status: { ...state } };
+    setTimeout(() => onAppQuit(), 250);
+    return { ok: true, installing: true, updateMode: payload.updateMode, status: { ...state } };
   }
 
-  async function downloadUpdate({ background = false } = {}) {
+  function downloadUpdate({ background = false } = {}) {
+    return runDownload({ stageOnly: true, background });
+  }
+
+  function downloadAndInstall({ interactive = false, skipAsar = false } = {}) {
+    return runDownload({ interactive, skipAsar });
+  }
+
+  async function runDownload({ stageOnly = false, background = false, interactive = false, skipAsar = false }) {
     if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
       return { ok: false, error: "更新正在下载或安装中，请稍候。" };
     }
@@ -1404,110 +1456,85 @@ export function createAppUpdater({
     if (!latestCandidate) {
       const checked = await checkForUpdates({ background });
       if (!checked.ok) return checked;
+      if (checking || activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
+        return { ok: false, error: "正在检查、下载或安装更新，请稍候。" };
+      }
     }
 
-    if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
-      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
-    }
-
-    if (!latestCandidate || compareSemver(latestCandidate.version, state.currentVersion) <= 0) {
+    const candidate = latestCandidate;
+    if (!candidate || compareSemver(candidate.version, state.currentVersion) <= 0) {
       return { ok: true, upToDate: true, status: { ...state } };
     }
 
-    if (stagedUpdate && compareSemver(stagedUpdate.version, latestCandidate.version) >= 0) {
-      const next = updateState({
-        phase: "ready",
-        source: stagedUpdate.source,
-        updateMode: stagedUpdate.updateMode,
-        latestVersion: stagedUpdate.version,
-        hasUpdate: true,
-        assetName: stagedUpdate.assetName,
-        assetSizeBytes: stagedUpdate.downloadedBytes,
-        percent: 100,
-        downloadedBytes: stagedUpdate.downloadedBytes,
-        speedMBps: 0,
-        error: null,
-        message: `v${stagedUpdate.version} ${stagedUpdate.updateMode === "asar" ? "增量更新" : "新版本"}已下载并校验完成，点击「立即重启更新」即可升级。`,
-      });
-      return { ok: true, ready: true, updateMode: stagedUpdate.updateMode, status: next };
+    if (!interactive && !skipAsar && stagedUpdate && compareSemver(stagedUpdate.version, candidate.version) >= 0) {
+      if (!stageOnly) return applyStagedUpdate();
+      return { ok: true, ready: true, updateMode: stagedUpdate.updateMode, status: showReady(stagedUpdate) };
     }
 
-    const asarCheck = await checkAsarEligibility(latestCandidate, { interactive: false });
-    if (activeDownloadCtrl || state.phase === "installing") {
-      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
-    }
-    const hasExeAsset = Boolean(latestCandidate.asset?.downloadUrl);
-
-    if ((!asarCheck.eligible && !hasExeAsset) || process.platform !== "win32") {
-      if (background) {
-        return { ok: false, background: true, status: { ...state } };
-      }
-      if (openExternal && latestCandidate.releaseUrl) {
-        await openExternal(latestCandidate.releaseUrl);
-        return { ok: true, openedBrowser: true, status: { ...state } };
-      }
-      return { ok: false, error: "该版本未附带 Windows 安装程序，请前往 GitHub Release 下载。" };
-    }
-
-    if (!asarCheck.eligible && (!latestCandidate.asset?.sha256 || !SHA256_HEX_RE.test(latestCandidate.asset.sha256))) {
-      const msg = "该更新包缺少有效的 SHA-256 完整性校验摘要，为保证安全已拒绝自动安装，请前往 GitHub 发行页手动下载。";
-      const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
-      return { ok: false, error: msg, status: next };
-    }
-
-    const previousAvailableMessage = state.message;
-    const previousMode = state.updateMode;
+    // Reserve the operation before the first asynchronous eligibility check.
     const ctrl = new AbortController();
     activeDownloadCtrl = ctrl;
-
+    const previousState = state;
     try {
-      let staged = null;
+      const asarCheck = skipAsar ? { eligible: false } : await checkAsarEligibility(candidate, { interactive });
+      ctrl.signal.throwIfAborted();
+      const hasExeAsset = Boolean(candidate.asset?.downloadUrl);
+      if ((!asarCheck.eligible && !hasExeAsset) || process.platform !== "win32") {
+        if (background) throw new Error("该版本未附带可用的 Windows 安装程序。");
+        if (openExternal && candidate.releaseUrl) {
+          await openExternal(candidate.releaseUrl);
+          return { ok: true, openedBrowser: true, status: { ...state } };
+        }
+        return { ok: false, error: "该版本未附带 Windows 安装程序，请前往 GitHub Release 下载。" };
+      }
+
+      async function downloadPayload(asset, targetAsarPath = null) {
+        const isAsar = asset.installerKind === "asar";
+        const downloaded = await downloadVerifiedAsset({
+          asset,
+          candidate,
+          maxBytes: isAsar ? MAX_ASAR_BYTES : MAX_UPDATE_BYTES,
+          updateMode: asset.installerKind,
+          userCtrl: ctrl,
+        });
+        try {
+          if (isAsar) {
+            const header = await verifyAsarHeader(downloaded.filePath);
+            if (!header.ok) throw new SecurityIntegrityError(header.error || "增量更新包格式无效。");
+          }
+          ctrl.signal.throwIfAborted();
+          const payload = {
+            ...downloaded,
+            candidate,
+            version: candidate.version,
+            updateMode: asset.installerKind,
+            sha256: asset.sha256.toLowerCase(),
+            targetAsarPath,
+            assetName: asset.name,
+          };
+          const previous = stagedUpdate;
+          if (stageOnly) {
+            stagedUpdate = payload;
+            if (previous) await rm(previous.filePath, { force: true }).catch(() => {});
+            return { ok: true, ready: true, updateMode: payload.updateMode, status: showReady(payload) };
+          }
+          const applied = await applyVerifiedPayload(payload, { interactive, signal: ctrl.signal });
+          if (previous) await clearStagedUpdate();
+          return applied;
+        } catch (err) {
+          await rm(downloaded.filePath, { force: true }).catch(() => {});
+          throw err;
+        }
+      }
 
       if (asarCheck.eligible) {
-        let asarFilePath = "";
         try {
-          const downloaded = await downloadVerifiedAsset({
-            asset: asarCheck.asarAsset,
-            version: latestCandidate.version,
-            maxBytes: MAX_ASAR_BYTES,
-            updateMode: "asar",
-            userCtrl: ctrl,
-          });
-          asarFilePath = downloaded.filePath;
-
-          const headerCheck = await verifyAsarHeader(asarFilePath);
-          if (!headerCheck.ok) {
-            await rm(asarFilePath, { force: true }).catch(() => {});
-            asarFilePath = "";
-            throw new SecurityIntegrityError(headerCheck.error || "增量更新包格式无效。");
-          }
-
-          if (ctrl.signal.aborted) {
-            await rm(asarFilePath, { force: true }).catch(() => {});
-            throw new Error("已取消更新下载。");
-          }
-
-          staged = {
-            version: latestCandidate.version,
-            updateMode: "asar",
-            installerKind: "asar",
-            filePath: asarFilePath,
-            downloadedBytes: downloaded.downloadedBytes,
-            sha256: asarCheck.asarAsset.sha256.toLowerCase(),
-            source: downloaded.source,
-            targetAsarPath: asarCheck.targetAsarPath,
-            assetName: asarCheck.asarAsset.name,
-          };
-        } catch (asarErr) {
-          if (asarFilePath) {
-            await rm(asarFilePath, { force: true }).catch(() => {});
-          }
-          if (ctrl.signal.aborted || asarErr instanceof SecurityIntegrityError || !hasExeAsset) {
-            throw asarErr;
-          }
+          return await downloadPayload(asarCheck.asarAsset, asarCheck.targetAsarPath);
+        } catch (err) {
+          if (ctrl.signal.aborted || err instanceof SecurityIntegrityError || !hasExeAsset) throw err;
           updateState({
             phase: "downloading",
-            updateMode: latestCandidate.asset.installerKind,
+            updateMode: candidate.asset.installerKind,
             percent: 0,
             downloadedBytes: 0,
             speedMBps: 0,
@@ -1516,85 +1543,36 @@ export function createAppUpdater({
           });
         }
       }
-
-      if (!staged) {
-        const asset = latestCandidate.asset;
-        const downloaded = await downloadVerifiedAsset({
-          asset,
-          version: latestCandidate.version,
-          maxBytes: MAX_UPDATE_BYTES,
-          updateMode: asset.installerKind,
-          userCtrl: ctrl,
-        });
-        staged = {
-          version: latestCandidate.version,
-          updateMode: asset.installerKind,
-          installerKind: asset.installerKind,
-          filePath: downloaded.filePath,
-          downloadedBytes: downloaded.downloadedBytes,
-          sha256: asset.sha256.toLowerCase(),
-          source: downloaded.source,
-          targetAsarPath: null,
-          assetName: asset.name,
-        };
-      }
-
-      const prevPath = stagedUpdate?.filePath;
-      stagedUpdate = staged;
-      if (prevPath && prevPath !== staged.filePath) {
-        await rm(prevPath, { force: true }).catch(() => {});
-      }
-
-      const next = updateState({
-        phase: "ready",
-        source: staged.source,
-        updateMode: staged.updateMode,
-        latestVersion: staged.version,
-        hasUpdate: true,
-        assetName: staged.assetName,
-        assetSizeBytes: staged.downloadedBytes,
-        percent: 100,
-        downloadedBytes: staged.downloadedBytes,
-        speedMBps: 0,
-        error: null,
-        message: `v${staged.version} ${staged.updateMode === "asar" ? "增量更新" : "新版本"}已下载并校验完成，点击「立即重启更新」即可升级。`,
-      });
-      return { ok: true, ready: true, updateMode: staged.updateMode, status: next };
+      return await downloadPayload(candidate.asset);
     } catch (err) {
-      if (ctrl.signal.aborted) {
-        const next = updateState({
-          phase: latestCandidate ? "available" : "idle",
-          percent: null,
-          error: null,
-          message: "已取消本次更新下载。",
-        });
-        return { ok: false, canceled: true, error: "已取消更新下载。", status: next };
+      if (!(err instanceof SecurityIntegrityError) && stagedUpdate && (background || ctrl.signal.aborted)) {
+        try {
+          await recheckStaged(stagedUpdate);
+        } catch (verifyErr) {
+          const error = verifyErr.message;
+          const status = updateState({ phase: "error", percent: null, error, message: "" });
+          return { ok: false, error, status };
+        }
       }
-      if (background && !(err instanceof SecurityIntegrityError)) {
-        const next = updateState({
-          phase: latestCandidate ? "available" : "idle",
-          updateMode: previousMode,
-          percent: null,
-          downloadedBytes: 0,
-          speedMBps: 0,
-          error: null,
-          message: previousAvailableMessage || (latestCandidate ? `发现新版本 v${latestCandidate.version}，点击即可下载更新。` : ""),
-        });
-        const msg = err instanceof Error ? err.message : "后台下载更新失败。";
-        return { ok: false, background: true, error: msg, status: next };
+      const msg = err instanceof Error ? err.message : "下载或启动更新程序失败。";
+      if (!(err instanceof SecurityIntegrityError)) {
+        if (ctrl.signal.aborted) {
+          const status = stagedUpdate ? showReady(stagedUpdate) : updateState({
+            phase: "available", percent: null, error: null, message: "已取消本次更新下载。",
+          });
+          return { ok: false, canceled: true, error: "已取消更新下载。", status };
+        }
+        if (background) {
+          const status = stagedUpdate ? showReady(stagedUpdate) : updateState({
+            ...previousState, phase: "available", percent: null, downloadedBytes: 0, speedMBps: 0, error: null,
+          });
+          return { ok: false, background: true, error: msg, status };
+        }
       }
-      if (err && typeof err === "object" && "timedOut" in err && err.timedOut) {
-        const msg = "更新包下载长时间无响应（已超时），请检查网络或代理后重试。";
-        const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
-        return { ok: false, error: msg, status: next };
-      }
-      const msg = err instanceof Error ? err.message : "下载更新包失败。";
-      const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
-      return { ok: false, error: msg, status: next };
+      const status = updateState({ phase: "error", percent: null, error: msg, message: "" });
+      return { ok: false, error: msg, status };
     } finally {
-      if (activeDownloadCtrl === ctrl) {
-        activeDownloadCtrl = null;
-      }
+      if (activeDownloadCtrl === ctrl) activeDownloadCtrl = null;
     }
   }
 
@@ -1611,22 +1589,9 @@ export function createAppUpdater({
     activeDownloadCtrl = ctrl;
 
     try {
-      try {
-        await recheckInstaller(staged.filePath, staged.downloadedBytes, staged.sha256);
-        if (staged.updateMode === "asar") {
-          const headerCheck = await verifyAsarHeader(staged.filePath);
-          if (!headerCheck.ok) {
-            throw new SecurityIntegrityError(headerCheck.error || "增量更新包格式校验未通过，已中止安装。");
-          }
-        }
-      } catch (verifyErr) {
-        if (verifyErr?.code === "ENOENT") {
-          stagedUpdate = null;
-          activeDownloadCtrl = null;
-          return downloadAndInstall({ interactive });
-        }
-        await clearStagedUpdate({ removeFile: true });
-        throw verifyErr;
+      if (!await recheckStaged(staged)) {
+        activeDownloadCtrl = null;
+        return downloadAndInstall({ interactive });
       }
 
       if (staged.updateMode === "asar") {
@@ -1635,13 +1600,20 @@ export function createAppUpdater({
           stagedUpdate = null;
           return applied;
         } catch (applyErr) {
-          await clearStagedUpdate({ removeFile: true });
-          const hasExeAsset = Boolean(latestCandidate?.asset?.downloadUrl);
+          await clearStagedUpdate();
+          const hasExeAsset = Boolean(staged.candidate.asset?.downloadUrl);
           if (ctrl.signal.aborted || applyErr instanceof SecurityIntegrityError || !hasExeAsset) {
             throw applyErr;
           }
+          latestCandidate = staged.candidate;
+          updateState({
+            phase: "available",
+            updateMode: staged.candidate.asset.installerKind,
+            error: null,
+            message: "增量更新启动失败，正在自动切换完整安装包升级…",
+          });
           activeDownloadCtrl = null;
-          return downloadAndInstall({ interactive });
+          return downloadAndInstall({ interactive, skipAsar: true });
         }
       }
 
@@ -1649,7 +1621,7 @@ export function createAppUpdater({
       stagedUpdate = null;
       return applied;
     } catch (err) {
-      if (ctrl.signal.aborted) {
+      if (ctrl.signal.aborted && !(err instanceof SecurityIntegrityError)) {
         const next = updateState({
           phase: stagedUpdate ? "ready" : latestCandidate ? "available" : "idle",
           percent: stagedUpdate ? 100 : null,
@@ -1659,168 +1631,6 @@ export function createAppUpdater({
         return { ok: false, canceled: true, error: "已取消本次更新。", status: next };
       }
       const msg = err instanceof Error ? err.message : "启动更新程序失败。";
-      const next = updateState({
-        phase: "error",
-        percent: null,
-        error: msg,
-        message: "",
-      });
-      return { ok: false, error: msg, status: next };
-    } finally {
-      if (activeDownloadCtrl === ctrl) {
-        activeDownloadCtrl = null;
-      }
-    }
-  }
-
-  async function downloadAndInstall({ interactive = false } = {}) {
-    if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
-      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
-    }
-
-    if (!latestCandidate) {
-      const checked = await checkForUpdates();
-      if (!checked.ok) return checked;
-    }
-
-    if (activeDownloadCtrl || state.phase === "downloading" || state.phase === "installing") {
-      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
-    }
-
-    if (!latestCandidate || compareSemver(latestCandidate.version, state.currentVersion) <= 0) {
-      return { ok: true, upToDate: true, status: { ...state } };
-    }
-
-    if (!interactive && stagedUpdate && compareSemver(stagedUpdate.version, latestCandidate.version) >= 0) {
-      return applyStagedUpdate({ interactive: false });
-    }
-
-    const asarCheck = await checkAsarEligibility(latestCandidate, { interactive });
-    if (activeDownloadCtrl || state.phase === "installing") {
-      return { ok: false, error: "更新正在下载或安装中，请稍候。" };
-    }
-    const hasExeAsset = Boolean(latestCandidate.asset?.downloadUrl);
-
-    if ((!asarCheck.eligible && !hasExeAsset) || process.platform !== "win32") {
-      if (openExternal && latestCandidate.releaseUrl) {
-        await openExternal(latestCandidate.releaseUrl);
-        return { ok: true, openedBrowser: true, status: { ...state } };
-      }
-      return { ok: false, error: "该版本未附带 Windows 安装程序，请前往 GitHub Release 下载。" };
-    }
-
-    if (!asarCheck.eligible && (!latestCandidate.asset?.sha256 || !SHA256_HEX_RE.test(latestCandidate.asset.sha256))) {
-      const msg = "该更新包缺少有效的 SHA-256 完整性校验摘要，为保证安全已拒绝自动安装，请前往 GitHub 发行页手动下载。";
-      const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
-      return { ok: false, error: msg, status: next };
-    }
-
-    // Reserve the download before starting any network or disk writes.
-    const ctrl = new AbortController();
-    activeDownloadCtrl = ctrl;
-
-    try {
-      // 1. Prefer lightweight app.asar hot-update when eligible, falling back to full NSIS on transport/apply failure.
-      if (asarCheck.eligible) {
-        let asarFilePath = "";
-        try {
-          const downloaded = await downloadVerifiedAsset({
-            asset: asarCheck.asarAsset,
-            version: latestCandidate.version,
-            maxBytes: MAX_ASAR_BYTES,
-            updateMode: "asar",
-            userCtrl: ctrl,
-          });
-          asarFilePath = downloaded.filePath;
-
-          const headerCheck = await verifyAsarHeader(asarFilePath);
-          if (!headerCheck.ok) {
-            await rm(asarFilePath, { force: true }).catch(() => {});
-            asarFilePath = "";
-            throw new Error(headerCheck.error || "增量更新包格式无效。");
-          }
-
-          if (ctrl.signal.aborted) {
-            await rm(asarFilePath, { force: true }).catch(() => {});
-            throw new Error("已取消更新下载。");
-          }
-
-          await clearStagedUpdate({ removeFile: true });
-          return await applyVerifiedPayload(
-            {
-              version: latestCandidate.version,
-              updateMode: "asar",
-              installerKind: "asar",
-              filePath: asarFilePath,
-              downloadedBytes: downloaded.downloadedBytes,
-              sha256: asarCheck.asarAsset.sha256.toLowerCase(),
-              source: downloaded.source,
-              targetAsarPath: asarCheck.targetAsarPath,
-              assetName: asarCheck.asarAsset.name,
-            },
-            { interactive: false, signal: ctrl.signal },
-          );
-        } catch (asarErr) {
-          if (asarFilePath) {
-            await rm(asarFilePath, { force: true }).catch(() => {});
-          }
-          if (ctrl.signal.aborted || asarErr instanceof SecurityIntegrityError || !hasExeAsset) {
-            throw asarErr;
-          }
-          // Seamlessly fall back to full NSIS installer when incremental package is unavailable or cannot be applied.
-          updateState({
-            phase: "downloading",
-            updateMode: latestCandidate.asset.installerKind,
-            percent: 0,
-            downloadedBytes: 0,
-            speedMBps: 0,
-            error: null,
-            message: "增量更新暂不可用，正在自动切换完整安装包升级…",
-          });
-        }
-      }
-
-      // 2. Full Windows installer (NSIS / Portable)
-      const asset = latestCandidate.asset;
-      const downloaded = await downloadVerifiedAsset({
-        asset,
-        version: latestCandidate.version,
-        maxBytes: MAX_UPDATE_BYTES,
-        updateMode: asset.installerKind,
-        userCtrl: ctrl,
-      });
-
-      await clearStagedUpdate({ removeFile: true });
-      return await applyVerifiedPayload(
-        {
-          version: latestCandidate.version,
-          updateMode: asset.installerKind,
-          installerKind: asset.installerKind,
-          filePath: downloaded.filePath,
-          downloadedBytes: downloaded.downloadedBytes,
-          sha256: asset.sha256.toLowerCase(),
-          source: downloaded.source,
-          targetAsarPath: null,
-          assetName: asset.name,
-        },
-        { interactive, signal: ctrl.signal },
-      );
-    } catch (err) {
-      if (err && typeof err === "object" && "timedOut" in err && err.timedOut) {
-        const msg = "更新包下载长时间无响应（已超时），请检查网络或代理后重试。";
-        const next = updateState({ phase: "error", percent: null, error: msg, message: "" });
-        return { ok: false, error: msg, status: next };
-      }
-      if (ctrl.signal.aborted) {
-        const next = updateState({
-          phase: latestCandidate ? "available" : "idle",
-          percent: null,
-          error: null,
-          message: "已取消本次更新下载。",
-        });
-        return { ok: false, canceled: true, error: "已取消更新下载。", status: next };
-      }
-      const msg = err instanceof Error ? err.message : "下载或启动更新程序失败。";
       const next = updateState({
         phase: "error",
         percent: null,

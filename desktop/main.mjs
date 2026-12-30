@@ -290,6 +290,9 @@ async function startBlushHub() {
     appExecPath: process.execPath,
     portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE || "",
     installerDirectory: join(userData, "updates"),
+    beforeApply: async () => {
+      if (clients.busy()) await clients.waitForIdle(5000);
+    },
     openInstaller: (path) => shell.openPath(path),
     openExternal: (url) => shell.openExternal(url),
     onAppQuit: () => app.quit(),
