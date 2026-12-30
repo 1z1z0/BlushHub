@@ -27,6 +27,7 @@ import {
   type BalanceUnit,
   isClaudeSafeModelId,
   modelMatchesClient,
+  restartFeedback,
   type AntigravityWireProtocol,
   type CatalogData,
   type CatalogGroup,
@@ -34,12 +35,12 @@ import {
   type ClaudeDesktopMode,
   type ClaudeDesktopProxyStatus,
   type ClientId,
+  type ClientProcessStatus,
   type CodexI18nResult,
   type CodexReasoningEffort,
   type ImportToolConfigPayload,
   type InstallProgressEvent,
   type InstallerTarget,
-  type ToastInput,
   type ToolSelectionsMap,
   type ToolsInspectionResult,
   type UserProfile,
@@ -54,13 +55,16 @@ const BRAND_ICONS: Record<"openai" | "anthropic" | "google", string> = {
 
 const EMPTY_SENTINEL = "__none__";
 
-function CodexI18nPanel() {
+function CodexI18nPanel({ busy, setBusy, active, onChanged }: {
+  busy: boolean;
+  setBusy: (value: boolean) => void;
+  active?: boolean;
+  onChanged: () => Promise<void>;
+}) {
   const [report, setReport] = useState<CodexI18nResult>();
-  const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [confirm, setConfirm] = useState(false);
   const { network, cache, backup, running, locked, storage } = report ?? {};
-  const blocked = busy || running || locked;
 
   async function run(action: "check" | "fix" | "restore" | "move") {
     setConfirm(false);
@@ -74,13 +78,15 @@ function CodexI18nPanel() {
             ? await window.blushHub.moveCodexToSystemDrive()
             : await window.blushHub.restoreCodexI18nBackup();
         const sysDrive = result.storage?.systemDrive || storage?.systemDrive || "C:";
-        setMessage(result.error || (action === "restore" ? "已还原本地存储，请重新打开 Codex。" :
+        const detail = !result.ok ? result.error || "操作未完成，请重试。" : (action === "restore" ? "已还原本地存储。" :
           action === "move"
             ? (result.unchanged
               ? `Codex 已位于系统盘（${sysDrive}），无需迁移。`
-              : `已将 Codex 迁移至系统盘（${sysDrive}）。请启动一次 Codex（确认登录）后从托盘彻底退出，再点击「检测」和「一键修复中文」。`)
+              : `已将 Codex 迁移至系统盘（${sysDrive}）。请在 Codex 中确认登录后重新检测并修复中文。`)
             : (result.unchanged ? "缓存已启用。" : "已备份并写入缓存。") +
-              "请重启 Codex，必要时在 Settings → General → Language 中选择简体中文。"));
+              "必要时请在 Settings → General → Language 中选择简体中文。");
+        setMessage(detail + restartFeedback(result.restartResult, "codex", result.ok));
+        void onChanged().catch(() => {});
       }
       setReport(await window.blushHub.diagnoseCodexI18n());
     } catch {
@@ -94,7 +100,7 @@ function CodexI18nPanel() {
     <div className={s.groupRow}>
       <div className={s.rowCopy} aria-live="polite">
         <span className={s.rowTitle}>中文界面修复（DNS 污染绕过）</span>
-        <span className={s.rowDesc}>自动备份并更新本地语言开关。联网刷新可能覆盖修复，操作前请退出 Codex 桌面端。</span>
+        <span className={s.rowDesc}>自动备份并更新本地语言开关。联网刷新可能覆盖修复。</span>
         {report && (
           <div className={s.rowTitleLine}>
             <span className={s.statusChip} title={report.dir ?? undefined}>
@@ -122,7 +128,7 @@ function CodexI18nPanel() {
             </span>
           </div>
         )}
-        {(running || locked) && <span className={s.hintNote}>Codex 正在运行或数据被占用，请从托盘退出后重新检测。</span>}
+        {(active || running || locked) && <span className={s.hintNote}>请先保存工作。操作时会安全关闭运行中的 Codex，等待数据锁释放，完成后自动重新打开。</span>}
         {!storage?.crossDrive && storage?.defaultVolumeIsSystem === false && report?.code === "NOT_FOUND" && (
           <span className={s.hintNote}>
             提示：当前 Windows「新应用默认保存位置」为 {storage.defaultVolume || "非系统盘"}。通过 BlushHub 安装 Codex 时会自动部署到系统盘（{storage.systemDrive || "C:"}）；若从微软商店安装，请先改回系统盘以免触发跨盘 EXDEV 导致无法缓存。
@@ -135,13 +141,13 @@ function CodexI18nPanel() {
       <div className={s.rowControls}>
         {confirm ? <>
           <Button variant="soft" color="gray" onClick={() => setConfirm(false)}>取消</Button>
-          <Button color="red" onClick={() => void run("restore")}>确认还原</Button>
+          <Button color="red" disabled={busy} onClick={() => void run("restore")}>确认还原</Button>
         </> : <>
           <Button variant="soft" color="gray" disabled={busy} onClick={() => void run("check")}>
             {busy ? <Spinner size="1" /> : <RefreshCw size={14} />}检测
           </Button>
           {storage?.crossDrive && storage.canMovePackage && (
-            <Button disabled={blocked} onClick={() => void run("move")}>
+            <Button disabled={busy} onClick={() => void run("move")}>
               迁移到 {storage.systemDrive || "C:"} 盘
             </Button>
           )}
@@ -155,8 +161,8 @@ function CodexI18nPanel() {
               打开存储设置
             </Button>
           )}
-          <Button disabled={blocked || report?.ok === false} onClick={() => void run("fix")}>一键修复中文</Button>
-          <Button variant="soft" color="gray" disabled={blocked || !backup} onClick={() => setConfirm(true)}>
+          <Button disabled={busy || !!storage?.crossDrive || (report?.ok === false && !running && !locked)} onClick={() => void run("fix")}>一键修复中文</Button>
+          <Button variant="soft" color="gray" disabled={busy || !backup} onClick={() => setConfirm(true)}>
             <RotateCcw size={14} />还原备份
           </Button>
         </>}
@@ -174,7 +180,7 @@ export interface InstallDrawerState {
   lines: string[];
 }
 
-export type ClientBusyAction = "importing" | "restoring" | "clearing";
+export type ClientBusyAction = "importing" | "restoring" | "clearing" | "opening" | "restarting";
 
 interface ToolsViewProps {
   unit: BalanceUnit;
@@ -199,7 +205,9 @@ interface ToolsViewProps {
   onHideInstallDrawer: () => void;
   onToggleClaudeDesktopProxy: (action: "start" | "stop") => Promise<void>;
   onGotoRecharge: (tab: "recharge" | "redeem") => void;
-  onShowToast: (toast: ToastInput) => void;
+  autoRestartClients: boolean;
+  onRestartTool: (clientId: ClientId, restart: boolean) => Promise<void>;
+  onToolsChanged: () => Promise<void>;
 }
 
 function dedupeCompatibleModels(
@@ -251,9 +259,38 @@ export function ToolsView({
   onHideInstallDrawer,
   onToggleClaudeDesktopProxy,
   onGotoRecharge,
-  onShowToast,
+  autoRestartClients,
+  onRestartTool,
+  onToolsChanged,
 }: ToolsViewProps) {
   const [togglingProxy, setTogglingProxy] = useState(false);
+  const [codexBusy, setCodexBusy] = useState(false);
+  const [processes, setProcesses] = useState<Record<ClientId, ClientProcessStatus>>();
+  useEffect(() => {
+    setProcesses(undefined);
+    if (inspection?.runtime?.platform !== "win32") return;
+    let disposed = false;
+    let pending = false;
+    async function refreshProcesses() {
+      if (document.hidden || pending) return;
+      pending = true;
+      try {
+        const next = await window.blushHub.inspectClientProcesses();
+        if (!disposed) setProcesses(next);
+      } catch {
+        // Keep the last successful inspection and retry on the next tick.
+      } finally {
+        pending = false;
+      }
+    }
+    const timer = window.setInterval(refreshProcesses, 5000);
+    document.addEventListener("visibilitychange", refreshProcesses);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", refreshProcesses);
+    };
+  }, [inspection]);
   const logPreRef = useRef<HTMLPreElement>(null);
 
   useEffect(() => {
@@ -271,13 +308,6 @@ export function ToolsView({
       : `已同步 ${catalog.groups.length} 个可用模型分组 · 共 ${totalModels} 款模型可供一键导入`;
   } else if (safeCatalogError) {
     catalogSummary = safeCatalogError;
-  }
-
-  async function handleLaunch(target: InstallerTarget) {
-    const res = await window.blushHub.launchTool(target);
-    if (!res?.ok) {
-      onShowToast({ message: res?.error || "打开客户端失败。", tone: "error" });
-    }
   }
 
   async function handleProxyToggle(action: "start" | "stop") {
@@ -311,7 +341,7 @@ export function ToolsView({
             type="button"
             variant="soft"
             color="gray"
-            disabled={togglingProxy || Object.keys(busyClients).length > 0}
+            disabled={codexBusy || togglingProxy || Object.keys(busyClients).length > 0}
             onClick={() => void onRestoreClient("all", "official")}
           >
             <RotateCcw size={14} />
@@ -353,6 +383,11 @@ export function ToolsView({
         const clientId = spec.id;
         const installTarget = spec.installTarget;
         const toolData = inspection?.tools?.[clientId];
+        const status = processes?.[clientId] ?? toolData?.processStatus;
+        const lingering = status?.appServerRunning && !status.desktopRunning;
+        const busy = Boolean(busyClients[clientId]) || (clientId === "codex" && codexBusy) ||
+          (clientId === "claude-desktop" && togglingProxy);
+        const launching = busyClients[clientId] === "opening" || busyClients[clientId] === "restarting";
         const cfg = toolData?.config;
 
         const agyProtocol: AntigravityWireProtocol =
@@ -540,6 +575,12 @@ export function ToolsView({
                     <span className={s.statusDot} data-tone={installTone} />
                     <span>{installLabel}</span>
                   </span>
+                  {(status?.supported || status?.error) && (
+                    <span className={s.statusChip} title={status.error}>
+                      <span className={s.statusDot} data-tone={status.error || lingering ? "warn" : status.running ? "ok" : undefined} />
+                      {status.error ? "状态未知" : lingering ? "app-server 后台残留" : status.running ? "运行中" : "未运行"}
+                    </span>
+                  )}
                   {hasBundledOffline && (
                     <span className={s.statusChip}>
                       <span className={s.statusDot} data-tone="ok" />
@@ -593,11 +634,11 @@ export function ToolsView({
                   type="button"
                   variant="soft"
                   color="gray"
-                  disabled={!toolData?.installed}
-                  onClick={() => void handleLaunch(installTarget)}
+                  disabled={busy || isInstallingThis || (!toolData?.installed && !status?.running)}
+                  onClick={() => void onRestartTool(clientId, Boolean(status?.running))}
                 >
-                  <Play size={14} />
-                  打开
+                  {launching ? <Spinner size="1" /> : status?.running ? <RefreshCw size={14} /> : <Play size={14} />}
+                  {launching ? (busyClients[clientId] === "restarting" ? "重启中…" : "打开中…") : status?.running ? "重启" : "打开"}
                 </Button>
                 <Button
                   type="button"
@@ -611,7 +652,7 @@ export function ToolsView({
               </div>
             </div>
 
-            {clientId === "codex" && <CodexI18nPanel />}
+            {clientId === "codex" && <CodexI18nPanel busy={busy} setBusy={setCodexBusy} active={status?.running} onChanged={onToolsChanged} />}
 
             {/* Inline Download & Install Progress */}
             {showDrawerHere && (
@@ -700,8 +741,8 @@ export function ToolsView({
                     </div>
                     <span className={s.hintNote}>
                       {cdWillUseProxy
-                        ? "当前模型槽位包含非 claude-* 模型或选择了本地路由，将通过 127.0.0.1 代理自动映射并透传 SSE 流；导入后请重启 Claude 桌面端使 3p 配置生效。"
-                        : "所有已选模型均为合法 claude-* 名称，直连模式无需 BlushHub 常驻后台；导入后请重启 Claude 桌面端生效。"}
+                        ? "当前模型槽位包含非 claude-* 模型或选择了本地路由，将通过 127.0.0.1 代理自动映射并透传 SSE 流。"
+                        : "所有已选模型均为合法 claude-* 名称，直连模式无需 BlushHub 常驻后台。"}
                     </span>
                   </div>
 
@@ -948,7 +989,7 @@ export function ToolsView({
                         })}
                       </div>
                       <span className={s.hintNote}>
-                        勾选的模型会写入 blushhub-model-catalog.json 并直接显示在 Codex 桌面端模型下拉框中；导入后请重启 Codex 桌面端（及 codex app-server）。
+                        勾选的模型会写入 blushhub-model-catalog.json 并显示在 Codex 桌面端模型下拉框中。
                       </span>
                     </div>
                   )}
@@ -1372,6 +1413,14 @@ export function ToolsView({
                   <code className={s.codeBadge}>{spec.configLabel}</code>
                   {backupNote && <span className={`${s.rowDesc} ${s.tabular}`}>· {backupNote}</span>}
                 </div>
+                <span className={s.rowDesc}>
+                  {clientId === "claude-code" ? "配置变更后请新开终端使用 Claude Code。"
+                    : autoRestartClients && inspection?.runtime?.platform === "win32"
+                      ? clientId === "codex"
+                        ? "请先保存工作。变更配置时将自动重启运行中的 Codex 桌面端及其 app-server。"
+                        : "请先保存工作。变更配置时将自动重启运行中的桌面客户端。"
+                      : "变更配置后请手动重启运行中的桌面客户端。"}
+                </span>
               </div>
 
               <div className={s.rowControls}>
@@ -1380,7 +1429,7 @@ export function ToolsView({
                     type="button"
                     variant="soft"
                     color="gray"
-                    disabled={Boolean(busyClients[clientId])}
+                    disabled={busy}
                     onClick={() => void onRestoreClient(clientId, "backup")}
                   >
                     <RotateCcw size={14} />
@@ -1392,14 +1441,14 @@ export function ToolsView({
                   type="button"
                   variant="soft"
                   color="gray"
-                  disabled={Boolean(busyClients[clientId]) || (clientId === "claude-desktop" && togglingProxy)}
+                  disabled={busy}
                   onClick={() => void onRestoreClient(clientId, "official")}
                 >
                   {busyClients[clientId] === "clearing" ? "正在清空…" : "切回官方配置"}
                 </Button>
                 <Button
                   type="button"
-                  disabled={!canSubmit || Boolean(busyClients[clientId])}
+                  disabled={!canSubmit || busy}
                   onClick={() => {
                     const payload = buildPayload();
                     if (payload) void onImportClient(payload, spec.title);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Button, SegmentedControl, TextField } from "@radix-ui/themes";
+import { Button, SegmentedControl, Switch, TextField } from "@radix-ui/themes";
 import { ArrowDownToLine, ExternalLink, FolderOpen, KeyRound, LogOut, RefreshCw, Trash2, X } from "lucide-react";
 import type {
   AppUpdateStatus,
@@ -38,6 +38,19 @@ export function SettingsView({
   const [savingKey, setSavingKey] = useState(false);
   const [savingOrigin, setSavingOrigin] = useState(false);
   const [savingManifest, setSavingManifest] = useState(false);
+  const [savingRestart, setSavingRestart] = useState(false);
+
+  async function handleAutoRestart(autoRestartClients: boolean) {
+    setSavingRestart(true);
+    try {
+      const res = await window.blushHub.updateSettings({ autoRestartClients });
+      onShowToast(res.ok
+        ? { message: autoRestartClients ? "已开启桌面客户端自动重启。" : "已关闭自动重启，配置变更后请手动重启客户端。" }
+        : { message: res.error || "自动重启设置保存失败。", tone: "error" });
+    } finally {
+      setSavingRestart(false);
+    }
+  }
   const [signOutArmed, setSignOutArmed] = useState(false);
   const armTimerRef = useRef<number | undefined>(undefined);
 
@@ -297,6 +310,18 @@ export function SettingsView({
       <div className={s.sectionBlock}>
         <h2 className={s.sectionHeading}>导入密钥与网关站点</h2>
         <div className={s.group}>
+          <div className={s.groupRow}>
+            <div className={s.rowCopy}>
+              <span className={s.rowTitle} id="autoRestartLabel">配置变更后自动重启运行中的桌面客户端</span>
+              <span className={s.rowDesc}>适用于 Windows 上的配置导入、还原、切回官方和 Claude 本地路由切换。不会关闭终端。Codex 中文修复与迁移会单独处理重启。</span>
+            </div>
+            <Switch
+              aria-labelledby="autoRestartLabel"
+              checked={settings?.autoRestartClients ?? true}
+              disabled={!settings || savingRestart}
+              onCheckedChange={(value) => void handleAutoRestart(value)}
+            />
+          </div>
           <div className={s.groupRow}>
             <div className={s.rowCopy}>
               <span className={s.rowTitle}>自定义持久 API Key（可选）</span>

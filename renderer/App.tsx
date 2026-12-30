@@ -31,9 +31,11 @@ import {
   defaultBalanceUnit,
   formatBalance,
   modelMatchesClient,
+  restartFeedback,
   type ActiveView,
   type AppUpdateStatus,
   type AuthStatus,
+  type BasicActionResult,
   type CatalogData,
   type ClaudeDesktopProxyStatus,
   type ClientId,
@@ -775,6 +777,36 @@ export function App() {
     showToast({ message: "已发送终止安装指令。" });
   }, [showToast]);
 
+  const handleRestartTool = useCallback(
+    async (clientId: ClientId, restart: boolean) => {
+      const gen = authGenRef.current;
+      const action = restart ? "重启" : "打开";
+      setBusyClients(prev => ({ ...prev, [clientId]: restart ? "restarting" : "opening" }));
+      try {
+        const result: BasicActionResult & { inspection?: ToolsInspectionResult } = restart && clientId !== "claude-code"
+          ? await window.blushHub.restartTool(clientId)
+          : await window.blushHub.launchTool(clientId);
+        if (authGenRef.current !== gen) return;
+        if (result.inspection?.ok) setInspection(result.inspection);
+        if (!result.ok) {
+          showToast({ heading: action + "客户端失败", message: result.error || "请重试。", tone: "error" });
+          return;
+        }
+        showToast({ message: `已${action}桌面客户端。`, tone: "success" });
+        if (!result.inspection?.ok) void refreshToolsOnly().catch(() => {});
+      } catch {
+        showToast({ message: `${action}客户端失败，请重试。`, tone: "error" });
+      } finally {
+        setBusyClients(prev => {
+          const next = { ...prev };
+          delete next[clientId];
+          return next;
+        });
+      }
+    },
+    [refreshToolsOnly, showToast],
+  );
+
   const handleImportClient = useCallback(
     async (payload: ImportToolConfigPayload, title: string) => {
       const clientId = payload.clientId;
@@ -786,7 +818,7 @@ export function App() {
         if (!res?.ok) {
           showToast({
             heading: "配置导入未完成",
-            message: res?.error || "请检查网络或分组权限。",
+            message: (res?.error || "请检查网络或分组权限。") + restartFeedback(res?.restartResult, clientId, false),
             tone: "error",
           });
           return;
@@ -798,12 +830,12 @@ export function App() {
             : res.keyMode === "custom_key"
               ? "已使用自定义持久 API Key"
               : "已自动适配桌面复合密钥与分组头路由";
-        const extraHint = res.restartHint || `重启或新建终端即可直接使用 ${payload.modelId}。`;
+        const extraHint = (res.restartHint || "") + restartFeedback(res.restartResult, clientId);
         const prefWarn = res.preferencesWarning ? `（${res.preferencesWarning}）` : "";
         showToast({
           heading: `${title} 配置导入成功`,
           message: `${keyHint}。${extraHint}${prefWarn}`,
-          tone: "success",
+          tone: res.restartResult?.ok === false ? "info" : "success",
           duration: 5_500,
         });
       } finally {
@@ -836,7 +868,7 @@ export function App() {
         if (!res?.ok) {
           showToast({
             heading: official ? "切回官方配置失败" : "还原失败",
-            message: res?.error || "无法恢复配置。",
+            message: (res?.error || "无法恢复配置。") + restartFeedback(res?.restartResult, target, false),
             tone: "error",
           });
           return;
@@ -845,12 +877,10 @@ export function App() {
         const proxyWarning = res.proxyCredentialsCleared === false;
         showToast({
           heading: official ? `${title}已切回官方配置` : `已还原 ${title} 配置`,
-          message: proxyWarning
-            ? "Claude 桌面端本地代理凭据未完全清除，请重试。"
-            : official
-              ? "请重启相关客户端或终端，按提示登录官方账号。"
-              : `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`,
-          tone: proxyWarning ? "info" : "success",
+          message: (proxyWarning ? "Claude 桌面端本地代理凭据未完全清除，请重试。" : "") +
+            restartFeedback(res.restartResult, target) +
+            (official ? "请按提示登录官方账号。" : `已恢复至 ${formatDateTime(res.restoredFrom)} 的备份快照。`),
+          tone: proxyWarning || res.restartResult?.ok === false ? "info" : "success",
         });
       } finally {
         setBusyClients((prev) => {
@@ -870,15 +900,16 @@ export function App() {
       if (!res?.ok) {
         showToast({
           heading: action === "start" ? "启动本地路由失败" : "停止本地路由失败",
-          message: res?.error || "请先为 Claude 桌面端导入本地路由配置。",
+          message: (res?.error || "请先为 Claude 桌面端导入本地路由配置。") + restartFeedback(res?.restartResult, "claude-desktop", false),
           tone: "error",
         });
         return;
       }
       await refreshToolsOnly();
       showToast({
-        message: action === "start" ? "Claude 桌面端本地路由代理已启动。" : "Claude 桌面端本地路由代理已停止。",
-        tone: "success",
+        message: (action === "start" ? "Claude 桌面端本地路由代理已启动。" : "Claude 桌面端本地路由代理已停止。") +
+          restartFeedback(res.restartResult, "claude-desktop"),
+        tone: res.restartResult?.ok === false ? "info" : "success",
       });
     },
     [refreshToolsOnly, showToast],
@@ -1169,6 +1200,9 @@ export function App() {
                     installDrawer={installDrawer}
                     drafts={drafts}
                     busyClients={busyClients}
+                    autoRestartClients={settings?.autoRestartClients ?? true}
+                    onRestartTool={handleRestartTool}
+                    onToolsChanged={refreshToolsOnly}
                     onUpdateDraft={handleUpdateDraft}
                     onImportClient={handleImportClient}
                     onRestoreClient={handleRestoreClient}
@@ -1181,7 +1215,6 @@ export function App() {
                     }
                     onToggleClaudeDesktopProxy={handleToggleClaudeDesktopProxy}
                     onGotoRecharge={(tab) => openRechargeTab(tab)}
-                    onShowToast={showToast}
                   />
                 )}
                 {activeView === "gpt-topup" && (

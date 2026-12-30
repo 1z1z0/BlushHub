@@ -111,6 +111,7 @@ export interface ToolSelectionsMap {
 }
 
 export interface PublicSettings {
+  autoRestartClients: boolean;
   theme: ThemePreference;
   npmRegistry: string;
   authBaseUrlOverride: string;
@@ -214,7 +215,43 @@ export interface BundledInstallerInfo {
   fileName?: string | null;
 }
 
+export interface ClientProcessStatus {
+  supported: boolean;
+  running: boolean;
+  desktopRunning: boolean;
+  appServerRunning: boolean;
+  desktopCount: number;
+  appServerCount: number;
+  error?: string;
+}
+
+export interface ClientRestartResult extends BasicActionResult {
+  supported: boolean;
+  attempted: boolean;
+  wasRunning: boolean;
+  restarted: boolean;
+  stoppedAppServerCount: number;
+  skippedReason?: "disabled" | "unsupported" | "not_running";
+}
+
+export interface ToolRestartActionResult extends ClientRestartResult {
+  inspection?: ToolsInspectionResult;
+}
+
+export function restartFeedback(result?: ClientRestartResult, target: ClientId | "all" = "codex", success = true) {
+  const cli = "请新开终端使用 Claude Code。";
+  if (target === "claude-code") return success ? cli : "";
+  let hint = "";
+  if (result?.ok === false) hint = "自动重启未完成，请检查客户端并手动重启。";
+  else if (result?.restarted) hint = "已自动重启此前运行的桌面客户端。";
+  else if (success) hint = result?.skippedReason === "not_running"
+    ? "桌面客户端当前未运行，点击「打开」即可使用。"
+    : "请手动重启正在运行的桌面客户端。";
+  return hint + (success && target === "all" ? cli : "");
+}
+
 export interface DetectedToolInfo {
+  processStatus?: ClientProcessStatus;
   installed: boolean;
   installKind?: "msix" | "win32" | null;
   version?: string | null;
@@ -242,6 +279,7 @@ export interface CodexStorageDiagnostics {
 }
 
 export interface CodexI18nResult {
+  restartResult?: ClientRestartResult;
   ok: boolean;
   code?: string;
   error?: string;
@@ -320,6 +358,7 @@ export interface ImportToolConfigPayload {
 }
 
 export interface ImportToolConfigResult {
+  restartResult?: ClientRestartResult;
   ok: boolean;
   error?: string;
   keyMode?: "dedicated_key" | "custom_key" | "desktop_composite_fallback";
@@ -333,6 +372,7 @@ export interface ImportToolConfigResult {
 }
 
 export interface RestoreToolConfigResult {
+  restartResult?: ClientRestartResult;
   ok: boolean;
   canceled?: boolean;
   error?: string;
@@ -653,6 +693,7 @@ export interface BlushHubBridge {
   getCatalog: () => Promise<{ ok: boolean; catalog?: CatalogData; error?: string; code?: string }>;
 
   inspectTools: () => Promise<ToolsInspectionResult>;
+  inspectClientProcesses: () => Promise<Record<ClientId, ClientProcessStatus>>;
   diagnoseCodexI18n: () => Promise<CodexI18nResult>;
   applyCodexI18nFix: () => Promise<CodexI18nResult>;
   restoreCodexI18nBackup: () => Promise<CodexI18nResult>;
@@ -665,13 +706,14 @@ export interface BlushHubBridge {
   restoreToolConfig: (clientId: ClientId) => Promise<RestoreToolConfigResult>;
   switchToOfficial: (target: ClientId | "all") => Promise<RestoreToolConfigResult>;
   launchTool: (target: InstallerTarget | ClientId) => Promise<BasicActionResult>;
+  restartTool: (target: Exclude<ClientId, "claude-code">) => Promise<ToolRestartActionResult>;
   openOfficialDocs: (target: InstallerTarget | ClientId) => Promise<BasicActionResult>;
   onInstallProgress: (handler: (progress: InstallProgressEvent) => void) => () => void;
 
   getClaudeDesktopProxyStatus: () => Promise<ClaudeDesktopProxyStatus>;
   toggleClaudeDesktopProxy: (
     action: "start" | "stop",
-  ) => Promise<{ ok: boolean; error?: string; status?: ClaudeDesktopProxyStatus }>;
+  ) => Promise<{ ok: boolean; error?: string; status?: ClaudeDesktopProxyStatus; restartResult?: ClientRestartResult }>;
   onClaudeDesktopProxyChange: (handler: (status: ClaudeDesktopProxyStatus) => void) => () => void;
 
   openChatGptSessionPage: () => Promise<BasicActionResult>;
