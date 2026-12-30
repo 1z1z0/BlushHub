@@ -227,8 +227,13 @@ test("IPC exposes trusted restart and serializes all Codex repairs with config c
   const source = await readFile(new URL("../desktop/main.mjs", import.meta.url), "utf8");
   const preload = await readFile(new URL("../desktop/preload.cjs", import.meta.url), "utf8");
   assert.match(preload, /restartTool: .*invoke\("blushhub:restart-tool", target\)/);
+  assert.match(source, /强制关闭并继续/);
+  assert.match(source, /inspectClientProcesses\(lastDetectedTools\)/);
+  assert.match(source, /retryBusyMs: 3500/);
+  assert.match(source, /beforeDeploy[^]*?clients\.runWithAutoRestart/);
+  assert.match(source, /before-quit[^]*?event\.preventDefault\(\)[^]*?waitForIdle/);
   assert.match(source, /handleTrusted\("blushhub:restart-tool"[^]*?isManagedDesktopClient\(clientId\)[^]*?withIpcClientLock\(clientId,/);
-  assert.match(source, /withIpcClientLock\("codex", .*runWithAutoRestart\("codex"/);
+  assert.match(source, /withIpcClientLock\("codex", [^]*?runWithAutoRestart\("codex"/);
   assert.equal(source.match(/handleTrusted\("blushhub:codex-i18n-.*runCodexMaintenance/g)?.length, 3);
   const section = source.slice(source.indexOf('"blushhub:import-tool-config"'), source.indexOf('"blushhub:restore-tool-config"'));
   assert.match(section, /if \(!cred.ok\)[^]*?withConfigRestart\(clientId,[^]*?auth.getSessionGeneration\(\)[^]*?configManager.importConfig/);
@@ -306,6 +311,36 @@ test("batch confirmation runs once and cancellation skips the write", async () =
     assert.equal(events.includes("write"), consent);
     assert.equal(events.filter(e => e[0] === "stop").length, consent ? 4 : 2);
   }
+});
+
+test("batch restart retains successful config and identifies the failed launch", async () => {
+  const { manager, setRows } = fixture([desktop, claude], {
+    async launchTool(id) {
+      if (id === "claude-desktop") return { ok: false, error: "entry disappeared" };
+      setRows([desktop]);
+      return { ok: true };
+    },
+  });
+  const result = await manager.runWithAutoRestart("all", () => ({ ok: true }));
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.restartResult.failedClients, [{ clientId: "claude-desktop", error: "entry disappeared" }]);
+  assert.equal(result.restartResult.clientResults.find(c => c.clientId === "codex").restarted, true);
+});
+
+test("shutdown waits for restoration but respects the timeout", async () => {
+  const { manager, events } = fixture([desktop]);
+  const gate = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  const operation = manager.runWithAutoRestart("codex", () => { started.resolve(); return gate.promise; });
+  await started.promise;
+  assert.equal(manager.busy(), true);
+  assert.equal(await manager.waitForIdle(5), false);
+  const drained = manager.waitForIdle(1000);
+  gate.resolve({ ok: true });
+  assert.equal(await drained, true);
+  assert.deepEqual(events.at(-1), ["launch", "codex"]);
+  await operation;
+  assert.equal(manager.busy(), false);
 });
 
 test("missing launch entry prevents any shutdown in a batch", async () => {

@@ -6,6 +6,7 @@ import { request } from "node:https";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { setTimeout as delay } from "node:timers/promises";
 import { readExistingTextStrict, sha256Hex, writeAtomicFile } from "./app-file.mjs";
 import { appendBatch, listDatabase, PREFIX, readDatabase } from "./codex-leveldb.mjs";
 
@@ -341,7 +342,8 @@ async function withGuard(dir, close, action, checkProcess = true, inspectAppx = 
     const ensure = () => {
       if (child.exitCode != null || child.signalCode) fail("GUARD", "数据库锁已丢失。");
     };
-    return await action({ running: flags[0] === "1", locked: !!found && flags[1] !== "1", appxStorage, ensure });
+    // A missing LOCK (including disappearance between enumeration and open) cannot grant write access.
+    return await action({ running: flags[0] === "1", locked: !!dir && (!found || flags[1] !== "1"), appxStorage, ensure });
   } finally {
     clearTimeout(timer);
     child.stdin.end("\n");
@@ -633,6 +635,17 @@ export async function diagnoseCodexI18n(options = {}) {
 }
 
 async function change(options, restore) {
+  const deadline = Date.now() + Math.min(3500, Math.max(0, Number(options.retryBusyMs) || 0));
+  for (;;) {
+    const result = await changeOnce(options, restore);
+    const remaining = deadline - Date.now();
+    // Both errors are raised before any snapshot or write. Never replay a partial mutation.
+    if (remaining <= 0 || !["LOCK", "BUSY"].includes(result.code)) return result;
+    await delay(Math.min(250, remaining));
+  }
+}
+
+async function changeOnce(options, restore) {
   let backup;
   let storage = null;
   try {
@@ -664,6 +677,7 @@ async function change(options, restore) {
         if (storage.crossDrive) fail("CROSS_DRIVE", formatCrossDriveError(storage));
       }
       if (running || locked) fail("BUSY", "Codex 仍在运行或数据库被占用，请从托盘完全退出 Codex 后重试。");
+      ensure();
       if (restore) {
         backup = await latest(dir);
         if (!backup) fail("NO_BACKUP", "未找到可用备份。");

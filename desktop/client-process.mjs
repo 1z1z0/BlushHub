@@ -378,5 +378,29 @@ export function createClientProcessManager({
     return { ...result, restartResult: outcome };
   }
 
-  return { inspectAll, inspectClient, stopClient, launchClient, restartClient, runWithAutoRestart, codexLockReleased };
+  const pending = new Set();
+  function track(operation) {
+    return (...args) => {
+      const task = operation(...args);
+      pending.add(task);
+      return task.finally(() => pending.delete(task));
+    };
+  }
+
+  async function waitForIdle(timeoutMs = 5000) {
+    let timer;
+    try {
+      return await Promise.race([
+        Promise.allSettled([...pending]).then(() => true),
+        new Promise(resolve => { timer = setTimeout(() => resolve(false), timeoutMs); }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return {
+    inspectAll, inspectClient, stopClient, launchClient, codexLockReleased, waitForIdle, busy: () => pending.size > 0,
+    restartClient: track(restartClient), runWithAutoRestart: track(runWithAutoRestart),
+  };
 }

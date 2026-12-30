@@ -1029,7 +1029,6 @@ if ($env:__BLUSHHUB_FORCE_SYSTEM_VOLUME -eq '1') {
 }
 $addParams = @{
   Path = $escapedPkgPath
-  ForceApplicationShutdown = $true
 }
 if ($deps.Count -gt 0) {
   $addParams.DependencyPath = $deps
@@ -1528,9 +1527,8 @@ export function createToolInstaller({
   async function executeLocalPackage(
     target,
     packagePath,
-    { installerType = inferInstallerType(packagePath), expectedSha256 = null, dependencies = [], version = null, skipVerify = false, signal } = {},
+    { installerType = inferInstallerType(packagePath), expectedSha256 = null, dependencies = [], version = null, skipVerify = false, signal, beforeDeploy } = {},
   ) {
-    const label = CLIENT_LABELS[target] || target;
     if (signal?.aborted) {
       return { ok: false, canceled: true, error: "已取消安装。" };
     }
@@ -1541,6 +1539,12 @@ export function createToolInstaller({
         return { ok: false, error: check.error };
       }
     }
+    const deploy = () => deployVerifiedPackage(target, packagePath, { installerType, dependencies, version, signal });
+    return beforeDeploy ? beforeDeploy(deploy) : deploy();
+  }
+
+  async function deployVerifiedPackage(target, packagePath, { installerType, dependencies, version, signal }) {
+    const label = CLIENT_LABELS[target] || target;
     if (signal?.aborted) {
       return { ok: false, canceled: true, error: "已取消安装。" };
     }
@@ -1626,7 +1630,7 @@ export function createToolInstaller({
     return [...new Set(urls.filter(Boolean))];
   }
 
-  async function installFromLocalFile(rawTarget, filePath) {
+  async function installFromLocalFile(rawTarget, filePath, { beforeDeploy } = {}) {
     const target = normalizeInstallerTarget(rawTarget);
     if (activeTask) {
       return { ok: false, error: `当前正在下载或安装 ${activeTask.target}，请等待完成后再试。` };
@@ -1644,6 +1648,7 @@ export function createToolInstaller({
     try {
       emit(target, "installing", `已选择本地离线安装包：${basename(filePath)}`, { percent: 50 });
       const res = await executeLocalPackage(target, filePath, {
+        beforeDeploy,
         installerType: inferInstallerType(filePath),
         signal: controller.signal,
       });
@@ -1668,7 +1673,7 @@ export function createToolInstaller({
     }
   }
 
-  async function install(rawTarget) {
+  async function install(rawTarget, { beforeDeploy } = {}) {
     const target = normalizeInstallerTarget(rawTarget);
     if (activeTask) {
       return { ok: false, error: `当前正在下载或安装 ${activeTask.target}，请等待完成后再试。` };
@@ -1695,6 +1700,7 @@ export function createToolInstaller({
           { percent: 60 },
         );
         const execRes = await executeLocalPackage(target, bundled.filePath, {
+          beforeDeploy,
           installerType: bundled.installerType,
           expectedSha256: bundled.sha256,
           dependencies: bundled.dependencies,
@@ -1738,6 +1744,7 @@ export function createToolInstaller({
             signal: controller.signal,
           });
           const execRes = await executeLocalPackage(target, mirrorDest, {
+            beforeDeploy,
             installerType: mirrorEntry.installerType,
             version: mirrorEntry.version,
             skipVerify: true, // Already verified SHA-256 during download
@@ -1806,6 +1813,7 @@ export function createToolInstaller({
               signal: controller.signal,
             });
             const execRes = await executeLocalPackage("codex", msixDest, {
+              beforeDeploy,
               installerType: "msix",
               version: remoteVersion,
               skipVerify: true,
@@ -1835,7 +1843,7 @@ export function createToolInstaller({
 
         emit("codex", "resolving", "正在通过微软官方商店准备 OpenAI Codex 桌面客户端…", { percent: 14 });
         if (wingetPath) {
-          const storeInstall = await runInstallerProcess(
+          const deploy = () => runInstallerProcess(
             "codex",
             wingetPath,
             [
@@ -1850,14 +1858,16 @@ export function createToolInstaller({
             {},
             { signal: controller.signal },
           );
+          const storeInstall = await (beforeDeploy ? beforeDeploy(deploy) : deploy());
           if (controller.signal.aborted || storeInstall.canceled) {
             return { ok: false, canceled: true, error: "已取消安装。" };
           }
           if (storeInstall.ok) {
             await tryCreateDesktopShortcut("codex");
             emit("codex", "completed", "OpenAI Codex 桌面客户端安装完成！", { percent: 100 });
-            return { ok: true };
+            return storeInstall;
           }
+          if (storeInstall.restartResult && !storeInstall.restartResult.ok) return storeInstall;
         }
         const detected = await detectRuntimeAndTools();
         if (detected.runtime?.geoId === 45) {
@@ -1900,6 +1910,7 @@ export function createToolInstaller({
               signal: controller.signal,
             });
             const execRes = await executeLocalPackage(target, installerFile, {
+              beforeDeploy,
               installerType: target === "antigravity" ? "nsis" : "exe",
               version: meta?.version ?? null,
               skipVerify: true,

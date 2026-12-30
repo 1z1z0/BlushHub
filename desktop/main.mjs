@@ -403,18 +403,45 @@ async function startBlushHub() {
   });
 
   // Tool inspection, installation, config import/restore & launch IPC
-  const clients = createClientProcessManager({ detectTools: detectRuntimeAndTools, launchTool: installer.launchTool });
+  let lastDetectedTools;
+  async function detectTools() {
+    const detected = await detectRuntimeAndTools();
+    lastDetectedTools = detected;
+    return detected;
+  }
+
+  async function confirmForce(ids) {
+    if (closing || window.isDestroyed()) return false;
+    const names = ids.map(id => CLIENT_NAMES[id]).join("、");
+    const { response } = await dialog.showMessageBox(window, {
+      type: "warning",
+      title: "确认强制关闭",
+      message: `${names} 窗口未能自动关闭，可能存在未保存内容`,
+      detail: "强制关闭可能丢失未保存的更改。选择取消可保留窗口，保存后再试。",
+      buttons: ["取消（先保留工作）", "强制关闭并继续"],
+      defaultId: 0,
+      cancelId: 0,
+    });
+    return response === 1 && !closing;
+  }
+
+  const clients = createClientProcessManager({ detectTools, launchTool: installer.launchTool, confirmForce });
   function withConfigRestart(target, mutate) {
+    if (closing) return { ok: false, canceled: true };
     return clients.runWithAutoRestart(target, mutate, { enabled: settingsStore.get().autoRestartClients });
   }
 
   function runCodexMaintenance(action) {
-    return withIpcClientLock("codex", () => clients.runWithAutoRestart("codex", action, {
-      lockReleased: async () => clients.codexLockReleased(await findCodexLevelDB()),
-    }));
+    return withIpcClientLock("codex", () => {
+      if (closing) return { ok: false, canceled: true };
+      return clients.runWithAutoRestart("codex", () => action({ retryBusyMs: 3500 }), {
+        lockReleased: action === moveCodexToSystemDrive
+          ? async () => clients.codexLockReleased(await findCodexLevelDB()) : undefined,
+      });
+    });
   }
 
-  async function inspectClientProcesses(detected = {}) {
+  async function inspectClientProcesses(detected) {
     const statuses = await clients.inspectAll(detected);
     statuses["claude-code"] = await clients.inspectClient("claude-code");
     return Object.fromEntries(Object.entries(statuses).map(([id, status]) => {
@@ -426,7 +453,7 @@ async function startBlushHub() {
   async function inspectAllTools() {
     const expectedOrigin = auth.getGateway()?.origin ?? settingsMeta().effectiveAuthOrigin;
     const [detected, codexCfg, claudeCodeCfg, claudeDesktopCfg, agyCfg] = await Promise.all([
-      detectRuntimeAndTools(),
+      detectTools(),
       configManager.inspectToolConfig("codex", expectedOrigin),
       configManager.inspectToolConfig("claude-code", expectedOrigin),
       configManager.inspectToolConfig("claude-desktop", expectedOrigin),
@@ -447,11 +474,12 @@ async function startBlushHub() {
   }
 
   handleTrusted("blushhub:inspect-tools", inspectAllTools);
-  handleTrusted("blushhub:inspect-client-processes", () => inspectClientProcesses());
+  handleTrusted("blushhub:inspect-client-processes", () => inspectClientProcesses(lastDetectedTools));
   handleTrusted("blushhub:restart-tool", (clientId) => {
     if (!isManagedDesktopClient(clientId)) return { ok: false, error: "不支持的重启目标。" };
     return withIpcClientLock(clientId, async () => {
-      const result = await clients.restartClient(clientId);
+      if (closing) return { ok: false, canceled: true };
+      const result = await clients.restartClient(clientId, { onlyIfRunning: true });
       return { ...result, inspection: await inspectAllTools().catch(() => undefined) };
     });
   });
@@ -483,18 +511,29 @@ async function startBlushHub() {
       const res = await withConfigRestart("claude-desktop", () => action === "start"
         ? claudeDesktopProxy.start({ allowPortFallback: false })
         : claudeDesktopProxy.stop({ disablePersistence: true }));
-      return { ok: res.ok, error: res.error, restartResult: res.restartResult, status: claudeDesktopProxy.getPublicStatus() };
+      return { ok: res.ok, canceled: res.canceled, error: res.error, restartResult: res.restartResult, status: claudeDesktopProxy.getPublicStatus() };
     }),
   );
+
+  function installDesktop(target, filePath) {
+    const id = target === "claude" ? "claude-desktop" : target;
+    return withIpcClientLock(id, async () => {
+      if (closing) return { ok: false, canceled: true };
+      const beforeDeploy = deploy => closing ? { ok: false, canceled: true }
+        : clients.runWithAutoRestart(id, deploy, { deployment: true });
+      const result = filePath
+        ? await installer.installFromLocalFile(target, filePath, { beforeDeploy })
+        : await installer.install(target, { beforeDeploy });
+      return { ...result, inspection: await inspectAllTools().catch(() => undefined) };
+    });
+  }
 
   handleTrusted("blushhub:install-tool", async (rawTarget) => {
     if (!VALID_INSTALL_TARGETS.has(rawTarget)) {
       return { ok: false, error: "不支持的客户端安装目标。" };
     }
     const target = normalizeInstallerTarget(rawTarget);
-    const res = await installer.install(target);
-    const snapshot = await inspectAllTools();
-    return { ...res, inspection: snapshot };
+    return installDesktop(target);
   });
 
   handleTrusted("blushhub:install-local-file", async (rawTarget) => {
@@ -512,9 +551,7 @@ async function startBlushHub() {
     if (picked.canceled || !picked.filePaths?.[0]) {
       return { ok: false, canceled: true };
     }
-    const res = await installer.installFromLocalFile(target, picked.filePaths[0]);
-    const snapshot = await inspectAllTools();
-    return { ...res, inspection: snapshot };
+    return installDesktop(target, picked.filePaths[0]);
   });
 
   handleTrusted("blushhub:cancel-install", () => installer.cancelActiveInstall());
@@ -837,7 +874,8 @@ async function startBlushHub() {
       return { ok: false, error: "不支持的启动目标。" };
     }
     const target = normalizeInstallerTarget(rawTarget);
-    return withIpcClientLock(target === "claude" ? "claude-desktop" : target, () => installer.launchTool(target));
+    const id = target === "claude" ? "claude-desktop" : target;
+    return withIpcClientLock(id, () => clients.launchClient(id));
   });
 
   handleTrusted("blushhub:open-official-docs", async (rawTarget) => {
@@ -956,8 +994,21 @@ async function startBlushHub() {
     window.focus();
   });
 
-  app.on("before-quit", () => {
+  let draining = false;
+  let drained = false;
+  app.on("before-quit", (event) => {
     closing = true;
+    if (!drained && (draining || clients.busy())) {
+      event.preventDefault();
+      if (!draining) {
+        draining = true;
+        void clients.waitForIdle(5000).finally(() => {
+          drained = true;
+          app.quit();
+        });
+      }
+      return;
+    }
     paymentWindow.close();
     gptTopup.close();
     webLoginWindow.close();

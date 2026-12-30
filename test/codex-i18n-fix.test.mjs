@@ -173,6 +173,30 @@ test("active Windows LOCK refuses both operations, without changing the WAL", wi
   } finally { holder.stdin.end("\n"); await finished; }
 });
 
+test("missing LOCK blocks writes and bounded retry tolerates delayed creation and release", windows, async t => {
+  const dir = await sample(t);
+  const lock = join(dir, "LOCK");
+  const file = join(dir, "000002.log");
+  const before = await readFile(file);
+  await rm(lock);
+  assert.equal((await applyCodexI18nFix({ dir, retryBusyMs: 60 })).code, "LOCK");
+  assert.deepEqual(await readFile(file), before);
+  const pending = applyCodexI18nFix({ dir, retryBusyMs: 3500 });
+  await new Promise(resolve => setTimeout(resolve, 150));
+  await writeFile(lock, "");
+  const fixed = await pending;
+  assert.equal(fixed.ok, true, fixed.error);
+  const holder = spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+    "$h=[IO.File]::Open($env:TEST_LOCK,'Open','ReadWrite','None'); [Console]::WriteLine('ready'); Start-Sleep -Milliseconds 1000; $h.Dispose()"],
+    { windowsHide: true, env: { ...process.env, TEST_LOCK: lock } });
+  const finished = once(holder, "close");
+  await once(holder.stdout, "data");
+  const restored = await restoreCodexI18nBackup({ dir, retryBusyMs: 3500 });
+  await finished;
+  assert.equal(restored.ok, true, restored.error);
+  assert.deepEqual(await readFile(file), before);
+});
+
 test("CLI check, offline fix from stable ID, restore and invalid args", windows, async t => {
   const dir = await sample(t, null);
   const cli = (...args) => run(process.execPath, ["tools/codex-i18n-fixer/cli.mjs", "--dir", dir, "--json", ...args])

@@ -297,6 +297,7 @@ test("PUBLIC_CDN_MANIFEST_URLS and builtin default-installers.json cover all 3 c
 
 test("buildMsixDeployPowerShellScript forces Codex MSIX onto Windows system volume when default volume is off-C", () => {
   const script = buildMsixDeployPowerShellScript();
+  assert.doesNotMatch(script, /ForceApplicationShutdown/);
   assert.match(script, /__BLUSHHUB_FORCE_SYSTEM_VOLUME/);
   assert.match(script, /Get-AppxVolume/);
   assert.match(script, /IsSystemVolume/);
@@ -304,4 +305,28 @@ test("buildMsixDeployPowerShellScript forces Codex MSIX onto Windows system volu
   assert.match(script, /Move-AppxPackage/);
   assert.match(script, /\$addParams\.Volume\s*=\s*\$targetVolume/);
   assert.match(script, /Add-AppxPackage\s+@addParams/);
+});
+
+test("beforeDeploy gates local and bundled installs after digest verification", { skip: process.platform !== "win32" }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), "bh-deploy-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fileName = "Claude-Setup-1.exe";
+  const file = join(dir, fileName);
+  const installer = createToolInstaller({ installerDirs: [dir] });
+  let calls = 0;
+  const beforeDeploy = async deploy => {
+    assert.equal(typeof deploy, "function");
+    calls++;
+    return { ok: false, canceled: true };
+  };
+  await writeFile(join(dir, "installers.json"), JSON.stringify({
+    packages: { claude: { fileName, sha256: sha256Hex("verified"), installerType: "exe" } },
+  }));
+  await writeFile(file, "invalid");
+  assert.equal((await installer.install("claude", { beforeDeploy })).ok, false);
+  assert.equal(calls, 0);
+  await writeFile(file, "verified");
+  assert.equal((await installer.install("claude", { beforeDeploy })).canceled, true);
+  assert.equal((await installer.installFromLocalFile("claude", file, { beforeDeploy })).canceled, true);
+  assert.equal(calls, 2);
 });
